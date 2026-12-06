@@ -13,12 +13,12 @@ const blocks = (extra = []) => [
   { type: "title", label: "New in Piri 0.3.0", text: "Piri Forge, now inside Piri" },
   { type: "text", text: "Runs `kiri build` by default. <img src=x onerror=alert(1)>" },
   { type: "figures", items: [{ lead: "Up to", value: "23×", label: "First build" }, { lead: "Up to", value: "39×", label: "Nothing changed" }] },
-  { type: "button", label: "View on GitHub", url: "https://github.com/libracoder/kiri-forge" },
-  { type: "button", label: "Elsewhere", url: "https://github.com/libracoder/kiri/releases/../../../other/repo" },
+  { type: "button", label: "View on GitHub", url: "https://github.com/mehrtat/piri/releases" },
+  { type: "button", label: "Elsewhere", url: "https://github.com/mehrtat/piri/releases/../../../other/repo" },
   { type: "button", label: "Evil", url: "https://example.com/" },
   ...extra,
 ];
-const release = (style, extra) => ({ version: "0.3.0", url: "u", sha256: "s", notes: "## Featured: Piri Forge\n- In the notes too\n## New\n- **Storage you control.**", notes_url: "https://github.com/libracoder/kiri/releases/tag/v0.3.0", announce: { style, blocks: blocks(extra) } });
+const release = (style, extra) => ({ version: "0.3.0", url: "u", sha256: "s", notes: "## Featured: Piri Forge\n- In the notes too\n## New\n- **Storage you control.**", notes_url: "https://github.com/mehrtat/piri/releases/tag/v0.3.0", announce: { style, blocks: blocks(extra) } });
 
 kiri.on({ type: "status", version: "0.3.0", app: "Piri", ours: "kiri", context: "kiri" });
 
@@ -52,9 +52,9 @@ t("All changes shows the list without the Featured section, and Back returns", (
 t("a link opens only an address the app allows", () => {
   sent.length = 0;
   click(q('.wn-links [data-wn="featlink"]'));
-  eq(sent.filter((m) => m.cmd === "updatenotes").map((m) => m.name), ["https://github.com/libracoder/kiri-forge"], "sent");
-  eq(NOTES_URL.test("https://github.com/libracoder/kiri/releases/../../../other/repo"), false, "no climbing out");
-  eq(NOTES_URL.test("https://github.com/libracoder/kiri-forge-other"), false, "no look-alike");
+  eq(sent.filter((m) => m.cmd === "updatenotes").map((m) => m.name), ["https://github.com/mehrtat/piri/releases"], "sent");
+  eq(NOTES_URL.test("https://github.com/mehrtat/piri/releases/../../../other/repo"), false, "no climbing out");
+  eq(NOTES_URL.test("https://github.com/mehrtat/piri-other"), false, "no look-alike");
   eq(NOTES_URL.test("https://runkiri.com/forge/?x=1"), false, "plain paths only");
 });
 t("Got it closes it, and the same release does not open it again", () => {
