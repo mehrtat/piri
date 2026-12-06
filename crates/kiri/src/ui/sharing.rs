@@ -255,6 +255,7 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
                 }
             }
             Err(e) => {
+                log_failure("start", &e);
                 unforward(with_links(|m| m.remove(&id)).and_then(|l| l.forward));
                 emit(json!({"type": "share", "id": id, "state": "ended", "reason": e.to_string(), "error": true}).to_string());
             }
