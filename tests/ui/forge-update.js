@@ -199,7 +199,7 @@ t("a Forge update whose feed has no notes: What's new opens that release on GitH
   eq(document.querySelector(".wn-dialog"), null, "no window of notes");
   sent.length = 0;
   click(b);
-  eq(sent.filter((m) => m.cmd === "updatenotes").map((m) => m.name), ["https://github.com/libracoder/kiri-forge/releases/tag/v0.1.3"], "opens the release");
+  eq(sent.filter((m) => m.cmd === "updatenotes").map((m) => m.name), ["https://github.com/mehrtat/piri/releases"], "opens the release");
   eq(document.querySelector(".wn-dialog"), null, "still no window");
 });
 

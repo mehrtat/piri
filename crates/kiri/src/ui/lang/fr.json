@@ -1149,7 +1149,7 @@
   "The engine": "Le moteur",
   "The engine is running but not answering": "Le moteur tourne mais ne répond pas",
   "The engine is stopped": "Le moteur est arrêté",
-  "The engine isn't here: reinstall the kiri package": "Le moteur est absent : réinstallez le paquet kiri",
+  "The engine isn't here: reinstall the piri package": "Le moteur est absent : réinstallez le paquet piri",
   "The engine still runs Piri {version}": "Le moteur exécute toujours Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Le moteur exécute toujours {version}. Le redémarrer arrête les conteneurs en marche, et ceux qui ont une politique de redémarrage repartent.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "La première analyse télécharge Grype et sa base de données, environ 230 Mo (3 Go décompressés).",

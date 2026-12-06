@@ -1149,7 +1149,7 @@
   "The engine": "Қозғалтқыш",
   "The engine is running but not answering": "Қозғалтқыш жұмыс істеп тұр, бірақ жауап бермейді",
   "The engine is stopped": "Қозғалтқыш тоқтатылған",
-  "The engine isn't here: reinstall the kiri package": "Қозғалтқыш жоқ: kiri пакетін қайта орнатыңыз",
+  "The engine isn't here: reinstall the piri package": "Қозғалтқыш жоқ: piri пакетін қайта орнатыңыз",
   "The engine still runs Piri {version}": "Қозғалтқышта әлі Piri {version} жұмыс істеп тұр",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Қозғалтқышта әлі {version} жұмыс істеп тұр. Қайта іске қосу жұмыс істеп тұрған контейнерлерді тоқтатады, ал қайта іске қосу саясаты барлары қайта іске қосылады.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Алғашқы сканерлеу Grype пен оның дерекқорын жүктеп алады – шамамен 230 МБ (ашылғанда 3 ГБ).",

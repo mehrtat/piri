@@ -1149,7 +1149,7 @@
   "The engine": "Dvijok",
   "The engine is running but not answering": "Dvijok ishlamoqda, lekin javob bermayapti",
   "The engine is stopped": "Dvijok toʻxtatilgan",
-  "The engine isn't here: reinstall the kiri package": "Dvijok topilmadi: kiri paketini qayta oʻrnating",
+  "The engine isn't here: reinstall the piri package": "Dvijok topilmadi: piri paketini qayta oʻrnating",
   "The engine still runs Piri {version}": "Dvijokda hali ham Piri {version} ishlamoqda",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Dvijokda hali ham {version} ishlamoqda. Uni qayta ishga tushirish ishlayotgan konteynerlarni toʻxtatadi, qayta ishga tushirish siyosati borlari esa yana ishga tushadi.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Birinchi skanerlash Grype va uning maʼlumotlar bazasini yuklab oladi, taxminan 230 MB (ochilgandan keyin 3 GB).",

@@ -1149,7 +1149,7 @@
   "The engine": "Engine",
   "The engine is running but not answering": "Engine đang chạy nhưng không phản hồi",
   "The engine is stopped": "Engine đã dừng",
-  "The engine isn't here: reinstall the kiri package": "Không có engine: hãy cài lại gói kiri",
+  "The engine isn't here: reinstall the piri package": "Không có engine: hãy cài lại gói piri",
   "The engine still runs Piri {version}": "Engine vẫn chạy Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Engine vẫn chạy {version}. Khởi động lại sẽ dừng các container đang chạy, và container có chính sách khởi động lại sẽ chạy lại.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Lần quét đầu tiên sẽ tải Grype và cơ sở dữ liệu của nó, khoảng 230 MB (3 GB khi giải nén).",

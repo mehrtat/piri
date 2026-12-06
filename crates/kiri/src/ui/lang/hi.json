@@ -1149,7 +1149,7 @@
   "The engine": "इंजन",
   "The engine is running but not answering": "इंजन चल रहा है पर जवाब नहीं दे रहा",
   "The engine is stopped": "इंजन रुका हुआ है",
-  "The engine isn't here: reinstall the kiri package": "इंजन यहाँ नहीं है: kiri पैकेज फिर से इंस्टॉल करें",
+  "The engine isn't here: reinstall the piri package": "इंजन यहाँ नहीं है: piri पैकेज फिर से इंस्टॉल करें",
   "The engine still runs Piri {version}": "इंजन अभी भी Piri {version} चला रहा है",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "इंजन अभी भी {version} चला रहा है। इसे रीस्टार्ट करने से चलते कंटेनर रुक जाते हैं, और जिनकी रीस्टार्ट नीति है वे फिर शुरू होते हैं।",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "पहला स्कैन Grype और उसका डेटाबेस डाउनलोड करता है, लगभग 230 MB (खोलने पर 3 GB)।",

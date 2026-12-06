@@ -45,7 +45,7 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 && exit 0
           notes=docs/releases/$v.md
           [ -f "$notes" ] || notes=/dev/null
-          gh release create "$TAG" --title "Kiri $v" --notes-file "$notes" --verify-tag
+          gh release create "$TAG" --title "Piri $v" --notes-file "$notes" --verify-tag
 
   engine:
     name: Linux half of the Windows bundle (x86-64)
@@ -156,7 +156,7 @@ jobs:
       - name: Update feed
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          deb=$(ls target/packages/kiri_*_amd64.deb)
+          deb=$(ls target/packages/piri_*_amd64.deb)
           sha=$(sha256sum "$deb" | cut -d' ' -f1)
           printf '{"version":"%s","url":"https://github.com/%s/releases/download/%s/%s","sha256":"%s"}\n' \
             "$v" "$GITHUB_REPOSITORY" "$TAG" "$(basename "$deb")" "$sha" > target/packages/latest.json

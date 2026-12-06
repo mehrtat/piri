@@ -1149,7 +1149,7 @@
   "The engine": "Motoren",
   "The engine is running but not answering": "Motoren kjører, men svarer ikke",
   "The engine is stopped": "Motoren er stoppet",
-  "The engine isn't here: reinstall the kiri package": "Motoren finnes ikke: installer kiri-pakken på nytt",
+  "The engine isn't here: reinstall the piri package": "Motoren finnes ikke: installer piri-pakken på nytt",
   "The engine still runs Piri {version}": "Motoren kjører fortsatt Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Motoren kjører fortsatt {version}. Omstart stopper kjørende containere, og de med en omstartsregel starter igjen.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Den første skanningen laster ned Grype og databasen, ca. 230 MB (3 GB utpakket).",

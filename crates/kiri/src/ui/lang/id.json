@@ -1149,7 +1149,7 @@
   "The engine": "Engine",
   "The engine is running but not answering": "Engine berjalan tetapi tidak merespons",
   "The engine is stopped": "Engine berhenti",
-  "The engine isn't here: reinstall the kiri package": "Engine tidak ada: instal ulang paket kiri",
+  "The engine isn't here: reinstall the piri package": "Engine tidak ada: instal ulang paket piri",
   "The engine still runs Piri {version}": "Engine masih menjalankan Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Engine masih menjalankan {version}. Me-restart-nya menghentikan kontainer yang berjalan, dan yang memiliki kebijakan restart akan berjalan lagi.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Pemindaian pertama mengunduh Grype dan database-nya, sekitar 230 MB (3 GB setelah diekstrak).",

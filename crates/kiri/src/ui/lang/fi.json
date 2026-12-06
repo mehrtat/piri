@@ -1149,7 +1149,7 @@
   "The engine": "Moottori",
   "The engine is running but not answering": "Moottori on käynnissä mutta ei vastaa",
   "The engine is stopped": "Moottori on pysäytetty",
-  "The engine isn't here: reinstall the kiri package": "Moottoria ei löydy: asenna kiri-paketti uudelleen",
+  "The engine isn't here: reinstall the piri package": "Moottoria ei löydy: asenna piri-paketti uudelleen",
   "The engine still runs Piri {version}": "Moottori ajaa yhä versiota Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Moottori ajaa yhä versiota {version}. Uudelleenkäynnistys pysäyttää käynnissä olevat kontit, ja ne, joilla on uudelleenkäynnistyskäytäntö, käynnistyvät uudelleen.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Ensimmäinen tarkistus lataa Grypen ja sen tietokannan, noin 230 Mt (3 Gt purettuna).",

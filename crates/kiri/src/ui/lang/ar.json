@@ -1149,7 +1149,7 @@
   "The engine": "المحرّك",
   "The engine is running but not answering": "المحرّك يعمل لكنه لا يستجيب",
   "The engine is stopped": "المحرّك متوقف",
-  "The engine isn't here: reinstall the kiri package": "المحرّك غير موجود: أعد تثبيت حزمة kiri",
+  "The engine isn't here: reinstall the piri package": "المحرّك غير موجود: أعد تثبيت حزمة piri",
   "The engine still runs Piri {version}": "ما زال المحرّك يعمل بإصدار Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "ما زال المحرّك يعمل بالإصدار {version}. إعادة تشغيله توقف الحاويات التي تعمل، وتبدأ من جديد تلك التي لها سياسة إعادة التشغيل.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "أول فحص ينزّل Grype وقاعدة بياناته، نحو 230 MB (3 GB بعد فك الضغط).",

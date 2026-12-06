@@ -1,7 +1,7 @@
-# Piri on a Linux host as an RPM: `kiri` (engine + docker CLI, Compose,
-# buildx) or `kiri-lite` (engine only), chosen by packaging/linux/build.sh
+# Piri on a Linux host as an RPM: `piri` (engine + docker CLI, Compose,
+# buildx) or `piri-lite` (engine only), chosen by packaging/linux/build.sh
 # through kiri_name and with_cli. Static (musl) binaries: no runtime
-# dependencies, no debuginfo. With with_window, `kiri` also carries the
+# dependencies, no debuginfo. With with_window, `piri` also carries the
 # window (kiri built against GTK 3 and WebKitGTK 4.1), which needs those.
 %global debug_package %{nil}
 %global __strip /bin/true
@@ -28,7 +28,10 @@ Source5:        docker
 Source6:        docker-compose
 Source7:        docker-buildx
 Source8:        docker-wrapper
+Conflicts:      piri-lite
 Conflicts:      kiri-lite
+Obsoletes:      kiri < %{version}
+Provides:       kiri = %{version}
 %if 0%{?with_window}
 Source9:        kiri-window
 Source10:       kiri.desktop
@@ -46,7 +49,10 @@ Requires:       webkit2gtk4.1
 Recommends:     polkit
 %endif
 %else
+Conflicts:      piri
 Conflicts:      kiri
+Obsoletes:      kiri-lite < %{version}
+Provides:       kiri-lite = %{version}
 %endif
 BuildArch:      %{kiri_arch}
 # Static binaries: nothing to find by scanning them.

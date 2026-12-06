@@ -1149,7 +1149,7 @@
   "The engine": "Silnik",
   "The engine is running but not answering": "Silnik działa, ale nie odpowiada",
   "The engine is stopped": "Silnik jest zatrzymany",
-  "The engine isn't here: reinstall the kiri package": "Brak silnika: zainstaluj ponownie pakiet kiri",
+  "The engine isn't here: reinstall the piri package": "Brak silnika: zainstaluj ponownie pakiet piri",
   "The engine still runs Piri {version}": "Silnik nadal działa na Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Silnik nadal działa na {version}. Ponowne uruchomienie zatrzyma działające kontenery, a te z zasadą ponownego uruchamiania wystartują znowu.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Pierwszy skan pobiera Grype i jego bazę danych, około 230 MB (3 GB po rozpakowaniu).",

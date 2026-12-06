@@ -1149,7 +1149,7 @@
   "The engine": "Η μηχανή",
   "The engine is running but not answering": "Η μηχανή εκτελείται αλλά δεν αποκρίνεται",
   "The engine is stopped": "Η μηχανή είναι σταματημένη",
-  "The engine isn't here: reinstall the kiri package": "Η μηχανή δεν υπάρχει: εγκαταστήστε ξανά το πακέτο kiri",
+  "The engine isn't here: reinstall the piri package": "Η μηχανή δεν υπάρχει: εγκαταστήστε ξανά το πακέτο piri",
   "The engine still runs Piri {version}": "Η μηχανή εκτελεί ακόμη το Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Η μηχανή εκτελεί ακόμη την {version}. Η επανεκκίνησή της σταματά τα κοντέινερ που εκτελούνται και όσα έχουν πολιτική επανεκκίνησης ξεκινούν ξανά.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Η πρώτη σάρωση κάνει λήψη του Grype και της βάσης δεδομένων του, περίπου 230 MB (3 GB μετά την αποσυμπίεση).",

@@ -1149,7 +1149,7 @@
   "The engine": "Motori",
   "The engine is running but not answering": "Motori është në punë, por nuk përgjigjet",
   "The engine is stopped": "Motori është i ndalur",
-  "The engine isn't here: reinstall the kiri package": "Motori nuk është këtu: riinstaloni paketën kiri",
+  "The engine isn't here: reinstall the piri package": "Motori nuk është këtu: riinstaloni paketën piri",
   "The engine still runs Piri {version}": "Motori ekzekuton ende Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Motori ekzekuton ende {version}. Rinisja e tij ndal kontejnerët në punë dhe ata me politikë rinisjeje nisen sërish.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Skanimi i parë shkarkon Grype dhe bazën e tij të të dhënave, rreth 230 MB (3 GB të shpaketuara).",

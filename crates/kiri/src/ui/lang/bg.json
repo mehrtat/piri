@@ -1149,7 +1149,7 @@
   "The engine": "Двигателят",
   "The engine is running but not answering": "Двигателят работи, но не отговаря",
   "The engine is stopped": "Двигателят е спрян",
-  "The engine isn't here: reinstall the kiri package": "Двигателят липсва: инсталирайте отново пакета kiri",
+  "The engine isn't here: reinstall the piri package": "Двигателят липсва: инсталирайте отново пакета piri",
   "The engine still runs Piri {version}": "Двигателят още работи с Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Двигателят още работи с {version}. Рестартирането спира работещите контейнери, а тези с правило за рестартиране се стартират отново.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Първото сканиране изтегля Grype и базата му данни – около 230 MB (3 GB разархивирани).",

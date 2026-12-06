@@ -1149,7 +1149,7 @@
   "The engine": "موتور",
   "The engine is running but not answering": "موتور در حال اجراست اما پاسخ نمی‌دهد",
   "The engine is stopped": "موتور متوقف است",
-  "The engine isn't here: reinstall the kiri package": "موتور اینجا نیست: بستهٔ kiri را دوباره نصب کنید",
+  "The engine isn't here: reinstall the piri package": "موتور اینجا نیست: بستهٔ piri را دوباره نصب کنید",
   "The engine still runs Piri {version}": "موتور هنوز Piri {version} را اجرا می‌کند",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "موتور هنوز {version} را اجرا می‌کند. راه‌اندازی مجدد آن کانتینرهای در حال اجرا را متوقف می‌کند و آن‌هایی که سیاست راه‌اندازی مجدد دارند دوباره شروع می‌شوند.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "نخستین اسکن Grype و پایگاه داده‌اش را دانلود می‌کند، حدود 230 MB (3 GB پس از باز شدن).",

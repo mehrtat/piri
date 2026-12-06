@@ -1149,7 +1149,7 @@
   "The engine": "Pogon",
   "The engine is running but not answering": "Pogon teče, vendar se ne odziva",
   "The engine is stopped": "Pogon je ustavljen",
-  "The engine isn't here: reinstall the kiri package": "Pogona ni: znova namestite paket kiri",
+  "The engine isn't here: reinstall the piri package": "Pogona ni: znova namestite paket piri",
   "The engine still runs Piri {version}": "Pogon še vedno poganja Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Pogon še vedno poganja {version}. Ponovni zagon ustavi kontejnerje, ki tečejo, tisti s pravilnikom ponovnega zagona pa se znova zaženejo.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Prvi pregled prenese Grype in njegovo zbirko podatkov, približno 230 MB (3 GB razpakirano).",

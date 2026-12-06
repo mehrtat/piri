@@ -41,6 +41,15 @@ static SIGNING_IN: AtomicBool = AtomicBool::new(false);
 /// requests, bytes in (visitors → here) and bytes out (here → visitors).
 static SERVED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+/// A share step that failed, in the window's log (`piri diag logs --ui`): the
+/// card shows the text for a moment, the log keeps it.
+fn log_failure(step: &str, e: &std::io::Error) {
+    #[cfg(unix)]
+    crate::diag::warn!("share failed", step = step, error = e.to_string());
+    #[cfg(not(unix))]
+    let _ = (step, e);
+}
+
 fn with_links<R>(f: impl FnOnce(&mut HashMap<u64, Link>) -> R) -> R {
     f(LINKS.lock().unwrap().get_or_insert_with(HashMap::new))
 }
@@ -186,7 +195,10 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
     std::thread::spawn(move || {
         let (resolved, forward) = match resolve() {
             Ok(t) => t,
-            Err(e) => return emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string()),
+            Err(e) => {
+                log_failure("resolve", &e);
+                return emit(json!({"type": "share", "id": id, "source": source, "target": source, "state": "ended", "reason": e.to_string(), "error": true}).to_string());
+            }
         };
         let shown = resolved.display.clone();
         with_links(|m| m.insert(id, Link { source: source.clone(), target: shown.clone(), name: name.clone(), url: None, state: "connecting", requests: 0, bytes_in: 0, bytes_out: 0, handle: None, forward }));
@@ -207,6 +219,9 @@ fn start(source: String, name: String, resolve: impl FnOnce() -> std::io::Result
             let v = event(id, ev);
             with_links(|m| match v["state"].as_str() {
                 Some("ended") => {
+                    if v["error"].as_bool() == Some(true) {
+                        log_failure("tunnel", &std::io::Error::other(v["reason"].as_str().unwrap_or_default().to_owned()));
+                    }
                     unforward(m.remove(&id).and_then(|l| l.forward));
                 }
                 Some(s) => {
@@ -408,7 +423,10 @@ pub fn sign_in() {
         match result {
             Ok(_) => emit(account().to_string()),
             Err(e) if e.to_string() == "cancelled" => emit(account().to_string()),
-            Err(e) => emit(json!({"type": "sharelogin", "error": e.to_string()}).to_string()),
+            Err(e) => {
+                log_failure("sign-in", &e);
+                emit(json!({"type": "sharelogin", "error": e.to_string()}).to_string())
+            }
         }
     });
 }

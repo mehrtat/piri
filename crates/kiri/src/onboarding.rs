@@ -186,7 +186,7 @@ pub fn docker_uses_kiri() -> bool {
 /// Piri's docker context (`kiri`, or a development flavor's), made if
 /// missing, as the current one.
 fn use_kiri() -> io::Result<()> {
-    let docker = crate::client::docker_cli().ok_or_else(|| io::Error::other("no docker command here: install the kiri package (not kiri-lite) or docker's CLI"))?;
+    let docker = crate::client::docker_cli().ok_or_else(|| io::Error::other("no docker command here: install the piri package (not piri-lite) or docker's CLI"))?;
     let name = crate::flavor::CONTEXT.get();
     let _ = Command::new(&docker).args(["context", "create", name, "--docker", &format!("host=unix://{SOCKET}")]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let out = Command::new(&docker).args(["context", "use", name]).output()?;
@@ -303,7 +303,7 @@ fn report(c: &serde_json::Value) -> String {
         let state = if state != "ok" && skipped.contains(&key) { "skipped" } else { state };
         let hint = match (key, state) {
             (_, "ok" | "skipped" | "off") => String::new(),
-            ("engine", _) => "install the kiri package".into(),
+            ("engine", _) => "install the piri package".into(),
             (_, "restart") => "log out and back in once, so the kiri group applies".into(),
             (k, _) => format!("kiri setup {k}"),
         };
@@ -339,7 +339,7 @@ mod tests {
         assert!(r.ends_with("the rest is optional (`kiri setup skip docker|builds` to leave one).\n"), "{r}");
         let none = serde_json::json!({"user": "sam", "ready": false, "complete": false, "skipped": [], "checks": {"engine": "no", "running": "no", "access": "off", "docker": "off", "builds": "off"}});
         let r = report(&none);
-        assert!(r.contains("engine installed   no       install the kiri package"), "{r}");
+        assert!(r.contains("engine installed   no       install the piri package"), "{r}");
         assert!(r.contains("access             off\n"), "{r}");
         assert!(r.ends_with("Not done yet: kiri setup all\n"), "{r}");
     }

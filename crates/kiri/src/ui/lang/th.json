@@ -1149,7 +1149,7 @@
   "The engine": "เอนจิน",
   "The engine is running but not answering": "เอนจินทำงานอยู่แต่ไม่ตอบสนอง",
   "The engine is stopped": "เอนจินหยุดอยู่",
-  "The engine isn't here: reinstall the kiri package": "ไม่พบเอนจิน: ติดตั้งแพ็กเกจ kiri ใหม่",
+  "The engine isn't here: reinstall the piri package": "ไม่พบเอนจิน: ติดตั้งแพ็กเกจ piri ใหม่",
   "The engine still runs Piri {version}": "เอนจินยังรัน Piri {version} อยู่",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "เอนจินยังรัน {version} อยู่ การรีสตาร์ทจะหยุดคอนเทนเนอร์ที่ทำงานอยู่ และตัวที่มีนโยบายรีสตาร์ทจะเริ่มใหม่",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "การสแกนครั้งแรกจะดาวน์โหลด Grype และฐานข้อมูล ประมาณ 230 MB (3 GB เมื่อแตกไฟล์)",

@@ -1149,7 +1149,7 @@
   "The engine": "ເອນຈິນ",
   "The engine is running but not answering": "ເອນຈິນແລ່ນຢູ່ ແຕ່ບໍ່ຕອບ",
   "The engine is stopped": "ເອນຈິນຢຸດແລ້ວ",
-  "The engine isn't here: reinstall the kiri package": "ບໍ່ພົບເອນຈິນ: ຕິດຕັ້ງແພັກເກັດ kiri ຄືນໃໝ່",
+  "The engine isn't here: reinstall the piri package": "ບໍ່ພົບເອນຈິນ: ຕິດຕັ້ງແພັກເກັດ piri ຄືນໃໝ່",
   "The engine still runs Piri {version}": "ເອນຈິນຍັງແລ່ນ Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "ເອນຈິນຍັງແລ່ນ {version}. ການເລີ່ມມັນໃໝ່ຈະຢຸດຄອນເທນເນີທີ່ແລ່ນຢູ່, ແລະ ອັນທີ່ມີນະໂຍບາຍເລີ່ມໃໝ່ຈະເລີ່ມອີກ.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "ການສະແກນຄັ້ງທຳອິດຈະດາວໂຫຼດ Grype ແລະ ຖານຂໍ້ມູນຂອງມັນ, ປະມານ 230 MB (3 GB ເມື່ອແຕກໄຟລ໌).",

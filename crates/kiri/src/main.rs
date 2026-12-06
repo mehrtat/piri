@@ -699,7 +699,7 @@ fn window(args: &[String]) -> std::io::Result<()> {
     if !std::path::Path::new(WINDOW).exists() {
         return Err(std::io::Error::other(
             "this Piri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
-             kiri-lite and the ARM packages are the engine and CLI only",
+             piri-lite and the ARM packages are the engine and CLI only",
         ));
     }
     let mut cmd = std::process::Command::new(WINDOW);

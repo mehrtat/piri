@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds target/kiri_<version>_<arch>.deb on a Debian or Ubuntu machine:
+# Builds target/piri_<version>_<arch>.deb on a Debian or Ubuntu machine:
 # the engine and CLI (/usr/bin/kiri, kiri-init), the kiri system service,
 # and the window (/usr/lib/kiri/kiri-window) with its launcher and icon.
 #
@@ -17,7 +17,7 @@ cargo build --release -p kiri -p kiri-init
 # otherwise rebuild over the engine's binary each time.
 CARGO_TARGET_DIR=target/window cargo build --release -p kiri --features window
 
-pkg=target/deb/kiri_${version}_${arch}
+pkg=target/deb/piri_${version}_${arch}
 rm -rf "$pkg"
 install -d "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/lib/kiri" "$pkg/usr/lib/systemd/system" "$pkg/usr/share/applications"
 install -m 755 target/release/kiri target/release/kiri-init "$pkg/usr/bin/"
@@ -35,7 +35,10 @@ install -m 755 contrib/linux/deb/postinst contrib/linux/deb/prerm contrib/linux/
 
 size=$(du -sk "$pkg/usr" | cut -f1)
 cat >"$pkg/DEBIAN/control" <<EOF
-Package: kiri
+Package: piri
+Provides: kiri
+Conflicts: kiri, kiri-lite, piri-lite
+Replaces: kiri, kiri-lite, piri-lite
 Version: $version
 Architecture: $arch
 Maintainer: Piri
@@ -51,5 +54,5 @@ Description: Run, build and share containers
  window shows containers, images, volumes, builds and Kubernetes, and
  shares a container on a public https link.
 EOF
-dpkg-deb --root-owner-group --build "$pkg" "target/kiri_${version}_${arch}.deb"
-echo "$root/target/kiri_${version}_${arch}.deb"
+dpkg-deb --root-owner-group --build "$pkg" "target/piri_${version}_${arch}.deb"
+echo "$root/target/piri_${version}_${arch}.deb"
