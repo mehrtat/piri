@@ -7,15 +7,16 @@
 #     outdir   gets the packages
 #     arch     x86_64 (default) or aarch64
 #     cli-dir  docker, docker-compose, docker-buildx from fetch-cli.sh; with it
-#              the full `kiri` package is built too, else only `kiri-lite`
+#              the full `piri` package is built too, else only `piri-lite`
 #     window   kiri built with --features window for this arch (glibc, GTK 3,
 #              WebKitGTK 4.1); with it the full package gets the window as
 #              /usr/lib/kiri/kiri-window, its launcher and icons, and depends
 #              on GTK and WebKitGTK. Without it, `kiri ui` says there's none.
 # Packages:
-#   kiri-lite  the engine: kiri, kiri-init, the systemd unit        (~2 MB)
-#   kiri       the same plus the docker CLI, Compose and buildx      (~60 MB)
+#   piri-lite  the engine: kiri, kiri-init, the systemd unit        (~2 MB)
+#   piri       the same plus the docker CLI, Compose and buildx      (~60 MB)
 #              and the window when one is given
+# Both replace the packages named kiri and kiri-lite (the names before the rebrand).
 # Needs dpkg-deb (any Debian/Ubuntu, also in WSL) and rpmbuild (apt install rpm).
 # Either tool missing: those packages are skipped with a note.
 set -euo pipefail
@@ -125,8 +126,8 @@ build_deb() { # name full(0|1)
   install -m 644 "$root/LICENSE" "$root/NOTICE" "$pkg/usr/share/doc/$name/"
   cat > "$pkg/usr/share/doc/$name/copyright" <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: kiri
-Source: https://github.com/libracoder/kiri
+Upstream-Name: piri
+Source: https://github.com/mehrtat/piri
 
 Files: *
 Copyright: 2026 Piri
@@ -144,7 +145,7 @@ License: Apache-2.0
 EOF
   fi
   local size; size=$(du -sk "$pkg/usr" | cut -f1)
-  if [ "$full" = 1 ]; then other=kiri-lite; else other=kiri; fi
+  if [ "$full" = 1 ]; then other=piri-lite old=kiri; else other=piri old=kiri-lite; fi
   cat > "$pkg/DEBIAN/control" <<EOF
 Package: $name
 Version: $version
@@ -154,8 +155,9 @@ Architecture: $deb_arch
 Installed-Size: $size
 Maintainer: Piri <kiri@canestack.com>
 Homepage: https://runkiri.com
-Conflicts: $other
-Replaces: $other
+Provides: $old
+Conflicts: $other, kiri-lite, kiri
+Replaces: $other, kiri-lite, kiri
 $([ "$full" = 1 ] || echo "Suggests: docker-cli | docker.io")
 $([ "$full" = 1 ] && [ -n "$window" ] && echo "Depends: libc6 (>= $(glibc_floor "$window" || ldd --version | sed -n '1s/.* //p')), libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0")
 $(# apparmor: apparmor_parser, with which the engine loads its container
@@ -218,15 +220,15 @@ build_rpm() { # name full(0|1)
 }
 
 if command -v dpkg-deb >/dev/null; then
-  build_deb kiri-lite 0
-  [ -n "$clidir" ] && build_deb kiri 1
+  build_deb piri-lite 0
+  [ -n "$clidir" ] && build_deb piri 1
 else
   echo "dpkg-deb not found: no .deb" >&2
 fi
 if command -v rpmbuild >/dev/null; then
-  build_rpm kiri-lite 0
-  [ -n "$clidir" ] && build_rpm kiri 1
+  build_rpm piri-lite 0
+  [ -n "$clidir" ] && build_rpm piri 1
 else
   echo "rpmbuild not found: no .rpm (apt install rpm)" >&2
 fi
-[ -n "$clidir" ] || echo "(no cli-dir given: only kiri-lite; run fetch-cli.sh and pass its directory for the full kiri package)" >&2
+[ -n "$clidir" ] || echo "(no cli-dir given: only piri-lite; run fetch-cli.sh and pass its directory for the full piri package)" >&2

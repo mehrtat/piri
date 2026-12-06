@@ -1149,7 +1149,7 @@
   "The engine": "Движок",
   "The engine is running but not answering": "Движок работает, но не отвечает",
   "The engine is stopped": "Движок остановлен",
-  "The engine isn't here: reinstall the kiri package": "Движок не найден: переустановите пакет kiri",
+  "The engine isn't here: reinstall the piri package": "Движок не найден: переустановите пакет piri",
   "The engine still runs Piri {version}": "Движок всё ещё работает на Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Движок всё ещё работает на {version}. Перезапуск остановит запущенные контейнеры, а контейнеры с политикой перезапуска запустятся снова.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "При первом сканировании скачивается Grype и его база данных — около 230 МБ (3 ГБ в распакованном виде).",

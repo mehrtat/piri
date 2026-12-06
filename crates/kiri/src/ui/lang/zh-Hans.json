@@ -1149,7 +1149,7 @@
   "The engine": "引擎",
   "The engine is running but not answering": "引擎正在运行，但没有响应",
   "The engine is stopped": "引擎已停止",
-  "The engine isn't here: reinstall the kiri package": "找不到引擎：请重新安装 kiri 软件包",
+  "The engine isn't here: reinstall the piri package": "找不到引擎：请重新安装 piri 软件包",
   "The engine still runs Piri {version}": "引擎仍在运行 Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "引擎仍在运行 {version}。重启引擎会停止运行中的容器，设有重启策略的容器会重新启动。",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "首次扫描会下载 Grype 及其数据库，约 230 MB（解压后 3 GB）。",

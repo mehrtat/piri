@@ -1149,7 +1149,7 @@
   "The engine": "بزوێنەر",
   "The engine is running but not answering": "بزوێنەر کاردەکات بەڵام وەڵام ناداتەوە",
   "The engine is stopped": "بزوێنەر وەستاوە",
-  "The engine isn't here: reinstall the kiri package": "بزوێنەر لێرە نییە: پاکێجی kiri دووبارە دابمەزرێنەوە",
+  "The engine isn't here: reinstall the piri package": "بزوێنەر لێرە نییە: پاکێجی piri دووبارە دابمەزرێنەوە",
   "The engine still runs Piri {version}": "بزوێنەر هێشتا Piri {version} کاردەخات",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "بزوێنەر هێشتا {version} کاردەخات. دەستپێکردنەوەی کۆنتەینەرە کاراکان ڕادەگرێت، و ئەوانەی سیاسەتی دەستپێکردنەوەیان هەیە دووبارە دەست پێدەکەنەوە.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "یەکەم پشکنین Grype و بنکەدراوەکەی دادەگرێت، نزیکەی 230 MB (3 GB دوای کردنەوە).",

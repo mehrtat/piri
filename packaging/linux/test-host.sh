@@ -25,7 +25,7 @@ if pgrep -x kiri >/dev/null; then
 fi
 
 if command -v dpkg >/dev/null; then fmt=deb; else fmt=rpm; fi
-# The package file for kiri or kiri-lite (kiri-[0-9]* so kiri doesn't match kiri-lite).
+# The package file for piri or piri-lite (piri-[0-9]* so piri doesn't match piri-lite).
 pkgfile() { if [ "$fmt" = deb ]; then ls "$out"/${1}_*.deb 2>/dev/null; else ls "$out"/${1}-[0-9]*.rpm 2>/dev/null; fi; }
 
 host_test() { # name full(0|1)
@@ -119,8 +119,8 @@ host_test() { # name full(0|1)
   [ "$full" = 1 ] && check "docker alternative withdrawn" "test ! -e /usr/bin/docker || ! readlink -f /usr/bin/docker | grep -q libexec/kiri"
 }
 
-host_test kiri-lite 0
-[ -n "$(pkgfile kiri)" ] && host_test kiri 1
+host_test piri-lite 0
+[ -n "$(pkgfile piri)" ] && host_test piri 1
 echo
 echo "== $fail failed"
 exit $fail

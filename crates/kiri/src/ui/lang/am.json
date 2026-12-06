@@ -1149,7 +1149,7 @@
   "The engine": "ሞተሩ",
   "The engine is running but not answering": "ሞተሩ እየሠራ ነው ግን ምላሽ እየሰጠ አይደለም",
   "The engine is stopped": "ሞተሩ ቆሟል",
-  "The engine isn't here: reinstall the kiri package": "ሞተሩ እዚህ የለም፦ የkiri ፓኬጁን እንደገና ይጫኑ",
+  "The engine isn't here: reinstall the piri package": "ሞተሩ እዚህ የለም፦ የkiri ፓኬጁን እንደገና ይጫኑ",
   "The engine still runs Piri {version}": "ሞተሩ አሁንም Piri {version}ን እያሄደ ነው",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "ሞተሩ አሁንም {version}ን እያሄደ ነው። ዳግም ማስጀመሩ የሚሠሩ ኮንቴይነሮችን ያቆማል፣ የዳግም ማስጀመሪያ መመሪያ ያላቸው ደግሞ እንደገና ይጀምራሉ።",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "የመጀመሪያው ቅኝት Grypeን እና የውሂብ ጎታውን ያወርዳል፣ 230 MB ገደማ (ሲፈታ 3 GB)።",

@@ -1149,7 +1149,7 @@
   "The engine": "Շարժիչը",
   "The engine is running but not answering": "Շարժիչն աշխատում է, բայց չի պատասխանում",
   "The engine is stopped": "Շարժիչը կանգնեցված է",
-  "The engine isn't here: reinstall the kiri package": "Շարժիչը չի գտնվել՝ վերատեղադրեք kiri փաթեթը",
+  "The engine isn't here: reinstall the piri package": "Շարժիչը չի գտնվել՝ վերատեղադրեք piri փաթեթը",
   "The engine still runs Piri {version}": "Շարժիչը դեռ աշխատում է Piri {version} տարբերակով",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Շարժիչը դեռ աշխատում է {version} տարբերակով։ Վերագործարկումը կկանգնեցնի աշխատող կոնտեյներները, իսկ վերագործարկման քաղաքականություն ունեցողները նորից կգործարկվեն։",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Առաջին ստուգումը ներբեռնում է Grype-ը և դրա տվյալների բազան՝ մոտ 230 ՄԲ (3 ԳԲ՝ բացված վիճակում)։",

@@ -1149,7 +1149,7 @@
   "The engine": "Variklis",
   "The engine is running but not answering": "Variklis veikia, bet neatsako",
   "The engine is stopped": "Variklis sustabdytas",
-  "The engine isn't here: reinstall the kiri package": "Variklio nėra: iš naujo įdiekite kiri paketą",
+  "The engine isn't here: reinstall the piri package": "Variklio nėra: iš naujo įdiekite piri paketą",
   "The engine still runs Piri {version}": "Variklyje vis dar veikia Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Variklyje vis dar veikia {version}. Paleidus jį iš naujo, veikiantys konteineriai sustos, o tie, kurie turi paleidimo iš naujo taisyklę, vėl pasileis.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Pirmas skenavimas atsisiunčia Grype ir jo duomenų bazę – apie 230 MB (išpakavus 3 GB).",

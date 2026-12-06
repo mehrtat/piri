@@ -1149,7 +1149,7 @@
   "The engine": "Motorul",
   "The engine is running but not answering": "Motorul rulează, dar nu răspunde",
   "The engine is stopped": "Motorul este oprit",
-  "The engine isn't here: reinstall the kiri package": "Motorul lipsește: reinstalează pachetul kiri",
+  "The engine isn't here: reinstall the piri package": "Motorul lipsește: reinstalează pachetul piri",
   "The engine still runs Piri {version}": "Motorul rulează încă Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Motorul rulează încă {version}. Repornirea lui oprește containerele care rulează, iar cele cu politică de repornire pornesc din nou.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Prima scanare descarcă Grype și baza sa de date, cam 230 MB (3 GB despachetat).",
