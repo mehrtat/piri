@@ -42,5 +42,5 @@ case ":${PATH}:" in
 esac
 EOF
   install -d "$pkgdir/usr/share/licenses/$pkgname"
-  mv "$pkgdir/usr/share/doc/kiri/LICENSE" "$pkgdir/usr/share/doc/kiri/NOTICE" "$pkgdir/usr/share/licenses/$pkgname/"
+  mv "$pkgdir/usr/share/doc/piri/LICENSE" "$pkgdir/usr/share/doc/piri/NOTICE" "$pkgdir/usr/share/licenses/$pkgname/"
 }
