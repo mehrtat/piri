@@ -1149,7 +1149,7 @@
   "The engine": "Mühərrik",
   "The engine is running but not answering": "Mühərrik işləyir, lakin cavab vermir",
   "The engine is stopped": "Mühərrik dayandırılıb",
-  "The engine isn't here: reinstall the kiri package": "Mühərrik tapılmadı: kiri paketini yenidən quraşdırın",
+  "The engine isn't here: reinstall the piri package": "Mühərrik tapılmadı: piri paketini yenidən quraşdırın",
   "The engine still runs Piri {version}": "Mühərrik hələ də Piri {version} işlədir",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Mühərrik hələ də {version} işlədir. Onu yenidən başlatmaq işləyən konteynerləri dayandırır, yenidən başlatma siyasəti olanlar isə yenidən başlayır.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "İlk skan Grype-ı və onun verilənlər bazasını endirir: təxminən 230 MB (açıldıqda 3 GB).",
@@ -2076,5 +2076,17 @@
   "New token": "Yeni token",
   "Running while this window is open.": "Bu pəncərə açıq olduqca işləyir.",
   "Not running.": "İşləmir.",
-  "Off.": "Söndürülüb."
+  "Off.": "Söndürülüb.",
+  "Clients": "Müştərilər",
+  "Tools": "Alətlər",
+  "Connection": "Bağlantı",
+  "Connect": "Qoş",
+  "Connected": "Qoşulub",
+  "Not connected": "Qoşulmayıb",
+  "Not installed": "Quraşdırılmayıb",
+  "Only reads": "Yalnız oxuyur",
+  "Changes things": "Nəyisə dəyişir",
+  "Deletes things": "Nəyisə silir",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Qoşmaq Piri agentin öz ayarlarına əlavə edir. Agent Piri-ni özü işə salır, ona görə heç nə açıq qalmalı deyil və Alətlər ilə Bağlantıdakı açarlara tabe olur.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Agentin istifadə edə biləcəyi alətləri seçin. Yalnız oxumaq burada nə seçilməsindən asılı olmayaraq, nəyisə dəyişən hər aləti gizlədir."
 }

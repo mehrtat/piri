@@ -1149,7 +1149,7 @@
   "The engine": "Շարժիչը",
   "The engine is running but not answering": "Շարժիչն աշխատում է, բայց չի պատասխանում",
   "The engine is stopped": "Շարժիչը կանգնեցված է",
-  "The engine isn't here: reinstall the kiri package": "Շարժիչը չի գտնվել՝ վերատեղադրեք kiri փաթեթը",
+  "The engine isn't here: reinstall the piri package": "Շարժիչը չի գտնվել՝ վերատեղադրեք piri փաթեթը",
   "The engine still runs Piri {version}": "Շարժիչը դեռ աշխատում է Piri {version} տարբերակով",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Շարժիչը դեռ աշխատում է {version} տարբերակով։ Վերագործարկումը կկանգնեցնի աշխատող կոնտեյներները, իսկ վերագործարկման քաղաքականություն ունեցողները նորից կգործարկվեն։",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Առաջին ստուգումը ներբեռնում է Grype-ը և դրա տվյալների բազան՝ մոտ 230 ՄԲ (3 ԳԲ՝ բացված վիճակում)։",
@@ -2076,5 +2076,17 @@
   "New token": "Նոր թոքեն",
   "Running while this window is open.": "Աշխատում է, քանի դեռ այս պատուհանը բաց է։",
   "Not running.": "Չի աշխատում։",
-  "Off.": "Անջատված է։"
+  "Off.": "Անջատված է։",
+  "Clients": "Հաճախորդներ",
+  "Tools": "Գործիքներ",
+  "Connection": "Միացում",
+  "Connect": "Միացնել",
+  "Connected": "Միացված է",
+  "Not connected": "Միացված չէ",
+  "Not installed": "Տեղադրված չէ",
+  "Only reads": "Միայն կարդում է",
+  "Changes things": "Ինչ-որ բան փոխում է",
+  "Deletes things": "Ինչ-որ բան ջնջում է",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Միացումը Piri-ն ավելացնում է գործակալի սեփական կարգավորումներին։ Գործակալն ինքն է գործարկում Piri-ն, ուստի ոչինչ բաց պահել պետք չէ, և այն հետևում է Գործիքներ և Միացում բաժինների անջատիչներին։",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Ընտրեք գործիքները, որոնք գործակալը կարող է օգտագործել։ «Միայն կարդալու» ռեժիմը թաքցնում է ամեն գործիք, որը ինչ-որ բան փոխում է՝ անկախ այստեղի ընտրությունից։"
 }

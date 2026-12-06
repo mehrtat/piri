@@ -1149,7 +1149,7 @@
   "The engine": "Dvijok",
   "The engine is running but not answering": "Dvijok ishlamoqda, lekin javob bermayapti",
   "The engine is stopped": "Dvijok toʻxtatilgan",
-  "The engine isn't here: reinstall the kiri package": "Dvijok topilmadi: kiri paketini qayta oʻrnating",
+  "The engine isn't here: reinstall the piri package": "Dvijok topilmadi: piri paketini qayta oʻrnating",
   "The engine still runs Piri {version}": "Dvijokda hali ham Piri {version} ishlamoqda",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Dvijokda hali ham {version} ishlamoqda. Uni qayta ishga tushirish ishlayotgan konteynerlarni toʻxtatadi, qayta ishga tushirish siyosati borlari esa yana ishga tushadi.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Birinchi skanerlash Grype va uning maʼlumotlar bazasini yuklab oladi, taxminan 230 MB (ochilgandan keyin 3 GB).",
@@ -2076,5 +2076,17 @@
   "New token": "Yangi token",
   "Running while this window is open.": "Bu oyna ochiq turganda ishlaydi.",
   "Not running.": "Ishlamayapti.",
-  "Off.": "O‘chiq."
+  "Off.": "O‘chiq.",
+  "Clients": "Mijozlar",
+  "Tools": "Vositalar",
+  "Connection": "Ulanish",
+  "Connect": "Ulash",
+  "Connected": "Ulangan",
+  "Not connected": "Ulanmagan",
+  "Not installed": "O‘rnatilmagan",
+  "Only reads": "Faqat o‘qiydi",
+  "Changes things": "Nimanidir o‘zgartiradi",
+  "Deletes things": "Nimanidir o‘chiradi",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Ulash Piri’ni agentning o‘z sozlamalariga qo‘shadi. Agent Piri’ni o‘zi ishga tushiradi, shuning uchun hech narsa ochiq turishi shart emas va u Vositalar hamda Ulanishdagi tugmalarga amal qiladi.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Agent foydalana oladigan vositalarni tanlang. Faqat o‘qish bu yerda nima tanlangan bo‘lishidan qat’i nazar, nimanidir o‘zgartiradigan har bir vositani yashiradi."
 }

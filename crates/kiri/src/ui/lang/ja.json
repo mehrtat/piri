@@ -1149,7 +1149,7 @@
   "The engine": "エンジン",
   "The engine is running but not answering": "エンジンは実行中ですが応答していません",
   "The engine is stopped": "エンジンは停止しています",
-  "The engine isn't here: reinstall the kiri package": "エンジンが見つかりません：kiri パッケージを再インストールしてください",
+  "The engine isn't here: reinstall the piri package": "エンジンが見つかりません：piri パッケージを再インストールしてください",
   "The engine still runs Piri {version}": "エンジンはまだ Piri {version} を実行しています",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "エンジンはまだ {version} を実行しています。再起動すると実行中のコンテナは停止し、再起動ポリシーのあるコンテナは再び起動します。",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "最初のスキャンでは Grype とそのデータベース（約 230 MB、展開後 3 GB）をダウンロードします。",
@@ -2076,5 +2076,17 @@
   "New token": "新しいトークン",
   "Running while this window is open.": "このウィンドウが開いている間、動作します。",
   "Not running.": "動作していません。",
-  "Off.": "オフ。"
+  "Off.": "オフ。",
+  "Clients": "クライアント",
+  "Tools": "ツール",
+  "Connection": "接続",
+  "Connect": "接続",
+  "Connected": "接続済み",
+  "Not connected": "未接続",
+  "Not installed": "未インストール",
+  "Only reads": "読み取りのみ",
+  "Changes things": "変更を行う",
+  "Deletes things": "削除を行う",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "接続すると、エージェント自身の設定に Piri が追加されます。エージェントが Piri を自分で起動するので、何も開いておく必要はなく、「ツール」と「接続」のスイッチに従います。",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "エージェントが使えるツールを選びます。「読み取り専用」は、ここでの選択に関わらず、何かを変更するツールをすべて隠します。"
 }

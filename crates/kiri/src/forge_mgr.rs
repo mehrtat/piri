@@ -838,14 +838,14 @@ pub fn fetch_latest_release() -> io::Result<ForgeRelease> {
     if !is_valid_version(&rel.version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid kiri-forge release version {:?}", rel.version),
+            format!("invalid Piri Forge release version {:?}", rel.version),
         ));
     }
     let sha = rel.sha256.trim().to_ascii_lowercase();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid kiri-forge release sha256 {:?}", rel.sha256),
+            format!("invalid Piri Forge release sha256 {:?}", rel.sha256),
         ));
     }
     rel.sha256 = sha;
@@ -1658,7 +1658,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
         if !ok {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "kiri-forge update is not signed by Piri's Developer ID",
+                "Piri Forge update is not signed by Piri's Developer ID",
             ));
         }
     }

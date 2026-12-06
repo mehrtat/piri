@@ -99,7 +99,7 @@ Commands:
   status            Show which builder kiri build uses and Forge's version
   use forge         Build with Forge from now on (the default; use kiri is the same)
   use buildkit      Build with BuildKit from now on
-  check             Check for a newer standalone kiri-forge release
+  check             Check for a newer standalone Piri Forge release
   update [-y|--yes] Download, verify, and install the latest kiri-forge
 
 For one build:   kiri build --builder forge|buildkit ...
@@ -119,7 +119,7 @@ usage: piri forge [build] [OPTIONS] CONTEXT
 Build images with Forge (Piri's standalone build engine, kiri-forge), or manage
 standalone Forge releases and cache:
   kiri forge [OPTIONS] .       Build with Forge (`build` is optional)
-  kiri forge check             Check for a newer kiri-forge release
+  piri forge check             Check for a newer Piri Forge release
   kiri forge update [-y|--yes] Download, verify, and install the latest kiri-forge
   kiri forge SUBCOMMAND ...    Run `kiri-forge SUBCOMMAND` (build, images, rmi, du, prune, version)
 ";
@@ -647,7 +647,7 @@ pub(crate) fn check_info() -> io::Result<(Option<String>, String, bool, String)>
     if crate::client::alive() {
         let r = crate::client::request("GET", "/kiri/builder/check", None)?;
         if !r.ok() {
-            return Err(io::Error::other(format!("could not check for kiri-forge updates: {}", r.error())));
+            return Err(io::Error::other(format!("could not check for Piri Forge updates: {}", r.error())));
         }
         let v = r.json();
         Ok((

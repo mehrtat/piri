@@ -1149,7 +1149,7 @@
   "The engine": "Движок",
   "The engine is running but not answering": "Движок работает, но не отвечает",
   "The engine is stopped": "Движок остановлен",
-  "The engine isn't here: reinstall the kiri package": "Движок не найден: переустановите пакет kiri",
+  "The engine isn't here: reinstall the piri package": "Движок не найден: переустановите пакет piri",
   "The engine still runs Piri {version}": "Движок всё ещё работает на Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Движок всё ещё работает на {version}. Перезапуск остановит запущенные контейнеры, а контейнеры с политикой перезапуска запустятся снова.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "При первом сканировании скачивается Grype и его база данных — около 230 МБ (3 ГБ в распакованном виде).",
@@ -2076,5 +2076,17 @@
   "New token": "Новый токен",
   "Running while this window is open.": "Работает, пока это окно открыто.",
   "Not running.": "Не запущен.",
-  "Off.": "Выключено."
+  "Off.": "Выключено.",
+  "Clients": "Клиенты",
+  "Tools": "Инструменты",
+  "Connection": "Подключение",
+  "Connect": "Подключить",
+  "Connected": "Подключено",
+  "Not connected": "Не подключено",
+  "Not installed": "Не установлено",
+  "Only reads": "Только читает",
+  "Changes things": "Меняет данные",
+  "Deletes things": "Удаляет данные",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "При подключении Piri добавляется в собственные настройки агента. Агент сам запускает Piri, поэтому ничего не нужно держать открытым, и он следует переключателям во вкладках «Инструменты» и «Подключение».",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Выберите инструменты, которыми может пользоваться агент. «Только чтение» скрывает все инструменты, что-то меняющие, независимо от выбора здесь."
 }

@@ -1149,7 +1149,7 @@
   "The engine": "El motor",
   "The engine is running but not answering": "El motor está en marcha pero no responde",
   "The engine is stopped": "El motor está detenido",
-  "The engine isn't here: reinstall the kiri package": "El motor no está aquí: reinstala el paquete kiri",
+  "The engine isn't here: reinstall the piri package": "El motor no está aquí: reinstala el paquete piri",
   "The engine still runs Piri {version}": "El motor sigue ejecutando Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "El motor sigue ejecutando {version}. Reiniciarlo detiene los contenedores en marcha, y los que tienen política de reinicio vuelven a iniciarse.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "El primer análisis descarga Grype y su base de datos, unos 230 MB (3 GB descomprimido).",
@@ -2076,5 +2076,17 @@
   "New token": "Token nuevo",
   "Running while this window is open.": "Activo mientras esta ventana esté abierta.",
   "Not running.": "No está en marcha.",
-  "Off.": "Desactivado."
+  "Off.": "Desactivado.",
+  "Clients": "Clientes",
+  "Tools": "Herramientas",
+  "Connection": "Conexión",
+  "Connect": "Conectar",
+  "Connected": "Conectado",
+  "Not connected": "Sin conectar",
+  "Not installed": "No instalado",
+  "Only reads": "Solo lee",
+  "Changes things": "Cambia cosas",
+  "Deletes things": "Elimina cosas",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Al conectar, Piri se añade a los ajustes del agente. El agente inicia Piri por sí mismo, así que nada tiene que quedar abierto, y sigue los interruptores de Herramientas y Conexión.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Elige las herramientas que un agente puede usar. Solo lectura oculta toda herramienta que cambie algo, sea lo que sea que elijas aquí."
 }

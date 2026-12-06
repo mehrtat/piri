@@ -1149,7 +1149,7 @@
   "The engine": "Двигателят",
   "The engine is running but not answering": "Двигателят работи, но не отговаря",
   "The engine is stopped": "Двигателят е спрян",
-  "The engine isn't here: reinstall the kiri package": "Двигателят липсва: инсталирайте отново пакета kiri",
+  "The engine isn't here: reinstall the piri package": "Двигателят липсва: инсталирайте отново пакета piri",
   "The engine still runs Piri {version}": "Двигателят още работи с Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Двигателят още работи с {version}. Рестартирането спира работещите контейнери, а тези с правило за рестартиране се стартират отново.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Първото сканиране изтегля Grype и базата му данни – около 230 MB (3 GB разархивирани).",
@@ -2076,5 +2076,17 @@
   "New token": "Нов токен",
   "Running while this window is open.": "Работи, докато този прозорец е отворен.",
   "Not running.": "Не работи.",
-  "Off.": "Изключено."
+  "Off.": "Изключено.",
+  "Clients": "Клиенти",
+  "Tools": "Инструменти",
+  "Connection": "Връзка",
+  "Connect": "Свързване",
+  "Connected": "Свързан",
+  "Not connected": "Не е свързан",
+  "Not installed": "Не е инсталиран",
+  "Only reads": "Само чете",
+  "Changes things": "Променя неща",
+  "Deletes things": "Изтрива неща",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Свързването добавя Piri към собствените настройки на агента. Агентът сам стартира Piri, така че нищо не трябва да остава отворено, и следва превключвателите в Инструменти и Връзка.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Изберете инструментите, които агентът може да използва. „Само за четене“ скрива всеки инструмент, който променя нещо, независимо от избора тук."
 }

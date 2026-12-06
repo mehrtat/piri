@@ -8,7 +8,7 @@
 //! a browser could read as another host.
 
 /// Piri's own pages, opened as they are written.
-const EXACT: [&str; 15] = [
+const EXACT: [&str; 14] = [
     "https://runkiri.com",
     "https://runkiri.com/releases/",
     // This fork's releases: where its window sends a Linux update.
@@ -19,8 +19,7 @@ const EXACT: [&str; 15] = [
     "https://kiri.canestack.com",
     "https://discord.gg/K5A8wuqcC",
     "https://x.com/runkiri",
-    "https://github.com/libracoder/kiri",
-    "https://github.com/libracoder/kiri/issues/new",
+    "https://github.com/mehrtat/piri/issues/new",
     "https://github.com/anchore/grype",
     "https://github.com/login/device",
     "https://login.docker.com/activate",
@@ -130,8 +129,7 @@ mod tests {
             "https://kiri.canestack.com",
             "https://discord.gg/K5A8wuqcC",
             "https://x.com/runkiri",
-            "https://github.com/libracoder/kiri",
-            "https://github.com/libracoder/kiri/issues/new",
+            "https://github.com/mehrtat/piri/issues/new",
             "https://github.com/anchore/grype",
             "https://github.com/login/device",
             "https://login.docker.com/activate",

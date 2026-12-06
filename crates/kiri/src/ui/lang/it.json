@@ -1149,7 +1149,7 @@
   "The engine": "Il motore",
   "The engine is running but not answering": "Il motore è in esecuzione ma non risponde",
   "The engine is stopped": "Il motore è fermo",
-  "The engine isn't here: reinstall the kiri package": "Il motore non c'è: reinstalla il pacchetto kiri",
+  "The engine isn't here: reinstall the piri package": "Il motore non c'è: reinstalla il pacchetto piri",
   "The engine still runs Piri {version}": "Il motore esegue ancora Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Il motore esegue ancora {version}. Riavviarlo ferma i container in esecuzione e quelli con un criterio di riavvio ripartono.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "La prima scansione scarica Grype e il suo database, circa 230 MB (3 GB decompresso).",
@@ -2076,5 +2076,17 @@
   "New token": "Nuovo token",
   "Running while this window is open.": "Attivo finché questa finestra è aperta.",
   "Not running.": "Non attivo.",
-  "Off.": "Disattivato."
+  "Off.": "Disattivato.",
+  "Clients": "Client",
+  "Tools": "Strumenti",
+  "Connection": "Connessione",
+  "Connect": "Connetti",
+  "Connected": "Connesso",
+  "Not connected": "Non connesso",
+  "Not installed": "Non installato",
+  "Only reads": "Solo lettura",
+  "Changes things": "Modifica cose",
+  "Deletes things": "Elimina cose",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Connettere aggiunge Piri alle impostazioni dell'agente. L'agente avvia Piri da sé, quindi nulla deve restare aperto, e segue gli interruttori di Strumenti e Connessione.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Scegli gli strumenti che un agente può usare. Sola lettura nasconde ogni strumento che modifica qualcosa, qualunque cosa sia scelta qui."
 }

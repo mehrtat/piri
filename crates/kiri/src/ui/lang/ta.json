@@ -1149,7 +1149,7 @@
   "The engine": "இன்ஜின்",
   "The engine is running but not answering": "இன்ஜின் இயங்குகிறது, ஆனால் பதிலளிக்கவில்லை",
   "The engine is stopped": "இன்ஜின் நிறுத்தப்பட்டுள்ளது",
-  "The engine isn't here: reinstall the kiri package": "இன்ஜின் இங்கே இல்லை: kiri package-ஐ மீண்டும் நிறுவவும்",
+  "The engine isn't here: reinstall the piri package": "இன்ஜின் இங்கே இல்லை: piri package-ஐ மீண்டும் நிறுவவும்",
   "The engine still runs Piri {version}": "இன்ஜின் இன்னும் Piri {version}-ஐ இயக்குகிறது",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "இன்ஜின் இன்னும் {version}-ஐ இயக்குகிறது. மறுதொடக்கினால் இயங்கும் கன்டெய்னர்கள் நிற்கும், மறுதொடக்கக் கொள்கை உள்ளவை மீண்டும் தொடங்கும்.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "முதல் ஸ்கேன் Grype-ஐயும் அதன் தரவுத்தளத்தையும் பதிவிறக்கும், சுமார் 230 MB (விரித்தபின் 3 GB).",
@@ -2076,5 +2076,17 @@
   "New token": "புதிய டோக்கன்",
   "Running while this window is open.": "இந்த சாளரம் திறந்திருக்கும் வரை இயங்குகிறது.",
   "Not running.": "இயங்கவில்லை.",
-  "Off.": "அணைக்கப்பட்டது."
+  "Off.": "அணைக்கப்பட்டது.",
+  "Clients": "கிளையன்ட்கள்",
+  "Tools": "கருவிகள்",
+  "Connection": "இணைப்பு",
+  "Connect": "இணை",
+  "Connected": "இணைக்கப்பட்டது",
+  "Not connected": "இணைக்கப்படவில்லை",
+  "Not installed": "நிறுவப்படவில்லை",
+  "Only reads": "படிக்க மட்டும்",
+  "Changes things": "எதையாவது மாற்றும்",
+  "Deletes things": "எதையாவது நீக்கும்",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "இணைத்தால் Piri முகவரின் சொந்த அமைப்புகளில் சேர்க்கப்படும். முகவர் Piri-ஐத் தானே தொடங்குவதால் எதுவும் திறந்திருக்க வேண்டியதில்லை, மேலும் கருவிகள், இணைப்பு ஆகியவற்றின் சுவிட்சுகளைப் பின்பற்றும்.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "ஒரு முகவர் பயன்படுத்தக்கூடிய கருவிகளைத் தேர்ந்தெடுங்கள். படிக்க மட்டும் என்பது இங்கே எதைத் தேர்ந்தாலும், எதையாவது மாற்றும் ஒவ்வொரு கருவியையும் மறைக்கும்."
 }

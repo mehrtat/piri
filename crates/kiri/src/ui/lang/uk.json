@@ -1149,7 +1149,7 @@
   "The engine": "Рушій",
   "The engine is running but not answering": "Рушій працює, але не відповідає",
   "The engine is stopped": "Рушій зупинено",
-  "The engine isn't here: reinstall the kiri package": "Рушій не знайдено: перевстановіть пакет kiri",
+  "The engine isn't here: reinstall the piri package": "Рушій не знайдено: перевстановіть пакет piri",
   "The engine still runs Piri {version}": "Рушій досі працює на Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Рушій досі працює на {version}. Перезапуск зупинить запущені контейнери, а ті, що мають політику перезапуску, запустяться знову.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Перше сканування завантажує Grype і його базу даних: близько 230 МБ (3 ГБ у розпакованому вигляді).",
@@ -2076,5 +2076,17 @@
   "New token": "Новий токен",
   "Running while this window is open.": "Працює, поки це вікно відкрите.",
   "Not running.": "Не запущено.",
-  "Off.": "Вимкнено."
+  "Off.": "Вимкнено.",
+  "Clients": "Клієнти",
+  "Tools": "Інструменти",
+  "Connection": "Підключення",
+  "Connect": "Підключити",
+  "Connected": "Підключено",
+  "Not connected": "Не підключено",
+  "Not installed": "Не встановлено",
+  "Only reads": "Лише читає",
+  "Changes things": "Змінює дані",
+  "Deletes things": "Видаляє дані",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Підключення додає Piri до власних налаштувань агента. Агент сам запускає Piri, тож нічого не треба тримати відкритим, і він дотримується перемикачів на вкладках «Інструменти» та «Підключення».",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Виберіть інструменти, якими може користуватися агент. «Лише читання» ховає всі інструменти, що щось змінюють, незалежно від вибору тут."
 }

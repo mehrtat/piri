@@ -2507,9 +2507,9 @@ pub fn on_tray(cmd: &str) {
 /// page, one of Piri's releases on GitHub or Piri Forge's repository there is
 /// opened.
 fn notes_url_ok(url: &str) -> bool {
-    const FORGE: &str = "https://github.com/libracoder/kiri-forge";
-    url == FORGE
-        || ["https://runkiri.com/", "https://github.com/libracoder/kiri/releases/", "https://github.com/libracoder/kiri-forge/"]
+    const RELEASES: &str = "https://github.com/mehrtat/piri/releases";
+    url == RELEASES
+        || ["https://runkiri.com/", "https://github.com/mehrtat/piri/releases/"]
             .iter()
             .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.contains("..") && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~/#".contains(&b))))
 }
@@ -2521,19 +2521,18 @@ mod notes_url_tests {
     #[test]
     fn only_runkiri_and_kiri_releases_open() {
         assert!(notes_url_ok("https://runkiri.com/blog/kiri-0-3-0/"));
-        assert!(notes_url_ok("https://github.com/libracoder/kiri/releases/tag/v0.3.0"));
-        assert!(notes_url_ok("https://github.com/libracoder/kiri-forge"));
-        assert!(notes_url_ok("https://github.com/libracoder/kiri-forge/releases"));
+        assert!(notes_url_ok("https://github.com/mehrtat/piri/releases/tag/v0.3.0"));
+        assert!(notes_url_ok("https://github.com/mehrtat/piri/releases"));
         for bad in [
             "https://github.com/other/repo",
-            "https://github.com/libracoder/kiri/issues/1",
-            "https://github.com/libracoder/kiri-forge-other",
-            "https://github.com/libracoder/kiri/releases/../../../other/repo",
+            "https://github.com/mehrtat/piri/issues/1",
+            "https://github.com/mehrtat/piri-other",
+            "https://github.com/libracoder/kiri/releases/tag/v0.3.0",
+            "https://github.com/mehrtat/piri/releases/../../../other/repo",
             "https://runkiri.com/../x",
-            "https://github.com/libracoder/kiri-forge/x?y",
-            "https://github.com.evil.example/libracoder/kiri/releases/",
-            "http://github.com/libracoder/kiri/releases/x",
-            "https://github.com/libracoder/kiri/releases/x?y",
+            "https://github.com/mehrtat/piri/releases/x?y",
+            "https://github.com.evil.example/mehrtat/piri/releases/",
+            "http://github.com/mehrtat/piri/releases/x",
             "https://runkiri.com/@x",
         ] {
             assert!(!notes_url_ok(bad), "{bad}");

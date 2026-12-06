@@ -71,6 +71,9 @@ mod doctor;
 // `piri mcp`: Piri as an MCP server for coding agents, on stdio or HTTP.
 #[cfg(any(unix, windows))]
 mod mcp;
+// Settings → MCP → Clients: pointing the coding agents on this computer at it.
+#[cfg(any(unix, windows))]
+mod mcp_clients;
 // `kiri engine`: start, stop, restart and inspect Piri's engine (#983).
 #[cfg(any(unix, windows))]
 mod engine_cli;
@@ -696,7 +699,7 @@ fn window(args: &[String]) -> std::io::Result<()> {
     if !std::path::Path::new(WINDOW).exists() {
         return Err(std::io::Error::other(
             "this Piri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
-             kiri-lite and the ARM packages are the engine and CLI only",
+             piri-lite and the ARM packages are the engine and CLI only",
         ));
     }
     let mut cmd = std::process::Command::new(WINDOW);

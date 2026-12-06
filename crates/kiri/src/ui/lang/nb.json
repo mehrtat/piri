@@ -1149,7 +1149,7 @@
   "The engine": "Motoren",
   "The engine is running but not answering": "Motoren kjører, men svarer ikke",
   "The engine is stopped": "Motoren er stoppet",
-  "The engine isn't here: reinstall the kiri package": "Motoren finnes ikke: installer kiri-pakken på nytt",
+  "The engine isn't here: reinstall the piri package": "Motoren finnes ikke: installer piri-pakken på nytt",
   "The engine still runs Piri {version}": "Motoren kjører fortsatt Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Motoren kjører fortsatt {version}. Omstart stopper kjørende containere, og de med en omstartsregel starter igjen.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Den første skanningen laster ned Grype og databasen, ca. 230 MB (3 GB utpakket).",
@@ -2076,5 +2076,17 @@
   "New token": "Nytt token",
   "Running while this window is open.": "Kjører så lenge dette vinduet er åpent.",
   "Not running.": "Kjører ikke.",
-  "Off.": "Av."
+  "Off.": "Av.",
+  "Clients": "Klienter",
+  "Tools": "Verktøy",
+  "Connection": "Tilkobling",
+  "Connect": "Koble til",
+  "Connected": "Tilkoblet",
+  "Not connected": "Ikke tilkoblet",
+  "Not installed": "Ikke installert",
+  "Only reads": "Leser bare",
+  "Changes things": "Endrer ting",
+  "Deletes things": "Sletter ting",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Når du kobler til, legges Piri til i agentens egne innstillinger. Agenten starter Piri selv, så ingenting må stå åpent, og den følger bryterne under Verktøy og Tilkobling.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Velg verktøyene en agent kan bruke. Skrivebeskyttet skjuler alle verktøy som endrer noe, uansett hva som er valgt her."
 }

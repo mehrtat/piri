@@ -3,7 +3,7 @@
 #   DOCKER_HOST=unix:///run/kiri/docker.sock packaging/linux/test.sh <outdir> [docker CLI] [static docker CLI dir]
 # Needs any Docker-compatible engine (Piri itself works) and, for the package
 # listings, dpkg-deb and rpm on this machine.
-# For each of kiri-lite and kiri:
+# For each of piri-lite and piri:
 # 1. lists the .deb and .rpm and their scripts;
 # 2. in a privileged Ubuntu container: installs the .deb, starts the engine the
 #    way the unit would (no systemd there), runs a container through it (the
@@ -109,8 +109,8 @@ test_package() { # name full(0|1)
   [ $code -ne 0 ] && sed 's/^/         /' "$tmp/rpm-test.log" | tail -5
 }
 
-test_package kiri-lite 0
-ls "$out"/kiri_*.deb >/dev/null 2>&1 && test_package kiri 1
+test_package piri-lite 0
+ls "$out"/piri_*.deb >/dev/null 2>&1 && test_package piri 1
 echo
 echo "== $fail failed"
 exit $fail

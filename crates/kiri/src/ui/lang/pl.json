@@ -1149,7 +1149,7 @@
   "The engine": "Silnik",
   "The engine is running but not answering": "Silnik działa, ale nie odpowiada",
   "The engine is stopped": "Silnik jest zatrzymany",
-  "The engine isn't here: reinstall the kiri package": "Brak silnika: zainstaluj ponownie pakiet kiri",
+  "The engine isn't here: reinstall the piri package": "Brak silnika: zainstaluj ponownie pakiet piri",
   "The engine still runs Piri {version}": "Silnik nadal działa na Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Silnik nadal działa na {version}. Ponowne uruchomienie zatrzyma działające kontenery, a te z zasadą ponownego uruchamiania wystartują znowu.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Pierwszy skan pobiera Grype i jego bazę danych, około 230 MB (3 GB po rozpakowaniu).",
@@ -2076,5 +2076,17 @@
   "New token": "Nowy token",
   "Running while this window is open.": "Działa, dopóki to okno jest otwarte.",
   "Not running.": "Nie działa.",
-  "Off.": "Wyłączone."
+  "Off.": "Wyłączone.",
+  "Clients": "Klienci",
+  "Tools": "Narzędzia",
+  "Connection": "Połączenie",
+  "Connect": "Połącz",
+  "Connected": "Połączono",
+  "Not connected": "Nie połączono",
+  "Not installed": "Nie zainstalowano",
+  "Only reads": "Tylko czyta",
+  "Changes things": "Zmienia rzeczy",
+  "Deletes things": "Usuwa rzeczy",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Połączenie dodaje Piri do ustawień agenta. Agent sam uruchamia Piri, więc nic nie musi pozostać otwarte, i stosuje przełączniki z Narzędzi i Połączenia.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Wybierz narzędzia, z których agent może korzystać. Tylko do odczytu ukrywa każde narzędzie, które coś zmienia, niezależnie od wyboru tutaj."
 }

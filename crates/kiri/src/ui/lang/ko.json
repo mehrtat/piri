@@ -1149,7 +1149,7 @@
   "The engine": "엔진",
   "The engine is running but not answering": "엔진이 실행 중이지만 응답하지 않습니다",
   "The engine is stopped": "엔진이 중지되었습니다",
-  "The engine isn't here: reinstall the kiri package": "엔진이 없습니다: kiri 패키지를 다시 설치하세요",
+  "The engine isn't here: reinstall the piri package": "엔진이 없습니다: piri 패키지를 다시 설치하세요",
   "The engine still runs Piri {version}": "엔진이 아직 Piri {version}을(를) 실행 중입니다",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "엔진이 아직 {version}을(를) 실행 중입니다. 다시 시작하면 실행 중인 컨테이너가 중지되고, 재시작 정책이 있는 컨테이너는 다시 시작됩니다.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "첫 스캔 때 Grype와 데이터베이스를 다운로드합니다. 약 230 MB(압축 해제 시 3 GB)입니다.",
@@ -2076,5 +2076,17 @@
   "New token": "새 토큰",
   "Running while this window is open.": "이 창이 열려 있는 동안 실행됩니다.",
   "Not running.": "실행 중이 아닙니다.",
-  "Off.": "꺼짐."
+  "Off.": "꺼짐.",
+  "Clients": "클라이언트",
+  "Tools": "도구",
+  "Connection": "연결",
+  "Connect": "연결",
+  "Connected": "연결됨",
+  "Not connected": "연결 안 됨",
+  "Not installed": "설치되지 않음",
+  "Only reads": "읽기만 함",
+  "Changes things": "변경함",
+  "Deletes things": "삭제함",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "연결하면 에이전트 자체 설정에 Piri가 추가됩니다. 에이전트가 Piri를 직접 시작하므로 열어 둘 것이 없고, 도구와 연결의 스위치를 따릅니다.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "에이전트가 사용할 수 있는 도구를 고르세요. 읽기 전용은 여기서 무엇을 고르든 무언가를 바꾸는 모든 도구를 숨깁니다."
 }

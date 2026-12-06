@@ -1149,7 +1149,7 @@
   "The engine": "Variklis",
   "The engine is running but not answering": "Variklis veikia, bet neatsako",
   "The engine is stopped": "Variklis sustabdytas",
-  "The engine isn't here: reinstall the kiri package": "Variklio nėra: iš naujo įdiekite kiri paketą",
+  "The engine isn't here: reinstall the piri package": "Variklio nėra: iš naujo įdiekite piri paketą",
   "The engine still runs Piri {version}": "Variklyje vis dar veikia Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Variklyje vis dar veikia {version}. Paleidus jį iš naujo, veikiantys konteineriai sustos, o tie, kurie turi paleidimo iš naujo taisyklę, vėl pasileis.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Pirmas skenavimas atsisiunčia Grype ir jo duomenų bazę – apie 230 MB (išpakavus 3 GB).",
@@ -2076,5 +2076,17 @@
   "New token": "Naujas raktas",
   "Running while this window is open.": "Veikia, kol šis langas atidarytas.",
   "Not running.": "Neveikia.",
-  "Off.": "Išjungta."
+  "Off.": "Išjungta.",
+  "Clients": "Klientai",
+  "Tools": "Įrankiai",
+  "Connection": "Ryšys",
+  "Connect": "Prijungti",
+  "Connected": "Prijungta",
+  "Not connected": "Neprijungta",
+  "Not installed": "Neįdiegta",
+  "Only reads": "Tik skaito",
+  "Changes things": "Keičia daiktus",
+  "Deletes things": "Trina daiktus",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Prijungiant Piri įtraukiamas į paties agento nustatymus. Agentas pats paleidžia Piri, todėl nieko nereikia laikyti atidaryto, ir jis laikosi jungiklių skiltyse Įrankiai ir Ryšys.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Pasirinkite įrankius, kuriuos agentas gali naudoti. Tik skaitymas paslepia kiekvieną įrankį, kuris ką nors keičia, ką bepasirinktumėte čia."
 }

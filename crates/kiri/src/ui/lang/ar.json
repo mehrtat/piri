@@ -1149,7 +1149,7 @@
   "The engine": "المحرّك",
   "The engine is running but not answering": "المحرّك يعمل لكنه لا يستجيب",
   "The engine is stopped": "المحرّك متوقف",
-  "The engine isn't here: reinstall the kiri package": "المحرّك غير موجود: أعد تثبيت حزمة kiri",
+  "The engine isn't here: reinstall the piri package": "المحرّك غير موجود: أعد تثبيت حزمة piri",
   "The engine still runs Piri {version}": "ما زال المحرّك يعمل بإصدار Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "ما زال المحرّك يعمل بالإصدار {version}. إعادة تشغيله توقف الحاويات التي تعمل، وتبدأ من جديد تلك التي لها سياسة إعادة التشغيل.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "أول فحص ينزّل Grype وقاعدة بياناته، نحو 230 MB (3 GB بعد فك الضغط).",
@@ -2076,5 +2076,17 @@
   "New token": "رمز جديد",
   "Running while this window is open.": "يعمل ما دامت هذه النافذة مفتوحة.",
   "Not running.": "لا يعمل.",
-  "Off.": "متوقف."
+  "Off.": "متوقف.",
+  "Clients": "العملاء",
+  "Tools": "الأدوات",
+  "Connection": "الاتصال",
+  "Connect": "اتصال",
+  "Connected": "متصل",
+  "Not connected": "غير متصل",
+  "Not installed": "غير مثبّت",
+  "Only reads": "يقرأ فقط",
+  "Changes things": "يغيّر أشياء",
+  "Deletes things": "يحذف أشياء",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "يضيف الاتصال Piri إلى إعدادات الوكيل نفسه. يشغّل الوكيل Piri بنفسه فلا يلزم إبقاء شيء مفتوحًا، ويتبع المفاتيح في الأدوات والاتصال.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "اختر الأدوات التي يمكن للوكيل استخدامها. يخفي وضع القراءة فقط كل أداة تغيّر شيئًا، مهما اخترت هنا."
 }

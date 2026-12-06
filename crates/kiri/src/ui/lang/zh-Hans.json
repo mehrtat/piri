@@ -1149,7 +1149,7 @@
   "The engine": "引擎",
   "The engine is running but not answering": "引擎正在运行，但没有响应",
   "The engine is stopped": "引擎已停止",
-  "The engine isn't here: reinstall the kiri package": "找不到引擎：请重新安装 kiri 软件包",
+  "The engine isn't here: reinstall the piri package": "找不到引擎：请重新安装 piri 软件包",
   "The engine still runs Piri {version}": "引擎仍在运行 Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "引擎仍在运行 {version}。重启引擎会停止运行中的容器，设有重启策略的容器会重新启动。",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "首次扫描会下载 Grype 及其数据库，约 230 MB（解压后 3 GB）。",
@@ -2076,5 +2076,17 @@
   "New token": "新令牌",
   "Running while this window is open.": "此窗口打开期间运行。",
   "Not running.": "未运行。",
-  "Off.": "已关闭。"
+  "Off.": "已关闭。",
+  "Clients": "客户端",
+  "Tools": "工具",
+  "Connection": "连接",
+  "Connect": "连接",
+  "Connected": "已连接",
+  "Not connected": "未连接",
+  "Not installed": "未安装",
+  "Only reads": "只读取",
+  "Changes things": "会更改内容",
+  "Deletes things": "会删除内容",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "连接会把 Piri 添加到代理自己的设置中。代理会自行启动 Piri，因此无需保持任何窗口打开，并遵循“工具”和“连接”中的开关。",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "选择代理可以使用的工具。无论这里如何选择，“只读”都会隐藏所有会更改内容的工具。"
 }

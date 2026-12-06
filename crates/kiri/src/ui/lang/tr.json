@@ -1149,7 +1149,7 @@
   "The engine": "Engine",
   "The engine is running but not answering": "Engine çalışıyor ama yanıt vermiyor",
   "The engine is stopped": "Engine durduruldu",
-  "The engine isn't here: reinstall the kiri package": "Engine bulunamadı: kiri paketini yeniden yükleyin",
+  "The engine isn't here: reinstall the piri package": "Engine bulunamadı: piri paketini yeniden yükleyin",
   "The engine still runs Piri {version}": "Engine hâlâ Piri {version} çalıştırıyor",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Engine hâlâ {version} çalıştırıyor. Yeniden başlatmak çalışan konteynerleri durdurur; restart politikası olanlar yeniden başlar.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "İlk tarama Grype'ı ve veritabanını indirir: yaklaşık 230 MB (açılınca 3 GB).",
@@ -2076,5 +2076,17 @@
   "New token": "Yeni belirteç",
   "Running while this window is open.": "Bu pencere açık olduğu sürece çalışır.",
   "Not running.": "Çalışmıyor.",
-  "Off.": "Kapalı."
+  "Off.": "Kapalı.",
+  "Clients": "İstemciler",
+  "Tools": "Araçlar",
+  "Connection": "Bağlantı",
+  "Connect": "Bağlan",
+  "Connected": "Bağlı",
+  "Not connected": "Bağlı değil",
+  "Not installed": "Yüklü değil",
+  "Only reads": "Yalnızca okur",
+  "Changes things": "Bir şeyleri değiştirir",
+  "Deletes things": "Bir şeyleri siler",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Bağlanmak Piri'yi ajanın kendi ayarlarına ekler. Ajan Piri'yi kendisi başlatır, bu yüzden hiçbir şeyin açık kalması gerekmez ve Araçlar ile Bağlantı altındaki anahtarlara uyar.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Bir ajanın kullanabileceği araçları seçin. Salt okunur, burada ne seçilirse seçilsin, bir şeyi değiştiren her aracı gizler."
 }

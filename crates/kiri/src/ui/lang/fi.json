@@ -1149,7 +1149,7 @@
   "The engine": "Moottori",
   "The engine is running but not answering": "Moottori on käynnissä mutta ei vastaa",
   "The engine is stopped": "Moottori on pysäytetty",
-  "The engine isn't here: reinstall the kiri package": "Moottoria ei löydy: asenna kiri-paketti uudelleen",
+  "The engine isn't here: reinstall the piri package": "Moottoria ei löydy: asenna piri-paketti uudelleen",
   "The engine still runs Piri {version}": "Moottori ajaa yhä versiota Piri {version}",
   "The engine still runs {version}. Restarting it stops running containers, and those with a restart policy start again.": "Moottori ajaa yhä versiota {version}. Uudelleenkäynnistys pysäyttää käynnissä olevat kontit, ja ne, joilla on uudelleenkäynnistyskäytäntö, käynnistyvät uudelleen.",
   "The first scan downloads Grype and its database, about 230 MB (3 GB unpacked).": "Ensimmäinen tarkistus lataa Grypen ja sen tietokannan, noin 230 Mt (3 Gt purettuna).",
@@ -2076,5 +2076,17 @@
   "New token": "Uusi tunnus",
   "Running while this window is open.": "Käynnissä, kun tämä ikkuna on auki.",
   "Not running.": "Ei käynnissä.",
-  "Off.": "Pois."
+  "Off.": "Pois.",
+  "Clients": "Asiakkaat",
+  "Tools": "Työkalut",
+  "Connection": "Yhteys",
+  "Connect": "Yhdistä",
+  "Connected": "Yhdistetty",
+  "Not connected": "Ei yhdistetty",
+  "Not installed": "Ei asennettu",
+  "Only reads": "Vain lukee",
+  "Changes things": "Muuttaa asioita",
+  "Deletes things": "Poistaa asioita",
+  "Connecting adds Piri to the agent's own settings. The agent starts Piri itself, so nothing has to stay open, and it follows the switches under Tools and Connection.": "Yhdistäminen lisää Pirin agentin omiin asetuksiin. Agentti käynnistää Pirin itse, joten mitään ei tarvitse pitää auki, ja se noudattaa Työkalut- ja Yhteys-kohtien kytkimiä.",
+  "Choose the tools an agent can use. Read-only hides every tool that changes something, whatever is chosen here.": "Valitse työkalut, joita agentti saa käyttää. Vain luku piilottaa kaikki työkalut, jotka muuttavat jotain, riippumatta tässä tehdyistä valinnoista."
 }
