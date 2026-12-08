@@ -268,12 +268,12 @@ fi
 as_plain() { $D tag "$KIRI_REG/$1" "$1" >/dev/null 2>&1 && $D rmi "$KIRI_REG/$1" >/dev/null 2>&1; }
 
 section "engine"
-t version-server "Kiri" $D version
+t version-server "Piri" $D version
 t version-api "1.47" $D version --format '{{.Server.APIVersion}}'
 # What Testcontainers needs (#222, #121), asked as docker-java asks: a Docker
 # Engine version (Kiri's own beside it), the image's CMD for "Cmd": [], the
 # connection kept after a copy, log follow, one timestamp a line.
-t version-kiri-component "Kiri=" $D version --format '{{range .Server.Components}}{{.Name}}={{.Version}} {{end}}'
+t version-kiri-component "Piri=" $D version --format '{{range .Server.Components}}{{.Name}}={{.Version}} {{end}}'
 for c in version cmd keepalive close follow follow-created timestamps exec endpoints copy-after-start; do
   t "testcontainers-$c" "ok $c" python3 "$(dirname "$0")/testcontainers-api.py" "$SOCK" "$c"
 done
@@ -312,8 +312,8 @@ t body-too-large-chunked "413 exit 0" bash -c "curl -s -m 20 -o /dev/null -w '%{
 rm -f "$BIGBODY"
 $D rm -f e2e-close >/dev/null 2>&1
 # Ryuk mounts the engine's socket and talks to it from inside.
-t socket-mount-reaches-kiri "Kiri" $D run --rm -v "$SOCK:/var/run/docker.sock" docker:cli docker version --format '{{.Server.Platform.Name}}'
-t info-os "Kiri" $D info --format '{{.OperatingSystem}}'
+t socket-mount-reaches-kiri "Piri" $D run --rm -v "$SOCK:/var/run/docker.sock" docker:cli docker version --format '{{.Server.Platform.Name}}'
+t info-os "Piri" $D info --format '{{.OperatingSystem}}'
 t info-cgroup "2" $D info --format '{{.CgroupVersion}}'
 # Compose's `up` and `logs -f` read the daemon's time before they attach (#346).
 t info-system-time "$(date -u +%Y-%m-%dT)" $D info --format '{{.SystemTime}}'
@@ -694,7 +694,7 @@ t engine-start-brings-back "ss-us=true ss-al=true ss-user=false ss-no=false" bas
 for i in 1 2 3 4; do $D run -d --name ss-al$i --restart always alpine sleep 1d >/dev/null; done
 t engine-start-then-stop "204 204 204" bash -c "echo \$($POST http://d/kiri/stop) \$($POST http://d/kiri/wake) \$($POST http://d/kiri/stop)"
 t engine-start-then-stop-none-run "running: 0" bash -c "sleep 5; echo running: \$($D ps -q --filter name=ss- | wc -l | tr -d ' ')"
-t engine-start-then-stop-refused "Kiri is stopped" $D run --rm alpine true
+t engine-start-then-stop-refused "Piri is stopped" $D run --rm alpine true
 # And says what ends it, from the command line too (#93).
 t engine-stopped-says-kiri-start "kiri start" $D run --rm alpine true
 t engine-start-again "204" $POST http://d/kiri/wake

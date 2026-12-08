@@ -123,7 +123,7 @@ def check_version():
     # Testcontainers refuses an engine below 1.6.0; Kiri's own 0.x read as one.
     assert major >= 20, f"Version {v['Version']} is not a Docker Engine version"
     assert v.get("KiriVersion"), "no KiriVersion"
-    assert any(x["Name"] == "Kiri" for x in v["Components"]), "no Kiri component"
+    assert any(x["Name"] == "Piri" for x in v["Components"]), "no Piri component"
     _, _, i = c.request("GET", "/info")
     assert json.loads(i)["ServerVersion"] == v["Version"], "info's ServerVersion differs"
     return f"engine {v['Version']}, Kiri {v['KiriVersion']}"
