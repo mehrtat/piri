@@ -6,7 +6,7 @@
 # (ui/mod.rs, kiri-win). Releases take theirs from the tag instead.
 #   scripts/ci/test-version.sh
 set -eu
-last=$(curl -fsS --max-time 20 -A kiri-ci "${KIRI_LATEST_URL:-https://download.runkiri.com/latest.json}" | grep -Eo '"version":[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed -n 's/.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' || true)
+last=$(curl -fsSL --max-time 20 -A kiri-ci "${KIRI_LATEST_URL:-https://github.com/mehrtat/piri/releases/latest/download/latest.json}" | grep -Eo '"version":[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"' | head -1 | sed -n 's/.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' || true)
 if [ -n "$last" ]; then
   next=$(printf '%s\n' "$last" | awk -F. '{printf "%d.%d.%d", $1, $2, $3 + 1}')
 else
