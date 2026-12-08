@@ -137,6 +137,11 @@ mod wsl;
 mod share;
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
 mod ui;
+// The window's ask for a GitHub star (ui/ on the Mac and Linux, kiri-win on
+// Windows), and `kiri star-prompt` on every system.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
+#[cfg_attr(windows, allow(dead_code))]
+mod star;
 #[allow(dead_code)]
 mod weburl;
 #[cfg(unix)]
@@ -144,6 +149,10 @@ mod weburl;
 mod tools;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod update;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod update_err;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod version;
 
 const USAGE_LINES: &[&str] = &[
     "usage: piri COMMAND          docker's commands, on Piri: kiri run, ps, exec,",
@@ -160,6 +169,8 @@ const USAGE_LINES: &[&str] = &[
     "       piri setup [--use] [--no-agent] [--no-profiles] | kiri setup --uninstall",
     #[cfg(windows)]
     "       piri setup [--use]         ensure Piri's docker context and CLI plugins in ~/.docker",
+    #[cfg(any(unix, windows))]
+    "       piri star-prompt off|on    whether the window asks, once, for a star on GitHub",
     #[cfg(any(unix, windows))]
     "       piri build-with [docker|kiri|status]   which builder docker build uses",
     #[cfg(any(unix, windows))]
@@ -180,13 +191,15 @@ const USAGE_LINES: &[&str] = &[
     "       piri update [--check] [--forge] [-y|--yes]   update Piri or Forge (with a container: docker's update)",
     #[cfg(any(target_os = "linux", windows))]
     "       piri update --check | --forge [-y|--yes]   check for a newer Piri or update Forge (with a container: docker's update)",
+    #[cfg(any(target_os = "macos", windows))]
+    "       piri update --when-away [on|off]   after 14 days unopened, Piri downloads the newest version as it opens (asks before restarting)",
     "       piri doctor [--json]       whether Piri works here, and what to run when a part doesn't",
     #[cfg(any(unix, windows))]
     "       piri mcp [--read-only | --http ADDR | token]   Piri as an MCP server for coding agents (stdio; also over ssh)",
     "       piri diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]",
     "       piri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
     "       piri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
-    "       piri share PORT|CONTAINER [--name N] | share login | logout | status",
+    "       piri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
     "       piri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       piri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
     "       piri machine create NAME [--distro D] | list | shell NAME | stop | delete NAME",
@@ -220,6 +233,7 @@ const DAEMON_USAGE: &str = "usage: piri daemon";
 const RAW_USAGE: &str = "usage: piri raw run [--rm] [-e KEY=VALUE]... [-u USER] [-w DIR] [--timings] IMAGE [COMMAND...]\n       piri raw pull <image> | raw images | raw rmi <image>...";
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 const UI_USAGE: &str = "usage: piri ui [--start] [--view containers|images|volumes|networks|builds]";
+const STAR_PROMPT_USAGE: &str = "usage: piri star-prompt off|on";
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn parse_ui_args(rest: &[String]) -> std::io::Result<Option<(bool, Option<String>)>> {
@@ -323,6 +337,9 @@ enum Command<'a> {
     Docker(&'a [String]),
     #[cfg(windows)]
     Wsl(&'a [String]),
+    /// `kiri star-prompt off|on`: whether the window may ask for a star.
+    StarPrompt(bool),
+    StarPromptInvalid,
 }
 
 impl<'a> Command<'a> {
@@ -395,6 +412,11 @@ impl<'a> Command<'a> {
             Some("update") if !docker::is_container_update(&args[1..]) => Some(Command::Update(&args[1..])),
             #[cfg(unix)]
             Some("diag") => Some(Command::Diag(&args[1..])),
+            Some("star-prompt") => match (args.get(1).map(String::as_str), args.len()) {
+                (Some("off"), 2) => Some(Command::StarPrompt(false)),
+                (Some("on"), 2) => Some(Command::StarPrompt(true)),
+                _ => Some(Command::StarPromptInvalid),
+            },
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some("ui") => Some(Command::Ui(args)),
             // The native builder first, BuildKit for what it does not cover.
@@ -472,8 +494,8 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         return exit_cli(builderswitch::run_forge_windows_as(forge_args, Some(prog)), Some("forge"));
     }
-    let args: Vec<String> = raw_args.iter().skip(1).cloned().collect();
-    let parsed = Command::parse(&args);
+    let args = raw_args.get(1..).unwrap_or(&[]);
+    let parsed = Command::parse(args);
     match parsed {
         Some(Command::Help) => {
             println!("{}", usage());
@@ -638,6 +660,16 @@ fn main() -> ExitCode {
             Ok(Some((start, view))) => ui::run(start, view),
             Err(e) => Err(e),
         },
+        Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
+            println!("{STAR_PROMPT_USAGE}");
+            Ok(())
+        }
+        Some(Command::StarPromptInvalid) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, STAR_PROMPT_USAGE)),
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
+        Some(Command::StarPrompt(on)) => star_prompt(on),
+        // The static engine has no window, so no ask: the package's window says so, or that there is none.
+        #[cfg(all(target_os = "linux", not(feature = "window")))]
+        Some(Command::StarPrompt(_)) => window(args),
         // The static engine has no window: the package's own build of it.
         #[cfg(all(target_os = "linux", not(feature = "window")))]
         Some(Command::Ui(all)) => match parse_ui_args(&all[1..]) {
@@ -692,6 +724,50 @@ fn main() -> ExitCode {
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 const WINDOW: &str = "/usr/lib/kiri/kiri-window";
 
+/// Parses `LD_TRACE_LOADED_OBJECTS=1` stdout for dynamic libraries reported as
+/// `=> not found`, trimming whitespace and deduplicating in first-seen order.
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn missing_shared_libs(trace: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    for line in trace.lines() {
+        let Some((name, rhs)) = line.trim().split_once("=>") else {
+            continue;
+        };
+        if rhs.trim() == "not found" {
+            let name = name.trim();
+            if !name.is_empty() && !missing.iter().any(|m| m == name) {
+                missing.push(name.to_owned());
+            }
+        }
+    }
+    missing
+}
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn missing_window_libs_message(missing: &[String]) -> String {
+    format!(
+        "Piri's window needs GTK 3 and WebKitGTK 4.1 (missing: {}). \
+         Install libgtk-3-0 and libwebkit2gtk-4.1-0 (Debian/Ubuntu) or \
+         gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Piri from the terminal",
+        missing.join(", ")
+    )
+}
+
+/// `kiri star-prompt off|on`: kept in the window's settings (ui.json),
+/// as its Dismiss keeps it. Off never asks; on asks again once Piri has been
+/// used enough (star.rs).
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
+fn star_prompt(on: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let path = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Kiri").join("ui.json"));
+    #[cfg(not(windows))]
+    let path = ui::prefs_file();
+    let path = path.ok_or_else(|| std::io::Error::other("no folder for Piri's settings"))?;
+    star::set_asked(&path, !on).map_err(|e| std::io::Error::other(format!("could not save {}: {e}", path.display())))?;
+    println!("{}", if on { "Piri may ask for a star on GitHub once, after some use." } else { "Piri won't ask for a star on GitHub." });
+    Ok(())
+}
+
 /// `kiri ui` on Linux: runs the package's window, or says why there is none.
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 fn window(args: &[String]) -> std::io::Result<()> {
@@ -701,6 +777,17 @@ fn window(args: &[String]) -> std::io::Result<()> {
             "this Piri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
              piri-lite and the ARM packages are the engine and CLI only",
         ));
+    }
+    if let Ok(out) = std::process::Command::new(WINDOW)
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        let missing = missing_shared_libs(&String::from_utf8_lossy(&out.stdout));
+        if !missing.is_empty() {
+            return Err(std::io::Error::other(missing_window_libs_message(&missing)));
+        }
     }
     let mut cmd = std::process::Command::new(WINDOW);
     cmd.args(args);
@@ -780,6 +867,7 @@ mod tests {
                 "macOS help missing `piri setup` flags:\n{help}"
             );
             assert!(help.contains("piri update [--check]"), "macOS help missing `piri update [--check]`:\n{help}");
+            assert!(help.contains("piri update --when-away [on|off]"), "macOS help missing `piri update --when-away`:\n{help}");
             assert!(!cmds.contains(&"bridge"), "macOS help must not list Linux-only `bridge`:\n{help}");
         }
         #[cfg(target_os = "linux")]
@@ -788,6 +876,7 @@ mod tests {
             assert!(cmds.contains(&"update"), "Linux help missing `update`:\n{help}");
             assert!(help.contains("piri update --check"), "Linux help missing `piri update --check`:\n{help}");
             assert!(!help.contains("piri update [--check]"), "Linux help must not list macOS `kiri update [--check]`:\n{help}");
+            assert!(!help.contains("--when-away"), "Linux's package manager updates Piri: no `--when-away`:\n{help}");
             // `kiri setup` on Linux is the first-run checklist (onboarding.rs).
             assert!(cmds.contains(&"setup"), "Linux help missing `setup`:\n{help}");
             for mac_cmd in ["vm", "import", "bench", "boot"] {
@@ -801,6 +890,7 @@ mod tests {
             }
             assert!(help.contains("piri update --check"), "Windows help missing `piri update --check`:\n{help}");
             assert!(!help.contains("piri update [--check]"), "Windows help must not list macOS `kiri update [--check]`:\n{help}");
+            assert!(help.contains("piri update --when-away [on|off]"), "Windows help missing `piri update --when-away`:\n{help}");
             assert!(
                 help.contains("piri import [desktop-linux] [--images] [--volumes] [--containers]"),
                 "Windows help missing `piri import [desktop-linux] [--images] [--volumes] [--containers]`:\n{help}"
@@ -886,6 +976,8 @@ mod tests {
             vec!["update".to_owned(), "--check".to_owned()],
             vec!["update".to_owned(), "--help".to_owned()],
             vec!["update".to_owned(), "-h".to_owned()],
+            vec!["update".to_owned(), "--when-away".to_owned()],
+            vec!["update".to_owned(), "--when-away".to_owned(), "off".to_owned()],
         ] {
             assert!(matches!(Command::parse(&args), Some(Command::Update(_))), "expected Command::Update for {args:?}");
         }
@@ -931,6 +1023,21 @@ mod tests {
         );
         assert!(super::parse_ui_args(&s(&["--view"])).is_err());
         assert!(super::parse_ui_args(&s(&["--bogus"])).is_err());
+    }
+
+    /// `kiri star-prompt off|on`, on every system (Windows too, where the
+    /// window is kiri-win and `kiri ui` is not a command).
+    #[test]
+    fn star_prompt_switch_parses_on_every_system() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        assert_eq!(super::Command::parse(&s(&["star-prompt", "off"])), Some(super::Command::StarPrompt(false)));
+        assert_eq!(super::Command::parse(&s(&["star-prompt", "on"])), Some(super::Command::StarPrompt(true)));
+        for bad in [&["star-prompt"][..], &["star-prompt", "maybe"], &["star-prompt", "off", "--start"], &["star-prompt", "--help"]] {
+            assert_eq!(super::Command::parse(&s(bad)), Some(super::Command::StarPromptInvalid), "{bad:?}");
+        }
+        // Listed on every system: Windows' help names no `ui`, and this isn't one.
+        assert!(super::usage().contains("piri star-prompt off|on"));
+        assert!(!super::usage().contains("--star-prompt"));
     }
 
     #[test]
@@ -1087,5 +1194,60 @@ mod tests {
             assert_eq!(super::forge_multicall_name(Some(no)), None, "{no}");
         }
         assert_eq!(super::forge_multicall_name(None), None);
+    }
+
+    #[test]
+    fn missing_window_libs_parses_ld_trace_and_formats_guidance() {
+        let resolved = "\
+\tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\
+\tlibgtk-3.so.0 => /lib/x86_64-linux-gnu/libgtk-3.so.0 (0x00007f0b12000000)\n\
+\tlibwebkit2gtk-4.1.so.0 => /lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0 (0x00007f0b0e000000)\n\
+\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0b0dc00000)\n\
+\t/lib64/ld-linux-x86-64.so.2 (0x00007f0b12800000)\n";
+        assert!(super::missing_shared_libs(resolved).is_empty());
+
+        let single = "\
+\tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\
+\tlibgtk-3.so.0 => /lib64/libgtk-3.so.0 (0x00007f0b12000000)\n\
+\tlibwebkit2gtk-4.1.so.0 => not found\n\
+\tlibc.so.6 => /lib64/libc.so.6 (0x00007f0b0dc00000)\n";
+        assert_eq!(
+            super::missing_shared_libs(single),
+            vec!["libwebkit2gtk-4.1.so.0".to_owned()]
+        );
+        assert_eq!(
+            super::missing_window_libs_message(&["libwebkit2gtk-4.1.so.0".to_owned()]),
+            "Piri's window needs GTK 3 and WebKitGTK 4.1 (missing: libwebkit2gtk-4.1.so.0). \
+             Install libgtk-3-0 and libwebkit2gtk-4.1-0 (Debian/Ubuntu) or \
+             gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Piri from the terminal"
+        );
+
+        let multiple_and_dupes = "\
+\tlinux-vdso.so.1 (0x00007ffc35bf2000)\r\n\
+  libgtk-3.so.0 => not found  \r\n\
+\tlibwebkit2gtk-4.1.so.0 => not found\n\
+\tlibgtk-3.so.0 => not found\n\
+\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0b0dc00000)\n";
+        let missing = super::missing_shared_libs(multiple_and_dupes);
+        assert_eq!(
+            missing,
+            vec!["libgtk-3.so.0".to_owned(), "libwebkit2gtk-4.1.so.0".to_owned()]
+        );
+        assert_eq!(
+            super::missing_window_libs_message(&missing),
+            "Piri's window needs GTK 3 and WebKitGTK 4.1 (missing: libgtk-3.so.0, libwebkit2gtk-4.1.so.0). \
+             Install libgtk-3-0 and libwebkit2gtk-4.1-0 (Debian/Ubuntu) or \
+             gtk3 and webkit2gtk4.1 (Fedora, or EPEL on RHEL/Rocky), or use Piri from the terminal"
+        );
+
+        for junk in [
+            "",
+            "   \n\t\n",
+            "statically linked\n",
+            "\tlinux-vdso.so.1 (0x00007ffc35bf2000)\n\t/lib64/ld-linux-x86-64.so.2 (0x00007f0b12800000)\n",
+            "\t => not found\n\tlibfoo.so.1 => /opt/not found/libfoo.so.1 (0x1234)\n",
+        ] {
+            assert!(super::missing_shared_libs(junk).is_empty(), "unexpected match for {junk:?}");
+        }
     }
 }

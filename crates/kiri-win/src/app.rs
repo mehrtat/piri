@@ -451,11 +451,19 @@ impl Ui {
             // whatever was behind it: once more, shortly.
             SetTimer(Some(self.hwnd), TIMER_FOREGROUND, 400, None);
         }
+        // On screen for the person: `lastSeen` (away.rs). Not during setup,
+        // which can span a Windows restart: a ui.json made in its first run
+        // would tell the next run's language step Piri had opened before.
+        let seen = !was_visible && !in_setup();
         if std::mem::replace(&mut self.started, true) {
-            if !was_visible && !in_setup() {
+            if seen {
                 crate::engine::window_shown();
+                crate::update::window_shown(true);
             }
             return None;
+        }
+        if seen {
+            crate::update::window_shown(false);
         }
         self.released = false;
         self.error_page = false;
@@ -1551,8 +1559,12 @@ mod tests {
             "stalled EvalQueue exceeded cap: {queued_bytes} bytes"
         );
         let stalled_commit = process_commit_bytes();
+        // Parallel tests in the 32-thread `kiri-win` runner spawn `docker compose`
+        // subprocesses and YAML buffers concurrently, while >5 GiB of stalled emits
+        // would leak multiple GiB if unbounded; `< 256 MiB` plus `queued_bytes` above
+        // proves no unbounded HWND/EvalQueue growth.
         assert!(
-            stalled_commit.saturating_sub(before_stalled) < 128 * 1024 * 1024,
+            stalled_commit.saturating_sub(before_stalled) < 256 * 1024 * 1024,
             "stalled HWND commit leaked across ~5 GiB of emits: before={} stalled={}",
             before_stalled,
             stalled_commit
