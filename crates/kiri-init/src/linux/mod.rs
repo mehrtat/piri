@@ -11,11 +11,18 @@ mod fsnotify;
 mod firewall;
 mod fsview;
 mod hostopts;
+mod icmp_relay;
 mod inroot;
+mod keeper;
 mod layers;
 mod localtime;
+mod logwriter;
 mod net;
 mod netlink;
+mod netns;
+mod outbox;
+mod peer;
+mod peerio;
 mod pid1;
 mod relay;
 mod rmtree;
@@ -55,7 +62,7 @@ pub fn main() {
         // Nothing above us can handle this; say why on the console and stop.
         eprintln!("kiri-init: {e}");
     }
-    if transport::is_host_process() {
+    if transport::is_host_process() || std::process::id() != 1 {
         std::process::exit(i32::from(result.is_err()));
     }
     power_off();
@@ -129,9 +136,49 @@ fn write_stderr_all(mut bytes: &[u8]) {
 fn run(init_start_ns: u64) -> io::Result<()> {
     // Before anything starts: every container and step inherits them.
     engine_rlimits();
-    let paths = if transport::is_host_process() {
-        // On a Linux host: the host's kernel filesystems, network and clock.
-        host_dirs()?
+    let mut node_daemon = None;
+    let paths = if transport::is_host_process() || std::process::id() != 1 {
+        match parse_args(std::env::args_os().skip(1))? {
+            InitMode::ScopeHelper => {
+                // Minimal helper process placed inside a newly created systemd
+                // transient scope (`PIDs=[helper_pid]`) until the container/holder
+                // clones into it via CLONE_INTO_CGROUP, then exits on stdin EOF
+                // (Pieces 3g-2 & 3g-3).
+                let mut b = [0u8; 1];
+                loop {
+                    // SAFETY: reading 1 byte from STDIN_FILENO until EOF/error.
+                    let n = unsafe { libc::read(libc::STDIN_FILENO, b.as_mut_ptr().cast(), 1) };
+                    if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
+            InitMode::Keeper { pod_id } => {
+                transport::mark_host_process();
+                return keeper::run_keeper(&pod_id);
+            }
+            InitMode::Node => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "KIRI_AGENT_DIR must be set for host agent"));
+                }
+                sys::set_proc_name(c"kiri-agent");
+                node_daemon = Some(keeper::capture_parent_daemon_exe());
+                host_dirs(true)?
+            }
+            InitMode::Default => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "kiri-init must run as PID 1, with KIRI_AGENT_DIR, or with --keeper <pod-id>",
+                    ));
+                }
+                // Executing via `/proc/self/fd/<n>` sets `/proc/self/comm` to the fd
+                // number; restore `"kiri-init"` so process tools see the agent name.
+                sys::set_proc_name(c"kiri-init");
+                host_dirs(false)?
+            }
+        }
     } else {
         leave_initramfs()?;
         mount_kernel_filesystems()?;
@@ -139,17 +186,84 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         // Containers may bind the VM's /etc/hostname, as on a Linux host.
         let _ = std::fs::write("/etc/hostname", "kiri\n");
         sys::loopback_up()?;
+        // The kernel lets a user (root, in most containers) have 128 inotify
+        // instances across the whole VM, and no container can raise it for
+        // itself: a few .NET test hosts use them up (#1454). The files they
+        // watch have a limit too, by the VM's memory: about 32,000 with 4 GB,
+        // which 40 containers watching 1,000 files each go over. Only in the
+        // VM: a Linux host's limits are its owner's.
+        sys::raise_sysctl_min(std::path::Path::new("/proc/sys/fs/inotify/max_user_instances"), 8192);
+        sys::raise_sysctl_min(std::path::Path::new("/proc/sys/fs/inotify/max_user_watches"), 1_048_576);
         data_dirs()?
     };
 
-    let served = serve(&paths, init_start_ns);
+    // Only processes under this exact cgroup are taken as Piri's containers.
+    peerio::set_containers_cgroup(&paths.cgroup);
+    let served = serve(&paths, init_start_ns, node_daemon);
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an
         // error), nothing of the engine stays behind on a Linux host.
+        // In node mode (Piece 3f-2, p9), preserve IPv6 forwarding because
+        // CNI plugins and running pods rely on it across agent restarts.
         container::sweep(&paths, &paths.cgroup);
-        net::remove_host_network();
+        net::remove_host_network(node_daemon.is_some());
     }
     served
+}
+
+/// Operating mode parsed from host-side arguments.
+#[derive(Debug, PartialEq, Eq)]
+enum InitMode {
+    Default,
+    Node,
+    Keeper { pod_id: String },
+    ScopeHelper,
+}
+
+/// A host agent's or keeper's arguments:
+/// - none -> default host agent
+/// - `--node` -> Kubernetes node agent (the only way kiri-init learns node
+///   mode; it never reads `cri.toml`)
+/// - `--keeper <64-hex pod-id>` -> per-pod keeper process
+/// - `--scope-helper` -> short-lived systemd scope bootstrap helper (exits on stdin EOF)
+///
+/// Anything else is refused rather than ignored. In the VM (PID 1), the kernel
+/// passes init what it does not know of its command line; none is read.
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<InitMode> {
+    let mut iter = args;
+    let Some(first) = iter.next() else {
+        return Ok(InitMode::Default);
+    };
+    match first.to_str() {
+        Some("--node") => {
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            Ok(InitMode::Node)
+        }
+        Some("--scope-helper") => {
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            Ok(InitMode::ScopeHelper)
+        }
+        Some("--keeper") => {
+            let Some(id_os) = iter.next() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--keeper requires a 64-hex pod id"));
+            };
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            let Some(id) = id_os.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid non-utf8 pod id"));
+            };
+            if !kiri_proto::is_valid_pod_id(id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id {id:?}")));
+            }
+            Ok(InitMode::Keeper { pod_id: id.to_owned() })
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {first:?}"))),
+    }
 }
 
 /// Sets the limits containers and build steps inherit (hostopts::agent_rlimits),
@@ -217,7 +331,7 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
     Ok(id)
 }
 
-fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
+fn serve(paths: &container::Paths, init_start_ns: u64, node_daemon: Option<keeper::DaemonExe>) -> io::Result<()> {
     let data_root = paths.layers.parent().unwrap_or_else(|| std::path::Path::new(DATA));
     let store_id = ensure_store_id(data_root)?;
     let mut conn = dial_host()?;
@@ -226,7 +340,7 @@ fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
     Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib, store_id: &store_id })
         .encode(&mut out);
     conn.write_all(&out)?;
-    agent::serve(conn, paths)
+    agent::serve(conn, paths, node_daemon)
 }
 
 /// Temporary ext4 repair and offline resize tools unpacked from `initramfs.cpio`
@@ -334,7 +448,7 @@ fn mount_kernel_filesystems() -> io::Result<()> {
 /// umask the containers' own processes start with must stay conventional
 /// (022), or nothing running as a non-root user in a container could read
 /// its own resolv.conf.
-fn host_dirs() -> io::Result<container::Paths> {
+fn host_dirs(node: bool) -> io::Result<container::Paths> {
     // SAFETY: umask only changes this process's file-creation mask.
     unsafe { libc::umask(0o022) };
     let root = PathBuf::from(DATA);
@@ -355,7 +469,7 @@ fn host_dirs() -> io::Result<container::Paths> {
         }
     }
     if let Some(data) = &data {
-        mount_agent_data(data, &root)?;
+        mount_agent_data_checked(data, &root, node, &keeper::keeper_root_path())?;
     } else {
         detach_deleted_bind_mount(&root);
     }
@@ -373,12 +487,14 @@ fn host_dirs() -> io::Result<container::Paths> {
     if AGENT_LOCK.get().is_none() {
         take_over(&root, || sweep_recorded_cgroup(&root))?;
     }
-    let (cgroup_root, cgroup) = host_cgroup()?;
+    let (cgroup_root, cgroup) = host_cgroup(node, &root)?;
     let paths = container::Paths {
         layers: root.join("layers"),
         containers: root.join("containers"),
         cgroup,
         cgroup_root,
+        run_dir: PathBuf::from("/run/kiri"),
+        record_extra_cgroups: true,
     };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;
@@ -392,16 +508,26 @@ fn host_dirs() -> io::Result<container::Paths> {
         }
     }
     container::sweep(&paths, &paths.cgroup);
+    sweep_extra_cgroups(&root, &paths.cgroup_root);
     std::fs::write(&record, paths.cgroup.as_os_str().as_encoded_bytes())?;
     std::env::set_current_dir(&paths.layers)?;
     Ok(paths)
 }
 
 /// Bind-mounts `src` (the chosen folder's `agent` directory, from
-/// `KIRI_AGENT_DATA`) onto `/var/lib/kiri` so every agent path stays under
-/// `/var/lib/kiri` while living on the chosen disk. No-op when `src` is
+/// `KIRI_AGENT_DATA`) onto `target` (`/var/lib/kiri`) so every agent path stays
+/// under `/var/lib/kiri` while living on the chosen disk. No-op when `src` is
 /// already mounted there; detaches any other mount on `target` first.
-fn mount_agent_data(src: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+///
+/// In node mode (`node == true`), refuses to change the bind mount while any
+/// pod keeper under `keeper_root` is live (design.md K13, Piece 3o-2), leaving
+/// the existing mount and every keeper's roots untouched.
+pub fn mount_agent_data_checked(
+    src: &std::path::Path,
+    target: &std::path::Path,
+    node: bool,
+    keeper_root: &std::path::Path,
+) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -410,6 +536,16 @@ fn mount_agent_data(src: &std::path::Path, target: &std::path::Path) -> io::Resu
     let (sm, tm) = (std::fs::metadata(src)?, std::fs::metadata(target)?);
     if (sm.dev(), sm.ino()) == (tm.dev(), tm.ino()) {
         return Ok(());
+    }
+    if node && keeper::any_live_keeper(keeper_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "refusing to change KIRI_AGENT_DATA bind on {} to {} while pod keepers are live; run `kiri keeper restart` after draining",
+                target.display(),
+                src.display()
+            ),
+        ));
     }
     let c_target = CString::new(target.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     if std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| is_mounted_at(&m, target)) {
@@ -486,9 +622,110 @@ fn sweep_recorded_cgroup(root: &std::path::Path) {
             containers: root.join("containers"),
             cgroup: old.clone(),
             cgroup_root: old.clone(),
+            run_dir: PathBuf::from("/run/kiri"),
+            record_extra_cgroups: true,
         };
         container::sweep(&paths, &old);
     }
+    if let Ok(cg_root) = cgroup2_root() {
+        sweep_extra_cgroups(root, &cg_root);
+    }
+}
+
+/// Ensures `cgroup_root/<parent>` exists strictly under `cgroup_root` without
+/// traversing symlinks, and enables available cgroup v2 controllers along the
+/// chain (Piece 3f-1b).
+pub fn ensure_cgroup_parent(cgroup_root: &std::path::Path, parent: &str) -> io::Result<PathBuf> {
+    let norm = hostopts::validate_cgroup_parent(parent)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup_parent {parent:?}")))?;
+    let mut cur = cgroup_root.to_path_buf();
+    for seg in norm.trim_start_matches('/').split('/') {
+        let next = cur.join(seg);
+        match std::fs::symlink_metadata(&next) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cgroup parent {} is not a real directory", next.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&next)?;
+            }
+            Err(e) => return Err(e),
+        }
+        for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
+            let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+        }
+        cur = next;
+    }
+    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
+        let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+    }
+    Ok(cur)
+}
+
+/// Verifies that an existing systemd scope cgroup directory `cgroup_root/<scope>`
+/// exists strictly under `cgroup_root` with no symlinks along any path segment
+/// (Pieces 3g-2 & 3g-3). Never creates or modifies directories.
+pub fn verify_existing_cgroup(cgroup_root: &std::path::Path, path: &str) -> io::Result<PathBuf> {
+    let norm = hostopts::validate_cgroup_parent(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup scope path {path:?}")))?;
+    let mut cur = cgroup_root.to_path_buf();
+    for seg in norm.trim_start_matches('/').split('/') {
+        let next = cur.join(seg);
+        let md = std::fs::symlink_metadata(&next)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cgroup scope {} is not a real directory", next.display()),
+            ));
+        }
+        cur = next;
+    }
+    Ok(cur)
+}
+
+/// Appends a custom container cgroup path to `<data_root>/agent.cgroups` so
+/// the next agent's startup sweep kills and removes it if this agent crashes.
+pub fn record_extra_cgroup(data_root: &std::path::Path, cgroup: &std::path::Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(text) = cgroup.to_str() else { return };
+    if text.contains('\n') {
+        return;
+    }
+    let path = data_root.join("agent.cgroups");
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && existing.lines().any(|l| l == text)
+    {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path) {
+        let _ = writeln!(f, "{text}");
+    }
+}
+
+/// Sweeps any container cgroups recorded in `<data_root>/agent.cgroups` that
+/// lie strictly beneath `cgroup_root`.
+fn sweep_extra_cgroups(data_root: &std::path::Path, cgroup_root: &std::path::Path) {
+    let path = data_root.join("agent.cgroups");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cg = PathBuf::from(line);
+        let safe = cg != cgroup_root
+            && cg.starts_with(cgroup_root)
+            && cg.components().all(|c| !matches!(c, std::path::Component::ParentDir))
+            && std::fs::symlink_metadata(&cg).is_ok_and(|m| !m.file_type().is_symlink());
+        if safe && is_cgroup2_dir(&cg) {
+            container::sweep_single_cgroup(&cg);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// One agent per data directory on a Linux host: takes `agent.lock` (an
@@ -690,11 +927,195 @@ fn cgroup2_root() -> io::Result<PathBuf> {
     mount_cgroup2(&default)
 }
 
+/// Reads a cgroup v2 xattr (`trusted.delegate`, systemd 249+, or
+/// `user.delegate`, systemd 251+) to detect systemd `Delegate=yes` on both
+/// `.service` and `.scope` units.
+fn has_delegate_xattr(dir: &std::path::Path) -> bool {
+    let Ok(cpath) = sys::cstr(dir) else { return false };
+    let mut buf = [0u8; 32];
+    for name in [c"trusted.delegate", c"user.delegate"] {
+        // SAFETY: `cpath` and `name` are NUL-terminated; `buf` is valid for writes.
+        let n = unsafe { libc::getxattr(cpath.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            let val = std::str::from_utf8(&buf[..n as usize]).unwrap_or("").trim();
+            if val == "1" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `KIRI_STRICT_CGROUP` explicitly requires fail-closed cgroup
+/// placement (refusing fallback to `/sys/fs/cgroup/kiri`).
+fn strict_cgroup_env() -> Option<bool> {
+    let v = std::env::var("KIRI_STRICT_CGROUP").ok()?;
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Returns the first finite hard resource limit (`memory.max`, `cpu.max`, or
+/// `io.max`) configured on `dir` or any non-root ancestor below `root`.
+/// Non-`NotFound` read errors also fail closed so an unreadable ancestor
+/// cgroup never looks unlimited. `pids.max` is intentionally excluded because
+/// systemd sets a default `UserTasksMax` on `user-*.slice`.
+fn ancestor_hard_limit(root: &std::path::Path, dir: &std::path::Path) -> Option<String> {
+    let mut cur = dir;
+    while cur != root {
+        match std::fs::read_to_string(cur.join("memory.max")) {
+            Ok(s) => {
+                let t = s.trim();
+                if !t.is_empty() && t != "max" {
+                    return Some(format!("{}/memory.max={t}", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Some(format!("{}/memory.max unreadable: {e}", cur.display())),
+        }
+        match std::fs::read_to_string(cur.join("cpu.max")) {
+            Ok(s) => {
+                let first = s.split_whitespace().next().unwrap_or("");
+                if !first.is_empty() && first != "max" {
+                    return Some(format!("{}/cpu.max={}", cur.display(), s.trim()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Some(format!("{}/cpu.max unreadable: {e}", cur.display())),
+        }
+        match std::fs::read_to_string(cur.join("io.max")) {
+            Ok(s) => {
+                if !s.trim().is_empty() {
+                    return Some(format!("{}/io.max", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Some(format!("{}/io.max unreadable: {e}", cur.display())),
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+/// Whether `base` is a shared host scope (`init.scope` or a systemd login
+/// `session-*.scope`) that Piri must never hijack when unrelated processes are
+/// present.
+fn is_shared_host_scope(base: &std::path::Path) -> bool {
+    let Some(name) = base.file_name().and_then(|n| n.to_str()) else { return false };
+    name == "init.scope" || (name.starts_with("session-") && name.ends_with(".scope"))
+}
+
+/// Parses `agent.cgroup` (which stores `<base>/kiri`) back into `<base>`.
+fn recorded_delegated_base(state_root: &std::path::Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(state_root.join("agent.cgroup")).ok()?;
+    let recorded = PathBuf::from(text.trim());
+    if recorded.file_name().is_some_and(|n| n == "kiri") {
+        recorded.parent().map(std::path::Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+/// Reads `cgroup.procs` inside `dir` as trimmed PID strings.
+fn cgroup_procs(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Moves every process in `own` (if not already `base/kiri-host`) and every
+/// process sitting directly in `base` into `base/kiri-host`, retrying briefly
+/// so concurrent forks cannot leave `base` populated and break
+/// `base/cgroup.subtree_control` with `EBUSY` (#1615).
+fn drain_to_leaf(base: &std::path::Path, own: &std::path::Path) -> io::Result<()> {
+    let leaf = base.join("kiri-host");
+    if let Err(e) = std::fs::create_dir(&leaf) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(io::Error::new(e.kind(), format!("create {}: {e}", leaf.display())));
+        }
+    }
+    for attempt in 0..10 {
+        let mut moved_any = false;
+        if own != leaf {
+            for pid in cgroup_procs(own) {
+                if std::fs::write(leaf.join("cgroup.procs"), &pid).is_ok() {
+                    moved_any = true;
+                }
+            }
+        }
+        let base_pids = cgroup_procs(base);
+        if base_pids.is_empty() {
+            return Ok(());
+        }
+        for pid in base_pids {
+            if std::fs::write(leaf.join("cgroup.procs"), &pid).is_ok() {
+                moved_any = true;
+            }
+        }
+        if cgroup_procs(base).is_empty() {
+            return Ok(());
+        }
+        if !moved_any && attempt >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let left = cgroup_procs(base);
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!("{} still holds processes ({}) after moving to {}", base.display(), left.join(", "), leaf.display()),
+        ))
+    }
+}
+
+/// Decides whether strict (fail-closed) cgroup setup applies on the delegated
+/// path, honoring explicit `KIRI_STRICT_CGROUP=0` / `=1` overrides.
+fn strict_for_delegated(
+    strict_env: Option<bool>,
+    xattr_delegated: bool,
+    recorded_matches_base: bool,
+    base: &std::path::Path,
+) -> bool {
+    strict_env.unwrap_or(
+        xattr_delegated
+            || recorded_matches_base
+            || base.extension().is_some_and(|e| e == "service"),
+    )
+}
+
+/// Decides whether falling back to `/sys/fs/cgroup/kiri` must be refused.
+fn should_refuse_root_fallback(
+    strict_env: Option<bool>,
+    xattr_delegated: bool,
+    recorded_matches_base: bool,
+    base: &std::path::Path,
+    has_hard_limit: bool,
+) -> bool {
+    match strict_env {
+        Some(true) => true,
+        Some(false) => false,
+        None => {
+            ((xattr_delegated || recorded_matches_base) && !is_shared_host_scope(base))
+                || has_hard_limit
+        }
+    }
+}
+
 /// The cgroup containers go under on a Linux host, chosen as dockerd and
 /// containerd choose theirs on cgroup v2:
 ///
-/// - In a cgroup delegated to Piri (a systemd service with `Delegate=yes`,
-///   or one made for it that holds only the daemon and this agent): those
+/// - In a cgroup delegated to Piri (a systemd unit with `Delegate=yes`,
+///   a `.service` unit, a previously recorded delegated scope/cgroup, or
+///   one made for it that holds only the daemon and this agent): those
 ///   processes, and no others, move to its `kiri-host` leaf, so it can hand
 ///   controllers down; containers go in its `kiri`.
 /// - At the root of a cgroup namespace that holds processes (Piri inside a
@@ -709,66 +1130,191 @@ fn cgroup2_root() -> io::Result<PathBuf> {
 /// Started again from inside a `kiri-host` leaf (the daemon stays there
 /// when its agent restarts), it is not nested again.
 ///
+/// On a Kubernetes node (`node`), nothing moves and no controller is
+/// enabled in the agent's own cgroup, the unit's: with `KillMode=process`
+/// (node.conf), systemd could not start the next daemon in a cgroup that
+/// hands down controllers (cgroup v2's no-internal-process rule,
+/// 219/CGROUP), and `DelegateSubgroup=`, which would avoid it, needs
+/// systemd 254. Containers go in `kiri` at the top, containerd's cgroupfs
+/// layout, with controllers enabled from the root down as the kubelet's
+/// cgroupfs driver does for `kubepods`.
+///
 /// Returns `(cgroup_root, containers_cgroup)`. On a hybrid cgroup tree
 /// (stock WSL 2, where `/sys/fs/cgroup` is a tmpfs holding v1 mounts and
 /// `cgroup2` is at `/sys/fs/cgroup/unified`), `cgroup_root` is that
 /// `cgroup2` mountpoint rather than `/sys/fs/cgroup`.
-fn host_cgroup() -> io::Result<(PathBuf, PathBuf)> {
+fn host_cgroup(node: bool, state_root: &std::path::Path) -> io::Result<(PathBuf, PathBuf)> {
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let rel = cgroup2_rel(&own);
     let root = cgroup2_root()?;
     if root != std::path::Path::new("/sys/fs/cgroup") {
         eprintln!("kiri-init: using cgroup v2 at {}", root.display());
     }
+    if node {
+        let kiri = root.join("kiri");
+        let _ = containers_cgroup_checked(&root, &kiri, false);
+        return Ok((root, kiri));
+    }
     let own = root.join(&rel);
     let mut base = own.clone();
     while base != root && base.file_name().is_some_and(|n| n == "kiri-host") {
         base.pop();
     }
-    let procs = |dir: &std::path::Path| -> Vec<String> {
-        std::fs::read_to_string(dir.join("cgroup.procs")).unwrap_or_default().lines().map(str::to_owned).collect()
-    };
-    // Moves processes to the leaf beside the containers' cgroup.
-    let to_leaf = |pids: Vec<String>| {
-        let leaf = base.join("kiri-host");
-        let _ = std::fs::create_dir(&leaf);
-        for pid in pids {
-            let _ = std::fs::write(leaf.join("cgroup.procs"), pid);
-        }
-    };
-    let base = if base == root {
+    let strict_env = strict_cgroup_env();
+    let xattr_delegated = base != root && has_delegate_xattr(&base);
+    let recorded_base = recorded_delegated_base(state_root);
+    let recorded_matches_base = base != root && recorded_base.as_deref() == Some(base.as_path());
+    let (me, parent) = (std::process::id().to_string(), std::os::unix::process::parent_id().to_string());
+    let own_pids = if own.is_dir() { cgroup_procs(&own) } else { Vec::new() };
+    let base_pids = if own != base && base.is_dir() { cgroup_procs(&base) } else { Vec::new() };
+    let delegated_ok = own.is_dir()
+        && delegated_with(
+            &base,
+            &own,
+            &own_pids,
+            &base_pids,
+            &me,
+            &parent,
+            xattr_delegated,
+            recorded_matches_base,
+        );
+
+    let (chosen_base, strict_setup) = if base == root {
+        let root_strict = strict_env == Some(true);
         // Only the hierarchy's true root (which has no cgroup.type) may hold
         // processes and hand out controllers; a namespace's root is not it.
         if root.join("cgroup.type").exists() {
-            to_leaf(procs(&root));
+            if let Err(e) = drain_to_leaf(&root, &root) {
+                if root_strict {
+                    return Err(e);
+                }
+            }
         }
-        root.clone()
-    } else if own.is_dir() && delegated(&own, &procs(&own)) {
-        if own != base.join("kiri-host") {
-            to_leaf(procs(&own));
+        (root.clone(), root_strict)
+    } else if delegated_ok {
+        let strict = strict_for_delegated(strict_env, xattr_delegated, recorded_matches_base, &base);
+        if let Err(e) = drain_to_leaf(&base, &own) {
+            if strict {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("delegated cgroup {} could not be prepared: {e}", base.display()),
+                ));
+            }
+            eprintln!("kiri-init: preparing {}: {e}; continuing", base.display());
         }
-        base
+        (base, strict)
     } else {
-        root.clone()
+        // Check hard limits starting from `own` itself (including shared scopes
+        // such as `session-1.scope`, which may carry `MemoryMax=` or `CPUQuota=`
+        // directly, as well as ancestor slices). On stock WSL 2 `init.scope` has
+        // no finite limits and its parent is `root`, so this returns `None`.
+        let hard_limit = ancestor_hard_limit(&root, &own);
+        let refuse_fallback = should_refuse_root_fallback(
+            strict_env,
+            xattr_delegated,
+            recorded_matches_base,
+            &base,
+            hard_limit.is_some(),
+        );
+        if refuse_fallback {
+            let detail = hard_limit
+                .map(|l| format!(" (ancestor limit {l} would be bypassed)"))
+                .unwrap_or_default();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cgroup {} is not delegated to Piri{detail}; refusing fallback to {} (configure Delegate=yes or set KIRI_STRICT_CGROUP=0 to allow root fallback)",
+                    own.display(),
+                    root.join("kiri").display()
+                ),
+            ));
+        }
+        eprintln!(
+            "kiri-init: cgroup {} is not delegated to Piri (falling back to {}); set Delegate=yes or KIRI_STRICT_CGROUP=1 to enforce containment",
+            own.display(),
+            root.join("kiri").display()
+        );
+        (root.clone(), false)
     };
-    let kiri = base.join("kiri");
-    containers_cgroup(&kiri);
+    let kiri = chosen_base.join("kiri");
+    containers_cgroup_checked(&root, &kiri, strict_setup)?;
     Ok((root, kiri))
 }
 
-/// Makes the cgroup containers go under, with the controllers handed down
-/// to it and from it. Also when a container starts and it is gone: systemd
-/// removes a stopped service's cgroups when it sees them empty, and on a
-/// restart that can land after the new agent made this one, still empty
-/// (Fedora 44's systemd 259 did); `kiri-host`, which holds the daemon,
-/// stays, and every container start then failed with ENOENT.
-pub fn containers_cgroup(kiri: &std::path::Path) {
-    let _ = std::fs::create_dir(kiri);
-    let Some(base) = kiri.parent() else { return };
-    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
-        let _ = std::fs::write(base.join("cgroup.subtree_control"), c);
-        let _ = std::fs::write(kiri.join("cgroup.subtree_control"), c);
+fn cgroup_controllers(dir: &std::path::Path, file: &str) -> Vec<String> {
+    std::fs::read_to_string(dir.join(file))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether `dir` has any core controller (`cpu`, `memory`, `pids`) available in
+/// `cgroup.controllers` that is missing from `cgroup.subtree_control`.
+pub fn cgroup_missing_core_subtree_controllers(dir: &std::path::Path) -> bool {
+    let avail = cgroup_controllers(dir, "cgroup.controllers");
+    if avail.is_empty() {
+        return false;
     }
+    let active = cgroup_controllers(dir, "cgroup.subtree_control");
+    ["cpu", "memory", "pids"]
+        .iter()
+        .any(|c| avail.iter().any(|a| a == c) && !active.iter().any(|a| a == c))
+}
+
+/// Creates `kiri` and enables controllers on its parent and on `kiri`. Also
+/// called when a container starts and `kiri` vanished or lost controllers:
+/// systemd removes a stopped service's empty cgroups, and on a restart that
+/// can land after the new agent made `kiri` still empty (Fedora 44's systemd
+/// 259 did). When `strict` is true (delegated cgroup or
+/// `KIRI_STRICT_CGROUP=1`), surfaces directory creation failures and missing
+/// core controllers (`cpu`, `memory`, `pids`) that were available on the
+/// parent (#1615).
+pub fn containers_cgroup_checked(cgroup_root: &std::path::Path, kiri: &std::path::Path, strict: bool) -> io::Result<()> {
+    if let Err(e) = std::fs::create_dir(kiri) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(io::Error::new(e.kind(), format!("create {}: {e}", kiri.display())));
+        }
+    }
+    let Some(base) = kiri.parent() else { return Ok(()) };
+    let mut last_core_err: Option<(String, io::Error)> = None;
+    for c in ["cpu", "memory", "pids", "cpuset", "io", "hugetlb"] {
+        let token = format!("+{c}");
+        let is_core = matches!(c, "cpu" | "memory" | "pids");
+        if let Err(e) = std::fs::write(base.join("cgroup.subtree_control"), &token) {
+            if is_core && e.kind() != io::ErrorKind::NotFound {
+                last_core_err = Some((format!("{}/cgroup.subtree_control ({token})", base.display()), e));
+            }
+        }
+        if let Err(e) = std::fs::write(kiri.join("cgroup.subtree_control"), &token) {
+            if is_core && e.kind() != io::ErrorKind::NotFound {
+                last_core_err = Some((format!("{}/cgroup.subtree_control ({token})", kiri.display()), e));
+            }
+        }
+    }
+    let base_avail = cgroup_controllers(base, "cgroup.controllers");
+    let root_avail = cgroup_controllers(cgroup_root, "cgroup.controllers");
+    let expected_src = if !base_avail.is_empty() { &base_avail } else { &root_avail };
+    let kiri_active = cgroup_controllers(kiri, "cgroup.subtree_control");
+    let missing: Vec<&str> = ["cpu", "memory", "pids"]
+        .into_iter()
+        .filter(|c| expected_src.iter().any(|a| a == c) && !kiri_active.iter().any(|a| a == c))
+        .collect();
+    if !missing.is_empty() {
+        let why = last_core_err
+            .map(|(p, e)| format!(" (last error on {p}: {e})"))
+            .unwrap_or_default();
+        let msg = format!(
+            "controllers [{}] were not enabled on {}{why}",
+            missing.join(", "),
+            kiri.display()
+        );
+        if strict {
+            return Err(io::Error::other(msg));
+        }
+        eprintln!("kiri-init: {msg}");
+    }
+    Ok(())
 }
 
 /// Mounts `cgroup2` when none is mounted yet:
@@ -822,15 +1368,53 @@ fn mount_cgroup2(root: &std::path::Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Whether the agent's cgroup is Piri's own: a systemd service's (with
-/// `Delegate=yes`, the whole cgroup is the service's), or one holding no
-/// process but this agent and its parent, the daemon.
-fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
-    if own.extension().is_some_and(|e| e == "service") {
+/// Whether the agent's cgroup is Piri's own: a systemd unit with `Delegate=yes`
+/// (`user.delegate` / `trusted.delegate` xattr), a systemd `.service`, an
+/// existing `kiri-host` leaf under a delegated parent (`own != base`, including
+/// a previously recorded delegated `.scope` other than shared host scopes), or
+/// a non-service cgroup holding no process but this agent and its parent, the
+/// daemon.
+#[allow(clippy::too_many_arguments)]
+fn delegated_with(
+    base: &std::path::Path,
+    own: &std::path::Path,
+    own_pids: &[String],
+    base_pids: &[String],
+    me: &str,
+    parent: &str,
+    xattr_delegated: bool,
+    recorded_matches_base: bool,
+) -> bool {
+    if is_shared_host_scope(base) {
+        // Never hijack a shared host scope (`init.scope`, `session-*.scope`),
+        // even if a delegation xattr or leftover `kiri-host` leaf is present.
+        return false;
+    }
+    if xattr_delegated {
         return true;
     }
+    if base.extension().is_some_and(|e| e == "service") {
+        return true;
+    }
+    if own != base {
+        if base.extension().is_none_or(|e| e != "scope") {
+            return true;
+        }
+        if recorded_matches_base {
+            return true;
+        }
+        // Unrecorded non-shared `.scope` with a `kiri-host` leaf: only accept
+        // if both `own` and `base` contain no unrelated processes.
+        let only_kiri = |pids: &[String]| pids.iter().all(|p| p == me || p == parent);
+        return !own_pids.is_empty() && only_kiri(own_pids) && only_kiri(base_pids);
+    }
+    !own_pids.is_empty() && own_pids.iter().all(|p| p == me || p == parent)
+}
+
+#[cfg(test)]
+fn delegated(own: &std::path::Path, pids: &[String]) -> bool {
     let (me, parent) = (std::process::id().to_string(), std::os::unix::process::parent_id().to_string());
-    !pids.is_empty() && pids.iter().all(|p| *p == me || *p == parent)
+    delegated_with(own, own, pids, &[], &me, &parent, false, false)
 }
 
 /// Mounts the data disk (or a tmpfs without one), creates the layer and
@@ -881,6 +1465,8 @@ fn data_dirs() -> io::Result<container::Paths> {
         containers: root.join("containers"),
         cgroup: PathBuf::from("/sys/fs/cgroup/kiri"),
         cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+        run_dir: PathBuf::from("/run/kiri"),
+        record_extra_cgroups: false,
     };
     std::fs::create_dir_all(&paths.layers)?;
     std::fs::create_dir_all(&paths.containers)?;
@@ -891,7 +1477,7 @@ fn data_dirs() -> io::Result<container::Paths> {
     // run their own containers (Kubernetes, Docker in Docker) find them.
     sys::write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids")?;
     sys::write_file("/sys/fs/cgroup/kiri/cgroup.subtree_control", "+cpu +memory +pids")?;
-    for c in ["+cpuset", "+io"] {
+    for c in ["+cpuset", "+io", "+hugetlb"] {
         let _ = sys::write_file("/sys/fs/cgroup/cgroup.subtree_control", c);
         let _ = sys::write_file("/sys/fs/cgroup/kiri/cgroup.subtree_control", c);
     }
@@ -1004,6 +1590,7 @@ fn meminfo() -> (u64, u64) {
 fn power_off() -> ! {
     if std::process::id() == 1 && !transport::is_host_process() {
         rmtree::stop_trash_reaper();
+        layers::stop_measuring();
         // Reap any remaining children (`kiri-trim`, stopped container helpers),
         // release PID 1's `/var/lib/kiri/layers` cwd, disable swap, and unmount
         // `/var/lib/kiri` cleanly so ext4 records `EXT4_VALID_FS` (#1118).
@@ -1236,6 +1823,234 @@ mod cgroup_discovery_tests {
     }
 
     #[test]
+    fn delegated_recovery_inside_kiri_host_preserves_parent_cgroup_limits() {
+        let extra = vec!["100".to_owned(), "200".to_owned(), "300".to_owned()];
+        let only_kiri = vec!["100".to_owned(), "200".to_owned()];
+        let unrelated = vec!["999".to_owned()];
+        // Agent recovery inside a systemd service's kiri-host leaf with extra sibling PIDs.
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/system.slice/ci-engine.service"),
+            Path::new("/sys/fs/cgroup/system.slice/ci-engine.service/kiri-host"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            false,
+            false,
+        ));
+        // Agent recovery inside a non-service delegated cgroup's kiri-host leaf with extra PIDs.
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/example.slice/runner"),
+            Path::new("/sys/fs/cgroup/example.slice/runner/kiri-host"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            false,
+            false,
+        ));
+        // Delegated systemd .scope (Delegate=yes xattr) stays delegated even with wrapper or sibling PIDs (#1615).
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/system.slice/kiri-ci.scope"),
+            Path::new("/sys/fs/cgroup/system.slice/kiri-ci.scope"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            true,
+            false,
+        ));
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/system.slice/kiri-ci.scope"),
+            Path::new("/sys/fs/cgroup/system.slice/kiri-ci.scope/kiri-host"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            true,
+            false,
+        ));
+        // Previously recorded transient .scope stays delegated on recovery even on systemd without xattr (#1615).
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/system.slice/kiri-ci.scope"),
+            Path::new("/sys/fs/cgroup/system.slice/kiri-ci.scope/kiri-host"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            false,
+            true,
+        ));
+        // Unrecorded non-shared .scope with kiri-host leaf must not hijack unrelated PIDs in base.
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/system.slice/other.scope"),
+            Path::new("/sys/fs/cgroup/system.slice/other.scope/kiri-host"),
+            &only_kiri,
+            &unrelated,
+            "200",
+            "100",
+            false,
+            false,
+        ));
+        // Shared non-service, non-kiri-host cgroups with unrelated PIDs still fall back to root.
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/init.scope"),
+            Path::new("/sys/fs/cgroup/init.scope"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            false,
+            false,
+        ));
+        // Shared host scopes (init.scope, session-*.scope) are never hijacked from a leftover
+        // kiri-host leaf, even when the leaf holds only Piri PIDs or was previously recorded.
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/init.scope"),
+            Path::new("/sys/fs/cgroup/init.scope/kiri-host"),
+            &only_kiri,
+            &unrelated,
+            "200",
+            "100",
+            false,
+            true,
+        ));
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope/kiri-host"),
+            &only_kiri,
+            &unrelated,
+            "200",
+            "100",
+            false,
+            true,
+        ));
+        // Nested kiri-host/kiri-host under a non-scope delegated parent stays delegated.
+        assert!(super::delegated_with(
+            Path::new("/sys/fs/cgroup/example.slice/runner"),
+            Path::new("/sys/fs/cgroup/example.slice/runner/kiri-host/kiri-host"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            false,
+            false,
+        ));
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            &extra,
+            &[],
+            "200",
+            "100",
+            false,
+            false,
+        ));
+        // Shared scopes must NEVER be hijacked even when a delegation xattr is set.
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            Path::new("/sys/fs/cgroup/user.slice/session-1.scope"),
+            &only_kiri,
+            &only_kiri,
+            "200",
+            "100",
+            true,
+            true,
+        ));
+        assert!(!super::delegated_with(
+            Path::new("/sys/fs/cgroup/init.scope"),
+            Path::new("/sys/fs/cgroup/init.scope"),
+            &only_kiri,
+            &only_kiri,
+            "200",
+            "100",
+            true,
+            true,
+        ));
+    }
+
+    #[test]
+    fn ancestor_hard_limit_and_recorded_base_detect_slice_constraints() {
+        let tmp = std::env::temp_dir().join(format!("kiri-cg-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("cg");
+        let slice = root.join("tenant.slice");
+        let unit = slice.join("ci.scope");
+        let leaf = unit.join("kiri-host");
+        std::fs::create_dir_all(&leaf).unwrap();
+
+        // No finite hard limits -> None (pids.max alone does not trigger).
+        std::fs::write(slice.join("memory.max"), "max\n").unwrap();
+        std::fs::write(slice.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(slice.join("pids.max"), "12288\n").unwrap();
+        assert_eq!(super::ancestor_hard_limit(&root, &leaf), None);
+
+        // Finite memory.max on parent slice is detected, AND a finite limit
+        // configured directly on a shared session scope is also detected.
+        std::fs::write(slice.join("memory.max"), "536870912\n").unwrap();
+        let hit = super::ancestor_hard_limit(&root, &leaf).expect("finite memory.max detected");
+        assert!(hit.contains("memory.max=536870912"), "{hit}");
+        let init_scope = root.join("init.scope");
+        std::fs::create_dir_all(&init_scope).unwrap();
+        assert_eq!(super::ancestor_hard_limit(&root, &init_scope), None);
+        let session = root.join("user.slice/session-7.scope");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("memory.max"), "268435456\n").unwrap();
+        let sh = super::ancestor_hard_limit(&root, &session).expect("direct session limit detected");
+        assert!(sh.contains("memory.max=268435456"), "{sh}");
+
+        // agent.cgroup recording parses `<base>/kiri` back to `<base>`.
+        let state = tmp.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("agent.cgroup"), unit.join("kiri").to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(super::recorded_delegated_base(&state), Some(unit.clone()));
+
+        // Core subtree controller detector triggers when controllers exist but subtree_control is empty.
+        std::fs::write(unit.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        std::fs::write(unit.join("cgroup.subtree_control"), "").unwrap();
+        assert!(super::cgroup_missing_core_subtree_controllers(&unit));
+        std::fs::write(unit.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+        assert!(!super::cgroup_missing_core_subtree_controllers(&unit));
+
+        // Strict containers_cgroup_checked fails closed when core controllers fail to activate.
+        let kiri = unit.join("kiri");
+        std::fs::create_dir_all(&kiri).unwrap();
+        std::fs::write(kiri.join("cgroup.subtree_control"), "cpu\n").unwrap();
+        assert!(super::containers_cgroup_checked(&root, &kiri, true).is_err());
+        assert!(super::containers_cgroup_checked(&root, &kiri, false).is_ok());
+
+        // KIRI_STRICT_CGROUP=0 overrides strict on delegated services and fallback; =1 forces strict.
+        let svc = Path::new("/sys/fs/cgroup/system.slice/kiri.service");
+        assert!(super::strict_for_delegated(None, false, false, svc));
+        assert!(!super::strict_for_delegated(Some(false), true, true, svc));
+        assert!(super::strict_for_delegated(Some(true), false, false, Path::new("/sys/fs/cgroup/custom")));
+        assert!(!super::should_refuse_root_fallback(Some(false), true, true, svc, true));
+        assert!(super::should_refuse_root_fallback(Some(true), false, false, &init_scope, false));
+        assert!(super::should_refuse_root_fallback(None, false, false, Path::new("/sys/fs/cgroup/user.slice/session-1.scope"), true));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn drain_to_leaf_returns_busy_when_base_remains_populated_and_ok_when_empty() {
+        let tmp = std::env::temp_dir().join(format!("kiri-cg-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let base = tmp.join("svc");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("cgroup.procs"), "").unwrap();
+        assert!(super::drain_to_leaf(&base, &base).is_ok());
+        assert!(base.join("kiri-host").is_dir());
+
+        // On a plain directory (not kernfs), writing a PID into kiri-host/cgroup.procs
+        // does not clear base/cgroup.procs, exercising the bounded retry + ResourceBusy exit.
+        std::fs::write(base.join("cgroup.procs"), "12345\n").unwrap();
+        let err = super::drain_to_leaf(&base, &base.join("kiri-host")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+        assert!(err.to_string().contains("12345"), "{err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn is_mounted_at_finds_exact_mountpoint() {
         let mountinfo = "\
 28 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
@@ -1358,5 +2173,82 @@ mod store_id_tests {
 
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod node_arg_tests {
+    use std::ffi::OsString;
+
+    fn args(a: &[&str]) -> impl Iterator<Item = OsString> {
+        a.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn only_node_or_keeper_is_taken_and_anything_else_is_refused() {
+        assert_eq!(super::parse_args(args(&[])).unwrap(), super::InitMode::Default);
+        assert_eq!(super::parse_args(args(&["--node"])).unwrap(), super::InitMode::Node);
+        let valid_pod = "a".repeat(64);
+        assert_eq!(
+            super::parse_args(args(&["--keeper", &valid_pod])).unwrap(),
+            super::InitMode::Keeper { pod_id: valid_pod.clone() }
+        );
+        for bad in [
+            &["--nodes"][..],
+            &["node"],
+            &["--node", "--debug"],
+            &["--node", "--keeper", &valid_pod],
+            &["--keeper"],
+            &["--keeper", "not-64-hex"],
+            &["--keeper", &valid_pod, "extra"],
+            &[""],
+        ] {
+            assert!(super::parse_args(args(bad)).is_err(), "{bad:?} taken");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cgroup_parent_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn ensure_cgroup_parent_creates_chain_and_rejects_symlinks_or_bad_paths() {
+        let root = std::env::temp_dir().join(format!("kiri-cg-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let created = super::ensure_cgroup_parent(&root, "/kubepods/burstable/pod-1").unwrap();
+        assert_eq!(created, root.join("kubepods/burstable/pod-1"));
+        assert!(created.is_dir());
+
+        // Idempotent when called a second time.
+        let again = super::ensure_cgroup_parent(&root, "/kubepods//burstable/pod-1/").unwrap();
+        assert_eq!(again, created);
+
+        // Rejects invalid paths.
+        for bad in ["", "/", "relative", "/kubepods/../etc", "/kubepods/./p"] {
+            assert!(super::ensure_cgroup_parent(&root, bad).is_err(), "{bad:?}");
+        }
+
+        // Rejects symlinks anywhere along the parent chain.
+        let outside = std::env::temp_dir().join(format!("kiri-cg-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sneaky")).unwrap();
+        assert!(super::ensure_cgroup_parent(&root, "/sneaky/pod").is_err());
+
+        // Records unique extra cgroups in agent.cgroups (mode 0600).
+        let cg1 = PathBuf::from("/sys/fs/cgroup/kubepods/pod-1/c1");
+        let cg2 = PathBuf::from("/sys/fs/cgroup/kiri-pods/p2");
+        super::record_extra_cgroup(&root, &cg1);
+        super::record_extra_cgroup(&root, &cg1);
+        super::record_extra_cgroup(&root, &cg2);
+        let text = std::fs::read_to_string(root.join("agent.cgroups")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["/sys/fs/cgroup/kubepods/pod-1/c1", "/sys/fs/cgroup/kiri-pods/p2"]);
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

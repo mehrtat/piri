@@ -546,7 +546,7 @@ fn existing_ubuntu() -> Option<String> {
 
 /// Another Docker on this PC: Docker Desktop, or a docker CLI on PATH that is not Piri's.
 fn other_docker() -> bool {
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     let ours = dir().join("bin");
     let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d != ours && d.join("docker.exe").is_file()));
     desktop || on_path
@@ -1097,8 +1097,29 @@ fn engine() -> io::Result<()> {
     if !dir().join("bin").join("docker.exe").is_file() {
         verified("bin/docker.exe")?;
     }
-    let out = quiet(&docker().to_string_lossy()).args(["--host", &format!("npipe://{}", pipe.replace('\\', "/")), "run", "--rm", "alpine", "echo", "hello"]).output()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    // Run with the user's normal DOCKER_CONFIG first so logged-in Docker Hub
+    // accounts keep their pull quota. If a pre-existing `credsStore` helper is
+    // missing from `%PATH%` (for example `"wincred"` left by Podman Desktop
+    // before step 4 installs Piri's built-in helper), retry anonymously with an
+    // isolated empty DOCKER_CONFIG (#1595).
+    let host_arg = format!("npipe://{}", pipe.replace('\\', "/"));
+    let run_smoke = |isolated: Option<&Path>| {
+        let mut cmd = quiet(&docker().to_string_lossy());
+        cmd.args(["--host", &host_arg, "run", "--rm", "alpine", "echo", "hello"]);
+        if let Some(cfg) = isolated {
+            cmd.env("DOCKER_CONFIG", cfg);
+        }
+        cmd.output()
+    };
+    let mut out = run_smoke(None)?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if (!out.status.success() || !text.contains("hello")) && is_credential_helper_error(&text) {
+        crate::serve::log("setup engine: credential helper missing during alpine smoke test; retrying anonymously");
+        let smoke_cfg = TempDockerConfig::new()?;
+        out = run_smoke(Some(smoke_cfg.path()))?;
+        drop(smoke_cfg);
+        text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    }
     for l in text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
         log_line(l);
     }
@@ -1111,6 +1132,40 @@ fn engine() -> io::Result<()> {
     }
     task(2, "done", "hello");
     tools()
+}
+
+/// Empty temporary `DOCKER_CONFIG` directory removed on drop, so step 3's
+/// anonymous `alpine` smoke test is not blocked by a missing `credsStore`
+/// helper in `%USERPROFILE%\.docker\config.json` (#1595).
+struct TempDockerConfig(PathBuf);
+
+impl TempDockerConfig {
+    fn new() -> io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kiri-setup-docker-cfg-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDockerConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// True when `docker run` failed because the user's configured credential
+/// helper could not be executed (e.g. `"credsStore": "wincred"` without
+/// `docker-credential-wincred` on `%PATH%`, #1595).
+fn is_credential_helper_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("error getting credentials") || lower.contains("docker-credential-")
 }
 
 /// Why `docker run alpine` failed, from what docker printed: the engine's
@@ -1534,6 +1589,16 @@ mod tests {
             assert!(block.contains("exit (DismFailed $features)"), "-{mode} does not pass dism.exe's code on:\n{block}");
         }
         assert!(admin_block("Components").contains("if ($features -eq 0 -or $features -eq 3010) { exit $features }"));
+    }
+
+    /// An elevated PowerShell looks for modules in the user's own Documents
+    /// first, so one put there could stand in for Get-FileHash, which checks
+    /// the WSL installer.
+    #[test]
+    fn the_admin_script_loads_windows_own_modules_only() {
+        let after_param = ADMIN_SCRIPT.lines().skip_while(|l| *l != "param(").skip_while(|l| *l != ")").nth(1);
+        assert_eq!(after_param, Some(r#"$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules""#));
+        assert_eq!(admin_code().filter(|l| l.contains("PSModulePath")).count(), 1, "nothing puts it back");
     }
 
     #[test]
@@ -2046,5 +2111,255 @@ mod tests {
         assert!(wsl_block.contains("$sig.Status -ne 'Valid'"), "missing Status check:\n{wsl_block}");
         assert!(wsl_block.contains("O=Microsoft Corporation"), "missing exact O=Microsoft Corporation check:\n{wsl_block}");
         assert!(!wsl_block.contains("*Microsoft*"), "loose *Microsoft* wildcard must be removed:\n{wsl_block}");
+    }
+
+    /// Removing docker's current context resets it to `default`, so both
+    /// scripts must put the saved one back when they make Piri's again. With
+    /// DOCKER_CONTEXT=kiri that is so whichever context is saved.
+    #[test]
+    fn remaking_the_context_keeps_the_current_one() {
+        use std::os::windows::process::CommandExt;
+        // A docker that only knows which context is saved.
+        const FAKE: &str = "param($cur)\n$docker = 'Fake'\n$Pipe = 'x'\nfunction Docker { & $docker @args }\nfunction Fake {\n  $global:LASTEXITCODE = 0\n  switch ($args[1]) {\n    'show' { 'kiri' }\n    'rm' { $script:cur = 'default' }\n    'use' { $script:cur = $args[2] }\n  }\n}\n";
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let create = lines.iter().position(|l| l.contains("context create kiri")).unwrap();
+            let start = lines[..create].iter().rposition(|l| l.is_empty() || l.starts_with("$docker =")).unwrap() + 1;
+            let end = create + lines[create..].iter().position(|l| l.contains("buildx inspect")).unwrap();
+            let driver = std::env::temp_dir().join(format!("kiri-setup-context-{}-{name}", std::process::id()));
+            std::fs::write(&driver, format!("{FAKE}{}\n\"now=$cur\"\n", lines[start..end].join("\n"))).unwrap();
+            let config = driver.with_extension("docker");
+            std::fs::create_dir_all(&config).unwrap();
+            for current in ["kiri", "other"] {
+                std::fs::write(config.join("config.json"), format!("{{\"currentContext\":\"{current}\"}}")).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(current)
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(said.contains(&format!("now={current}")), "{name}, from {current}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            // Corrupt or empty config.json must not abort setup when reading currentContext.
+            for bad in ["", "{not json"] {
+                std::fs::write(config.join("config.json"), bad).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg("default")
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name}, bad config {bad:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = std::fs::remove_file(&driver);
+            let _ = std::fs::remove_dir_all(&config);
+        }
+    }
+
+    /// #1517: a docker-buildx.exe docker can't run, left in its cli-plugins
+    /// folder, was kept as another engine's, and `docker buildx create` then
+    /// ended setup with "unknown flag: --name". Piri's goes in its place, one
+    /// that runs stays, and the folder is the one DOCKER_CONFIG names.
+    #[test]
+    fn a_plugin_docker_cannot_run_is_replaced_and_a_working_one_kept() {
+        use std::os::windows::process::CommandExt;
+        // A docker that can run any plugin in its config folder but a "broken" one,
+        // and says so on stderr as docker does.
+        const FAKE: &str = "@echo off\r\nset \"d=%DOCKER_CONFIG%\"\r\nif not defined d set \"d=%USERPROFILE%\\.docker\"\r\nfindstr broken \"%d%\\cli-plugins\\docker-%1.exe\" >nul || exit /b 0\r\necho docker: unknown command: docker %1 1>&2\r\nexit /b 1\r\n";
+        for (name, script, from, to, call) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1"), "$extraDirs = @()", "$prev = $ErrorActionPreference", ""),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1"), "function Set-KiriPlugins", "# A WSL distro's folder", "Set-KiriPlugins $true\n"),
+        ] {
+            let text = script.replace("\r\n", "\n").replace("(Join-Path $bin \"docker.exe\")", "$docker");
+            let config = text.lines().find(|l| l.starts_with("$dockerConfig =")).unwrap();
+            let helper = text.find("\nfunction Docker {").map_or("", |i| &text[i..i + text[i..].find("\n}\n").unwrap() + 3]);
+            let start = text.find(&format!("\n{from}")).unwrap();
+            let end = start + text[start..].find(&format!("\n{to}")).unwrap();
+            let root = std::env::temp_dir().join(format!("kiri-setup-plugins-{}-{name}", std::process::id()));
+            for custom in [false, true] {
+                let _ = std::fs::remove_dir_all(&root);
+                let ours = root.join("ours");
+                let home = root.join("home");
+                let docker_dir = if custom { root.join("custom") } else { home.join(".docker") };
+                let theirs = docker_dir.join("cli-plugins");
+                std::fs::create_dir_all(&ours).unwrap();
+                std::fs::create_dir_all(&theirs).unwrap();
+                for plugin in ["docker-compose.exe", "docker-buildx.exe"] {
+                    std::fs::write(ours.join(plugin), "kiri's").unwrap();
+                }
+                std::fs::write(theirs.join("docker-compose.exe"), "theirs").unwrap();
+                std::fs::write(theirs.join("docker-buildx.exe"), "broken").unwrap();
+                std::fs::write(theirs.join("docker-buildx.exe.before-kiri"), "earlier").unwrap();
+                let docker = root.join("docker.cmd");
+                std::fs::write(&docker, FAKE).unwrap();
+                let driver = root.join("driver.ps1");
+                std::fs::write(&driver, format!("param($plugins, $docker)\n$ErrorActionPreference = 'Stop'{helper}\n{config}{}\n{call}", &text[start..end])).unwrap();
+                let sys_modules = std::path::PathBuf::from(
+                    std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+                )
+                .join(r"System32\WindowsPowerShell\v1.0\Modules");
+                let mut cmd = crate::win::tool("powershell.exe");
+                cmd.creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(&ours)
+                    .arg(&docker)
+                    .env("USERPROFILE", &home)
+                    .env("ProgramData", root.join("none"))
+                    .env("ProgramFiles", root.join("none"))
+                    .env("PSModulePath", &sys_modules)
+                    .env_remove("DOCKER_CONFIG");
+                if custom {
+                    cmd.env("DOCKER_CONFIG", &docker_dir);
+                }
+                let out = cmd.output().unwrap();
+                let case = format!("{name}, DOCKER_CONFIG {custom}");
+                assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+                let read = |f: &str| std::fs::read_to_string(theirs.join(f)).unwrap_or_default();
+                assert_eq!(read("docker-buildx.exe"), "kiri's", "{case}: the broken plugin stayed");
+                assert_eq!(read("docker-buildx.exe.before-kiri"), "earlier", "{case}: earlier backup was overwritten");
+                assert_eq!(read("docker-buildx.exe.before-kiri.1"), "broken", "{case}: no copy of what was replaced");
+                assert_eq!(read("docker-compose.exe"), "theirs", "{case}: a working plugin was replaced");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// #1293: `kiri setup` leaves kiri-forge.exe and kfg.exe as hard links of
+    /// kiri.exe, and Copy-Item onto a hard link of its own source failed, which
+    /// stopped step 4 with "installing the Docker tools failed". Both scripts
+    /// copy through Copy-Multicall, which must work on such links.
+    #[test]
+    fn multicall_copy_replaces_hard_links_of_its_source() {
+        use std::os::windows::process::CommandExt;
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let function: String = text
+                .lines()
+                .skip_while(|l| !l.starts_with("# BEGIN Copy-Multicall"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("# END Copy-Multicall"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(function.contains("function Copy-Multicall"), "{name} lacks Copy-Multicall");
+            assert!(!text.contains("Copy-Item (Join-Path $bin \"kiri.exe\")"), "{name} copies kiri.exe without Copy-Multicall");
+
+            let root = std::env::temp_dir().join(format!("kiri-setup-multicall-{}-{}", name.replace('.', "-"), std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let src = root.join("kiri.exe");
+            let linked = root.join("kiri-forge.exe");
+            let missing = root.join("kfg.exe");
+            let readonly = root.join("kfg-ro.exe");
+            let dir_dst = root.join("dir-dst");
+            let locked = root.join("locked.exe");
+            std::fs::write(&src, b"kiri-v2-longer").unwrap();
+            std::fs::hard_link(&src, &linked).unwrap();
+            std::fs::write(&readonly, b"old-ro").unwrap();
+            let mut ro_perms = std::fs::metadata(&readonly).unwrap().permissions();
+            ro_perms.set_readonly(true);
+            std::fs::set_permissions(&readonly, ro_perms).unwrap();
+            std::fs::create_dir_all(&dir_dst).unwrap();
+            std::fs::write(&locked, b"keep-existing-locked").unwrap();
+
+            let driver = root.join("probar.ps1");
+            let code = format!(
+                "param([string]$Src, [string]$Dst)\r\n$ErrorActionPreference = 'Stop'\r\n{function}\r\nCopy-Multicall $Src $Dst\r\n"
+            );
+            std::fs::write(&driver, code).unwrap();
+            let run_copy = |s: &std::path::Path, d: &std::path::Path| {
+                crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(s)
+                    .arg(d)
+                    .output()
+                    .unwrap()
+            };
+
+            for dest in [&linked, &missing, &readonly] {
+                let out = run_copy(&src, dest);
+                assert!(
+                    out.status.success(),
+                    "{name}: Copy-Multicall failed for {}: {}{}",
+                    dest.display(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(std::fs::read(dest).unwrap(), b"kiri-v2-longer", "{name}: {}", dest.display());
+            }
+            // The copy is its own file now: changing it leaves kiri.exe alone.
+            std::fs::write(&linked, b"other").unwrap();
+            assert_eq!(std::fs::read(&src).unwrap(), b"kiri-v2-longer", "{name}: still a hard link");
+
+            // Same-path and directory destinations are rejected without destroying them.
+            assert!(!run_copy(&src, &src).status.success(), "{name}: same path must fail");
+            assert_eq!(std::fs::read(&src).unwrap(), b"kiri-v2-longer", "{name}: source modified on same-path call");
+            assert!(!run_copy(&src, &dir_dst).status.success(), "{name}: directory destination must fail");
+            assert!(dir_dst.is_dir(), "{name}: directory destination removed");
+
+            // A locked destination fails cleanly without deleting the existing binary or leaking temp files.
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&locked).unwrap();
+                assert!(!run_copy(&src, &locked).status.success(), "{name}: locked destination must fail");
+            }
+            assert_eq!(std::fs::read(&locked).unwrap(), b"keep-existing-locked", "{name}: locked destination was lost");
+            let leftover_tmp = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            assert!(!leftover_tmp, "{name}: staged temp file leaked");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// #1595: step 3's anonymous `alpine` smoke test runs with an empty
+    /// temporary `DOCKER_CONFIG` so a missing `credsStore` helper in the user's
+    /// `.docker\config.json` cannot block setup, and both Windows install
+    /// scripts install `docker-credential-wincred.exe` through `Copy-Multicall`.
+    #[test]
+    fn setup_smoke_config_is_isolated_and_scripts_install_wincred() {
+        let path = {
+            let cfg = super::TempDockerConfig::new().unwrap();
+            let p = cfg.path().to_path_buf();
+            assert!(p.is_dir(), "temp DOCKER_CONFIG must exist while held");
+            assert!(std::fs::read_dir(&p).unwrap().next().is_none(), "temp DOCKER_CONFIG must be empty");
+            p
+        };
+        assert!(!path.exists(), "temp DOCKER_CONFIG must be removed on drop");
+        assert!(super::is_credential_helper_error(
+            r#"docker: error getting credentials - err: exec: "docker-credential-wincred": executable file not found in %PATH%"#
+        ));
+        assert!(!super::is_credential_helper_error(
+            "docker: Error response from daemon: Get https://registry-1.docker.io/v2/: dial tcp: lookup failed"
+        ));
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            assert!(
+                script.contains("Copy-Multicall (Join-Path $bin \"kiri.exe\") (Join-Path $bin \"docker-credential-wincred.exe\")"),
+                "{name} must install docker-credential-wincred.exe via Copy-Multicall"
+            );
+        }
     }
 }

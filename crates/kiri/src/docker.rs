@@ -76,6 +76,8 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         c
     };
     cmd.env("DOCKER_HOST", format!("unix://{}", socket.display())).env_remove("DOCKER_CONTEXT");
+    #[cfg(target_os = "macos")]
+    ensure_kiri_bin_on_path(&mut cmd);
     // With DOCKER_HOST and no context, buildx would pick the endpoint's own
     // docker-driver builder, which needs BuildKit inside the engine: name
     // Piri's, if buildx knows it (the window sets it up) and the person
@@ -90,6 +92,27 @@ pub fn command(args: &[String]) -> io::Result<std::process::Command> {
         }
     }
     Ok(cmd)
+}
+
+/// Appends `~/.kiri/bin` (where `docker-credential-osxkeychain` lives) to the
+/// child `docker` process's `PATH` if not already present, without shadowing
+/// any earlier credential helper or binary on `PATH` (#1450).
+#[cfg(target_os = "macos")]
+fn ensure_kiri_bin_on_path(cmd: &mut std::process::Command) {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let bin = std::path::PathBuf::from(home).join(crate::flavor::STATE.get()).join("bin");
+    if !bin.is_dir() {
+        return;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    if entries.iter().any(|p| p == &bin) {
+        return;
+    }
+    entries.push(bin);
+    if let Ok(joined) = std::env::join_paths(entries) {
+        cmd.env("PATH", joined);
+    }
 }
 
 /// On Windows: Piri's docker.exe, beside this kiri.exe in
@@ -111,6 +134,7 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
         .args(args)
         .env_remove("DOCKER_HOST")
         .env_remove("DOCKER_CONTEXT");
+    ensure_windows_kiri_bin_on_path(&mut cmd);
     if stdin_bytes.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }
@@ -124,6 +148,43 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
     std::process::exit(status.code().unwrap_or(1))
 }
 
+/// Appends `%LOCALAPPDATA%\Kiri\bin` (and the folder beside `kiri.exe`, where
+/// `docker-credential-wincred.exe` lives) to the child `docker.exe` process's
+/// `PATH` if not already present, without shadowing any earlier helper on
+/// `PATH` (#1595).
+#[cfg(windows)]
+fn ensure_windows_kiri_bin_on_path(cmd: &mut std::process::Command) {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf))
+        && dir.is_dir()
+    {
+        candidates.push(dir);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let bin = std::path::PathBuf::from(local).join("Kiri").join("bin");
+        if bin.is_dir() {
+            candidates.push(bin);
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    let norm = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let mut changed = false;
+    for dir in candidates {
+        let want = norm(&dir);
+        if !entries.iter().any(|p| norm(p) == want) {
+            entries.push(dir);
+            changed = true;
+        }
+    }
+    if changed && let Ok(joined) = std::env::join_paths(entries) {
+        cmd.env("PATH", joined);
+    }
+}
+
 /// What `kiri build`'s fallback lacks to reach BuildKit, as one line, or
 /// None. `needs` is what in the build only buildx takes (a BuildKit option,
 /// a Git context). Without the buildx plugin docker build is the legacy
@@ -131,7 +192,8 @@ pub fn run_with_stdin(args: &[String], stdin_bytes: Option<&[u8]>) -> io::Result
 /// the CLI stops at BuildKit's options ("unknown flag") and clones a Git
 /// context here, by its own rules and through this machine's names. With
 /// the plugin but without Piri's builder, buildx picks the engine's own
-/// docker-driver builder, which Piri does not serve: every build fails.
+/// docker-driver builder: Piri serves that too (`POST /grpc`, `POST /session`,
+/// in the same BuildKit), but `kiri` expects its named builder to exist.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StandaloneInvoke {

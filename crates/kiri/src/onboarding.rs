@@ -19,7 +19,7 @@ fn kiri_bin() -> std::path::PathBuf {
             return sib;
         }
     }
-    for cand in ["/run/current-system/sw/bin/kiri", "/usr/bin/kiri"] {
+    for cand in ["/run/current-system/sw/bin/kiri", "/usr/local/bin/kiri", "/usr/bin/kiri"] {
         let p = Path::new(cand);
         if p.is_file() {
             return p.to_path_buf();
@@ -36,7 +36,9 @@ fn kiri_bin() -> std::path::PathBuf {
 pub fn checks() -> serde_json::Value {
     let installed = ["/lib/systemd/system/kiri.service", "/usr/lib/systemd/system/kiri.service", "/etc/systemd/system/kiri.service"]
         .iter()
-        .any(|p| Path::new(p).exists());
+        .any(|p| Path::new(p).exists())
+        // The AppImage carries the engine; "Start engine" installs it.
+        || crate::hostaccess::appdir().is_some();
     let (running, access) = match std::os::unix::net::UnixStream::connect(SOCKET) {
         Ok(_) => ("ok", "ok"),
         // The engine is there; this session may not use it. In the group
@@ -151,12 +153,55 @@ pub fn restart_engine() -> io::Result<()> {
     pkexec_host_access(&["--restart"])
 }
 
+pub(super) fn host_access_command_args(
+    appdir_present: bool,
+    appimage: Option<&std::ffi::OsStr>,
+    extract_and_run: bool,
+    kiri: &Path,
+    flags: &[&str],
+    user: &str,
+) -> (std::path::PathBuf, Vec<std::ffi::OsString>) {
+    if appdir_present
+        && let Some(image) = appimage
+        && !image.is_empty()
+    {
+        let mut args = Vec::new();
+        if extract_and_run {
+            args.push(std::ffi::OsString::from("--appimage-extract-and-run"));
+        }
+        args.push(std::ffi::OsString::from("host-access"));
+        args.extend(flags.iter().map(std::ffi::OsString::from));
+        args.push(std::ffi::OsString::from(user));
+        return (std::path::PathBuf::from(image), args);
+    }
+    let mut args = vec![std::ffi::OsString::from("host-access")];
+    args.extend(flags.iter().map(std::ffi::OsString::from));
+    args.push(std::ffi::OsString::from(user));
+    (kiri.to_path_buf(), args)
+}
+
 fn pkexec_host_access(flags: &[&str]) -> io::Result<()> {
     let user = user();
+    // Root can't read a user-owned FUSE mount, so pkexec invokes the AppImage itself.
+    let in_appimage = crate::hostaccess::appdir().is_some();
+    let (prog, args) = host_access_command_args(
+        in_appimage,
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some(),
+        &kiri_bin(),
+        flags,
+        &user,
+    );
     if which("pkexec").is_none() {
-        return Err(io::Error::other(format!("this system has no pkexec to ask for your password: in a terminal, run  sudo kiri host-access {}{user}", flags.iter().map(|f| format!("{f} ")).collect::<String>())));
+        let cmdline: Vec<_> = std::iter::once(prog.to_string_lossy().into_owned())
+            .chain(args.iter().map(|a| a.to_string_lossy().into_owned()))
+            .collect();
+        return Err(io::Error::other(format!(
+            "this system has no pkexec to ask for your password: in a terminal, run  sudo {}",
+            cmdline.join(" ")
+        )));
     }
-    let out = Command::new("pkexec").arg(kiri_bin()).arg("host-access").args(flags).arg(&user).stdin(Stdio::null()).output()?;
+    let out = Command::new("pkexec").arg(&prog).args(&args).stdin(Stdio::null()).output()?;
     match out.status.code() {
         Some(0) | Some(10) => Ok(()),
         // pkexec: 126 the dialog was dismissed or the password refused, 127 not allowed.

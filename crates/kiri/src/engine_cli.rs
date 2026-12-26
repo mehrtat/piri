@@ -16,9 +16,9 @@ use crate::client;
 
 pub const USAGE: &str = "\
 usage: piri engine start              start Piri's engine (waking the VM and held containers)
-       kiri engine stop               stop containers and Piri's engine until `kiri engine start`
-       kiri engine restart            restart Piri's engine (applying updated VM settings)
-       kiri engine status [--json]    inspect engine state without waking a sleeping VM (exit 1 when stopped or not running)";
+       piri engine stop               stop containers and Piri's engine until `kiri engine start`
+       piri engine restart            restart Piri's engine (applying updated VM settings)
+       piri engine status [--json]    inspect engine state without waking a sleeping VM (exit 1 when stopped or not running)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {

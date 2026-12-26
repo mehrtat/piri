@@ -63,7 +63,7 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - name: Engine (static musl)
         run: bash scripts/windows-engine.sh "$PWD" target/linux-x86_64-musl x86_64 release
-      - name: Kiri Linux, the WSL distro
+      - name: Piri Linux, the WSL distro
         run: sh scripts/kiri-linux.sh "$PWD" target/linux-x86_64-musl target/linux-x86_64-musl/kiri-linux.tar.gz x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -106,10 +106,9 @@ jobs:
       - name: Bundle and MSI
         env:
           KIRI_LINUX_PREBUILT: "1"
-          # The repository is mehrtat/piri now, but the Piri/Kiri 0.6.1 and earlier on Windows only
-          # accept an MSI under mehrtat/kiri/releases/ (it redirects). Keep that path in the feed
-          # until those are updated; the clients from 0.6.2 accept both.
-          KIRI_RELEASE_BASE: https://github.com/mehrtat/kiri/releases/download/${{ env.TAG }}
+          # Copies of 0.6.1 and earlier on Windows accept an MSI only under the
+          # repository's old name, so they are updated by hand.
+          KIRI_RELEASE_BASE: https://github.com/mehrtat/piri/releases/download/${{ env.TAG }}
         run: cargo xtask msi
       - name: Checksum
         run: |

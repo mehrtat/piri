@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::api::{Next, copy_error, error, filters, guest_frame, reply};
+use super::api::{Next, copy_error, error, filters, guest_frame, parse_platform_query, reply};
 use super::caller::Caller;
 use super::engine::{Engine, Error, Status};
 use super::http::{self, Request};
@@ -51,7 +51,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
             }
             if let Some(rest) = p.strip_prefix("/images/") {
                 if let (Some(name), "GET") = (rest.strip_suffix("/history"), m) {
-                    return Some(reply(w, history(engine, name), 200));
+                    return Some(reply(w, history(req, engine, name), 200));
                 }
                 return None;
             }
@@ -268,6 +268,7 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
 
 /// `docker commit`: the container's writable layer on top of its image.
 pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
+    let _gc = engine.gc.job();
     let key = req.query("container").unwrap_or_default();
     let (id, spec, running, own_layers) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running, c.layers.clone()))?;
     let (base, cfg_pin, _base_layer_pins) = engine
@@ -710,8 +711,11 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
 
 /// `docker history`: the config's history, newest first, with each
 /// layer-making step's size.
-fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+fn history(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let platform = parse_platform_query(req)?;
+    let (i, _blob_pins) = engine
+        .image_pinned_for_platform(name, platform.as_ref())?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let mut layers = i.layers.iter();
     let mut rows: Vec<Value> = cfg["history"]
@@ -858,16 +862,17 @@ fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
     let scope = ev["scope"].as_str().unwrap_or("local");
     let image_name = if typ == "image" { attrs["name"].as_str() } else { attrs["image"].as_str() };
     let image_familiar = f.values("image").and_then(|_| image_name.and_then(familiar_image_name));
+    let id_or_name = |v: &str| actor.starts_with(v) || name.starts_with(v);
     f.any("type", |v| v == typ)
         && f.any("event", |v| action == v || action.split(':').next() == Some(v))
-        && f.any("container", |v| typ == "container" && (actor.starts_with(v) || name == v))
+        && f.any("container", |v| typ == "container" && id_or_name(v))
         && f.any("image", |v| {
             actor == v || image_name.is_some_and(|n| n == v) || image_familiar.as_deref() == Some(v)
         })
-        && f.any("network", |v| typ == "network" && (actor.starts_with(v) || name == v))
-        && f.any("volume", |v| typ == "volume" && actor == v)
+        && f.any("network", |v| typ == "network" && id_or_name(v))
+        && f.any("volume", |v| typ == "volume" && id_or_name(v))
         && f.any("scope", |v| v == scope)
-        && f.any("daemon", |v| typ == "daemon" && (actor.starts_with(v) || name == v))
+        && f.any("daemon", |v| typ == "daemon" && id_or_name(v))
         && f.labels(attrs)
 }
 
@@ -1104,6 +1109,47 @@ mod events_tests {
         assert!(replayed(&recent, &parse(r#"{"daemon":["other"]}"#), Some(0.0), None).is_empty());
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Piri matches container, network, volume and daemon filters against prefixes
+    /// of the actor's ID or name (as in Docker's fuzzy match), while keeping each
+    /// filter scoped to its own event type.
+    #[test]
+    fn events_name_filters_match_prefixes_like_docker() {
+        use super::event_matches;
+
+        let matches = |key: &str, value: &str, ev: &Value| {
+            let raw = json!({key: [value]}).to_string();
+            event_matches(&Filters::parse(Some(&raw)).unwrap(), ev)
+        };
+        let actors = ["container", "network", "volume", "daemon"].map(|typ| {
+            let ev = json!({
+                "Type": typ,
+                "Action": "create",
+                "Actor": {"ID": "0123abcd", "Attributes": {"name": "web-front", "image": "busybox:latest"}},
+                "scope": "local",
+            });
+            (typ, ev)
+        });
+        for (typ, ev) in &actors {
+            for value in ["web-front", "web-", "0123abcd", "0123", ""] {
+                assert!(matches(typ, value, ev), "{typ}={value}");
+            }
+            for value in ["front", "abcd", "web-front-2", "/web-front", "Web-"] {
+                assert!(!matches(typ, value, ev), "{typ}={value}");
+            }
+            for (other, _) in actors.iter().filter(|(other, _)| other != typ) {
+                assert!(!matches(other, "web-", ev), "{other} on {typ}");
+            }
+        }
+        // A volume's ID is its name, and its events carry no `name` attribute.
+        let volume = json!({"Type": "volume", "Action": "create", "Actor": {"ID": "pgdata", "Attributes": {"driver": "local"}}});
+        assert!(matches("volume", "pg", &volume));
+        assert!(matches("volume", "", &volume));
+        assert!(!matches("volume", "data", &volume));
+        assert!(!matches("volume", "Pg", &volume));
+        // `image` stays exact.
+        assert!(!matches("image", "busy", &actors[0].1));
     }
 }
 
@@ -1404,7 +1450,8 @@ mod disk_usage_tests {
         measured.insert("pg_data".into(), 807_700_000u64);
         let gen_before = engine.volume_sizes_snapshot(Duration::from_secs(30)).generation;
         engine.cache_volume_sizes(Some(gen_before), measured.clone());
-        assert!(root.join("volume-sizes.json").is_file(), "volume-sizes.json persisted");
+        assert!(root.join(super::super::statedb::FILE_NAME).is_file(), "state.db persisted");
+        assert!(!root.join("volume-sizes.json").exists(), "legacy volume-sizes.json is not written");
 
         engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(31), measured.clone());
         let after_ttl = super::volume_sizes_with_ttl(&engine, Duration::from_secs(30)).unwrap();
@@ -1424,8 +1471,7 @@ mod disk_usage_tests {
         );
 
         engine.volume_remove("new_vol", false).unwrap();
-        let saved_raw: HashMap<String, u64> =
-            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap()).unwrap();
+        let saved_raw = engine.db.read_volume_sizes_snapshot().unwrap();
         assert!(!saved_raw.contains_key("new_vol"));
         assert_eq!(saved_raw.get("pg_data"), Some(&807_700_000));
 
@@ -1652,5 +1698,155 @@ mod hub_tags_tests {
         }
         let missing = Request::internal("GET", "/kiri/hub/tags", &[], Vec::new());
         assert!(matches!(super::hub_tags(&missing), Err(Error::BadRequest(_))));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{Error, Request, history};
+    use serde_json::json;
+
+    #[test]
+    fn history_honours_platform_query() {
+        let root =
+            std::env::temp_dir().join(format!("kiri-history-platform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        let add_image = |name: &str, arch: &str, variant: Option<&str>, index_digest: Option<&str>, created_by: &str| {
+            let mut cfg = json!({
+                "architecture": arch,
+                "os": "linux",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": []},
+                "history": [{"created": "2026-12-20T00:00:00Z", "created_by": created_by, "empty_layer": true}]
+            });
+            if let Some(variant) = variant {
+                cfg["variant"] = json!(variant);
+            }
+            let bytes = serde_json::to_vec(&cfg).unwrap();
+            let digest = engine.store.put_blob(&bytes).unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.into(),
+                &digest,
+                &cfg,
+                Vec::new(),
+            );
+            img.index_digest = index_digest.map(str::to_owned);
+            engine.store.put_image(img).unwrap();
+            digest
+        };
+
+        let shared_index = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let amd64_digest = add_image("demo/history:amd64", "amd64", None, Some(shared_index), "amd64 layer");
+        add_image("demo/history:armv7", "arm", Some("v7"), None, "armv7 layer");
+        add_image("demo/history:arm64", "arm64", Some("v8"), Some(shared_index), "arm64 layer");
+
+        let req = |query: &[(&str, &str)]| {
+            Request::internal("GET", "/images/demo/history/history", query, Vec::new())
+        };
+        let created_by = |name: &str, query: &[(&str, &str)]| {
+            history(&req(query), &engine, name).unwrap()[0]["CreatedBy"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        assert_eq!(created_by("demo/history:amd64", &[]), "amd64 layer");
+        assert_eq!(
+            created_by("demo/history:amd64", &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(
+                "demo/history:amd64",
+                &[("platform", r#"{"architecture":"amd64","os":"linux"}"#)]
+            ),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm64")]),
+                &engine,
+                "demo/history:amd64"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/amd64")]),
+                &engine,
+                "demo/history:missing"
+            ),
+            Err(Error::NotFound(_))
+        ));
+
+        for query in [
+            vec![("platform", "/")],
+            vec![("platform", r#"{"architecture":"amd64""#)],
+            vec![("platform", "linux/amd64"), ("platform", "linux/arm64")],
+            vec![("platform", ""), ("platform", "linux/amd64")],
+            vec![("platform", r#"["linux/amd64","linux/arm64"]"#)],
+            vec![("platform", "[]")],
+        ] {
+            assert!(
+                matches!(
+                    history(&req(&query), &engine, "demo/history:amd64"),
+                    Err(Error::BadRequest(_))
+                ),
+                "{query:?}"
+            );
+        }
+
+        let short_id = &amd64_digest.strip_prefix("sha256:").unwrap()[..12];
+        assert_eq!(
+            created_by(short_id, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, short_id),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by(&amd64_digest, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, &amd64_digest),
+            Err(Error::NotFound(_))
+        ));
+        // When two local images share an OCI index digest, platform selection picks the matching one.
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/arm64")]),
+            "arm64 layer"
+        );
+
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm")]),
+            "armv7 layer"
+        );
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm/v7")]),
+            "armv7 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm/v6")]),
+                &engine,
+                "demo/history:armv7"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by("demo/history:arm64", &[("platform", "linux/arm64/v8")]),
+            "arm64 layer"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

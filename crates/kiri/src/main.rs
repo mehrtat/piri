@@ -48,6 +48,8 @@ mod hostrelay;
 mod cli_pins;
 #[cfg(any(unix, windows))]
 mod client;
+#[cfg(any(target_os = "macos", windows, test))]
+mod credhelper;
 #[cfg(unix)]
 mod daemon;
 #[cfg(windows)]
@@ -107,6 +109,16 @@ mod k8s;
 mod kubeconfig;
 #[cfg(unix)]
 mod machine;
+// `kiri node enable | disable`: a Linux host as a Kubernetes node.
+#[cfg(any(unix, windows))]
+mod node;
+// `kiri keeper list | check | stop | restart`: per-pod keeper management (Pieces 3s-2, 3v-2).
+#[cfg(any(unix, windows))]
+mod keeper_cli;
+#[cfg(unix)]
+mod addresses_cli;
+#[cfg(unix)]
+mod proxy_cli;
 #[cfg(unix)]
 mod registry_cli;
 #[cfg(unix)]
@@ -116,6 +128,7 @@ mod registry;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod scan;
+mod plugins;
 // `kiri scan`: vulnerability scanning from the terminal (Windows: in WSL).
 #[cfg(unix)]
 mod scan_cli;
@@ -125,6 +138,10 @@ mod setup;
 mod setup_win;
 #[cfg(unix)]
 mod usb;
+#[cfg(unix)]
+mod gpu_cli;
+#[cfg(unix)]
+mod dra_plugin;
 #[cfg(unix)]
 mod stale;
 #[cfg(unix)]
@@ -179,6 +196,8 @@ const USAGE_LINES: &[&str] = &[
     "       piri forge [check | update | ARGS...]   Forge (kiri-forge) updates and standalone CLI",
     "       piri domains [set [--http N] [--https N] | reset]   the *.kiri.local routers' ports",
     "       piri storage [status | reclaim]   storage location, disk usage, and reclaiming VM disk space",
+    "       piri proxy [status | set ... | system | off | import PATH | example]   proxy settings (proxy.json)",
+    "       piri addresses [status | set CIDR | reset]   container network address pool (addresses.json)",
     "       piri registry [insecure|mirror] [list | add X... | remove X...]   daemon.json's insecure registries and Docker Hub mirrors",
     #[cfg(unix)]
     "       piri registry trust HOST [--ca FILE] [--client-cert F --client-key F] [--yes] | ls | rm HOST   a private registry's CA",
@@ -187,6 +206,7 @@ const USAGE_LINES: &[&str] = &[
     #[cfg(target_os = "linux")]
     "       piri setup [all|running|access|docker|builds|skip X|unskip X]   the first-run checklist",
     "       piri scan [--json] [--history] <image>   known vulnerabilities in an image, found by Grype",
+    "       piri plugin ls | install PATH | rm | on | off | show | set | activity | check | new | NAME CMD",
     #[cfg(target_os = "macos")]
     "       piri update [--check] [--forge] [-y|--yes]   update Piri or Forge (with a container: docker's update)",
     #[cfg(any(target_os = "linux", windows))]
@@ -198,13 +218,16 @@ const USAGE_LINES: &[&str] = &[
     "       piri mcp [--read-only | --http ADDR | token]   Piri as an MCP server for coding agents (stdio; also over ssh)",
     "       piri diag logs [-f] [--ui|--engine|--cli] [--errors] [-n N]",
     "       piri diag report [--out PATH] [--send]   (a file to send us, tokens taken out)",
-    "       piri PORT [NAME]           share a local port on the internet (same as kiri share PORT)",
+    "       piri PORT [NAME]           share a local port on the internet (same as piri share PORT)",
     "       piri share PORT|CONTAINER [--name N] [--auth USER:PASS|PASSCODE] | share login | logout | status",
     "       piri k8s start [--use] | stop | status | delete | set [--lan on|off] [--tls-san NAME,…] [--port N] [--version TAG|default] [--k3s-arg ARG]… [--clear-k3s-args]",
     "       piri usb [list] | attach DEVICE | detach DEVICE   USB devices for containers, beta (Mac: pass through to the VM)",
+    "       piri gpu [status | enable | disable | setup | inference | test]   GPU passthrough, Metal bridge, and Linux CDI setup",
     "       piri machine create NAME [--distro D] | list | shell NAME | stop | delete NAME",
+    #[cfg(target_os = "linux")]
+    "       piri node enable [--yes] | disable [--yes]   Piri as a Kubernetes node's runtime (systemd hosts)",
     #[cfg(target_os = "macos")]
-    "       piri vm [status | set --shared-nat on|off]   VM networking (off avoids macOS InternetSharing)",
+    "       piri vm [status | set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off] [--fast-cores on|off]]   macOS VM settings",
     #[cfg(target_os = "macos")]
     "       piri import [orbstack | desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]",
     #[cfg(windows)]
@@ -308,16 +331,27 @@ enum Command<'a> {
     #[cfg(unix)]
     Storage(&'a [String]),
     #[cfg(unix)]
+    Proxy(&'a [String]),
+    #[cfg(unix)]
+    Addresses(&'a [String]),
+    #[cfg(unix)]
     Registry(&'a [String]),
     #[cfg(unix)]
     Scan(&'a [String]),
+    Plugin(&'a [String]),
     #[cfg(unix)]
     K8s(&'a [String]),
     #[cfg(unix)]
     Machine(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Node(&'a [String]),
+    #[cfg(any(unix, windows))]
+    Keeper(&'a [String]),
     #[cfg(unix)]
     Usb(&'a [String]),
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(unix)]
+    Gpu(&'a [String]),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Import(&'a [String]),
     #[cfg(target_os = "macos")]
     Vm(&'a [String]),
@@ -395,16 +429,27 @@ impl<'a> Command<'a> {
             #[cfg(unix)]
             Some("storage") => Some(Command::Storage(&args[1..])),
             #[cfg(unix)]
+            Some("proxy") => Some(Command::Proxy(&args[1..])),
+            #[cfg(unix)]
+            Some("addresses") => Some(Command::Addresses(&args[1..])),
+            #[cfg(unix)]
             Some("registry") => Some(Command::Registry(&args[1..])),
             #[cfg(unix)]
             Some("scan") => Some(Command::Scan(&args[1..])),
+            Some("plugin") => Some(Command::Plugin(&args[1..])),
             #[cfg(unix)]
             Some("k8s") => Some(Command::K8s(&args[1..])),
             #[cfg(unix)]
             Some("machine") => Some(Command::Machine(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("node") => Some(Command::Node(&args[1..])),
+            #[cfg(any(unix, windows))]
+            Some("keeper") => Some(Command::Keeper(&args[1..])),
             #[cfg(unix)]
             Some("usb") => Some(Command::Usb(&args[1..])),
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(unix)]
+            Some("gpu") => Some(Command::Gpu(&args[1..])),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Some("import") => Some(Command::Import(&args[1..])),
             #[cfg(target_os = "macos")]
             Some("vm") => Some(Command::Vm(&args[1..])),
@@ -477,6 +522,11 @@ fn exit_cli(result: std::io::Result<()>, cmd_label: Option<&str>) -> ExitCode {
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
     flavor::init();
+    #[cfg(any(target_os = "macos", windows))]
+    if credhelper::active_multicall_name(raw_args.first().map(String::as_str)).is_some() {
+        let helper_args = raw_args.get(1..).unwrap_or(&[]);
+        return credhelper::run_cli(helper_args);
+    }
     if let Some(prog) = forge_multicall_name(raw_args.first().map(String::as_str)) {
         let forge_args = raw_args.get(1..).unwrap_or(&[]);
         #[cfg(unix)]
@@ -604,7 +654,12 @@ fn main() -> ExitCode {
         #[cfg(target_os = "linux")]
         Some(Command::Setup(rest)) => onboarding::cli(rest),
         #[cfg(any(unix, windows))]
-        Some(Command::Share(rest)) => share::run(rest),
+        // A plugin's way to share (`kiri share web --FLAG`), or Piri Share.
+        Some(Command::Share(rest)) => {
+            #[cfg(unix)]
+            daemon::raise_open_files();
+            plugins::share_cli::run_if_plugin(rest).unwrap_or_else(|| share::run(rest).map(|()| plugins::share_cli::help(rest)))
+        }
         #[cfg(unix)]
         Some(Command::Start(rest)) => {
             if !rest.is_empty() {
@@ -629,6 +684,10 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some(Command::Storage(rest)) => storage_cli::run(rest),
         #[cfg(unix)]
+        Some(Command::Proxy(rest)) => proxy_cli::run(rest),
+        #[cfg(unix)]
+        Some(Command::Addresses(rest)) => addresses_cli::run(rest),
+        #[cfg(unix)]
         Some(Command::Registry(rest)) => match (rest.first().map(String::as_str), rest.get(1).map(String::as_str)) {
             // Certificates and the mirror ranking are this fork's own;
             // daemon.json's insecure registries and mirrors are registry_cli's.
@@ -637,14 +696,23 @@ fn main() -> ExitCode {
         },
         #[cfg(unix)]
         Some(Command::Scan(rest)) => scan_cli::run(rest),
+        Some(Command::Plugin(rest)) => std::process::exit(plugins::cli::run(rest)),
         #[cfg(unix)]
         Some(Command::K8s(rest)) => k8s::run(rest),
         #[cfg(unix)]
         Some(Command::Machine(rest)) => machine::run(rest),
+        #[cfg(any(unix, windows))]
+        Some(Command::Node(rest)) => node::run(rest),
+        #[cfg(any(unix, windows))]
+        Some(Command::Keeper(rest)) => keeper_cli::run(rest),
         #[cfg(unix)]
         Some(Command::Usb(rest)) => usb::run(rest),
+        #[cfg(unix)]
+        Some(Command::Gpu(rest)) => gpu_cli::run(rest),
         #[cfg(any(target_os = "macos", windows))]
         Some(Command::Import(rest)) => import::run(rest),
+        #[cfg(target_os = "linux")]
+        Some(Command::Import(rest)) => linux_import(rest),
         #[cfg(target_os = "macos")]
         Some(Command::Vm(rest)) => vm_cli::run(rest),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -657,7 +725,11 @@ fn main() -> ExitCode {
                 println!("{UI_USAGE}");
                 Ok(())
             }
-            Ok(Some((start, view))) => ui::run(start, view),
+            Ok(Some((start, view))) => {
+                #[cfg(unix)]
+                daemon::raise_open_files();
+                ui::run(start, view)
+            }
             Err(e) => Err(e),
         },
         Some(Command::StarPromptInvalid) if args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) => {
@@ -708,6 +780,7 @@ fn main() -> ExitCode {
         // Opening Kiri.app: set up on first launch, then the window.
         #[cfg(target_os = "macos")]
         None if args.is_empty() && setup::launched_from_app() => {
+            daemon::raise_open_files();
             setup::first_launch();
             ui::run(true, None)
         }
@@ -719,10 +792,33 @@ fn main() -> ExitCode {
     exit_cli(result, args.first().map(String::as_str))
 }
 
+#[cfg(any(target_os = "linux", test))]
+const LINUX_IMPORT_ERROR: &str = "`kiri import` is currently available on macOS and Windows. On Linux, transfer images with `docker --context <source> save IMAGE | kiri load` (volumes and containers must be migrated separately; for rootfs tarballs, use `kiri image import`).";
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_import(args: &[String]) -> std::io::Result<()> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
+        println!("{LINUX_IMPORT_ERROR}");
+        return Ok(());
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, LINUX_IMPORT_ERROR))
+}
+
 /// Where the `kiri` package puts the window: the same command built with
 /// GTK and WebKitGTK (packaging/linux/build.sh).
-#[cfg(all(target_os = "linux", not(feature = "window")))]
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 const WINDOW: &str = "/usr/lib/kiri/kiri-window";
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn window_binary(appdir: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(dir) = appdir {
+        let bundled = dir.join("usr/bin/kiri-window");
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    std::path::PathBuf::from(WINDOW)
+}
 
 /// Parses `LD_TRACE_LOADED_OBJECTS=1` stdout for dynamic libraries reported as
 /// `=> not found`, trimming whitespace and deduplicating in first-seen order.
@@ -741,6 +837,12 @@ fn missing_shared_libs(trace: &str) -> Vec<String> {
         }
     }
     missing
+}
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn missing_window_binary_message() -> &'static str {
+    "this Piri has no window. It comes with the piri package for x86-64 (Debian, Ubuntu, Fedora); \
+     piri-lite and the ARM packages are the engine and CLI only"
 }
 
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
@@ -772,13 +874,11 @@ fn star_prompt(on: bool) -> std::io::Result<()> {
 #[cfg(all(target_os = "linux", not(feature = "window")))]
 fn window(args: &[String]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    if !std::path::Path::new(WINDOW).exists() {
-        return Err(std::io::Error::other(
-            "this Piri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
-             piri-lite and the ARM packages are the engine and CLI only",
-        ));
+    let bin = window_binary(hostaccess::appdir().as_deref());
+    if !bin.exists() {
+        return Err(std::io::Error::other(missing_window_binary_message()));
     }
-    if let Ok(out) = std::process::Command::new(WINDOW)
+    if let Ok(out) = std::process::Command::new(&bin)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -789,7 +889,7 @@ fn window(args: &[String]) -> std::io::Result<()> {
             return Err(std::io::Error::other(missing_window_libs_message(&missing)));
         }
     }
-    let mut cmd = std::process::Command::new(WINDOW);
+    let mut cmd = std::process::Command::new(&bin);
     cmd.args(args);
     fontconfig::apply_if_bypassed(&mut cmd);
     // exec returns only when it failed.
@@ -843,7 +943,7 @@ mod tests {
     fn usage_lists_only_commands_for_this_os() {
         let help = usage();
         let cmds = advertised_subcommands(&help);
-        for common in ["COMMAND", "start", "engine", "doctor", "mcp", "domains", "storage", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
+        for common in ["COMMAND", "start", "engine", "doctor", "mcp", "domains", "storage", "proxy", "addresses", "registry", "scan", "diag", "PORT", "share", "k8s", "usb", "machine"] {
             assert!(cmds.contains(&common), "help missing `{common}`:\n{help}");
         }
         assert!(help.contains("piri storage [status | reclaim]"), "help missing `piri storage`:\n{help}");
@@ -989,10 +1089,18 @@ mod tests {
         {
             let setup = ["setup".to_owned()];
             assert!(matches!(Command::parse(&setup), Some(Command::Setup(_))), "`kiri setup` is the Linux first-run checklist");
-            for mac_cmd in ["vm", "import", "bench", "boot"] {
+            for mac_cmd in ["vm", "bench", "boot"] {
                 assert!(parse(&[mac_cmd]).is_none(), "`kiri {mac_cmd}` should not dispatch on Linux");
             }
+            let import_args = ["import".to_owned(), "desktop-linux".to_owned(), "--list".to_owned()];
+            assert!(matches!(Command::parse(&import_args), Some(Command::Import(_))));
         }
+        assert!(matches!(Command::parse(&["image".to_owned(), "import".to_owned()]), Some(Command::Docker(_))));
+        assert!(super::linux_import(&["--help".to_owned()]).is_ok());
+        let err = super::linux_import(&["desktop-linux".to_owned(), "--list".to_owned()]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("save IMAGE | kiri load"), "{err}");
+        assert!(err.to_string().contains("kiri image import"), "{err}");
         #[cfg(windows)]
         {
             for unix_cmd in ["bridge", "ui", "vm", "bench", "boot", "raw"] {
@@ -1092,6 +1200,10 @@ mod tests {
             &["doctor"],
             &["storage"],
             &["storage", "reclaim"],
+            &["proxy"],
+            &["proxy", "set"],
+            &["addresses"],
+            &["addresses", "set"],
             &["registry"],
             &["registry", "insecure"],
             &["scan"],
@@ -1102,6 +1214,7 @@ mod tests {
             &["machine", "shell"],
             &["usb"],
             &["usb", "attach"],
+            &["gpu"],
             &["diag"],
             &["diag", "logs"],
             &["diag", "report"],
@@ -1249,5 +1362,27 @@ mod tests {
         ] {
             assert!(super::missing_shared_libs(junk).is_empty(), "unexpected match for {junk:?}");
         }
+    }
+
+    #[test]
+    fn missing_window_binary_guides_kiri_ui_install() {
+        let msg = super::missing_window_binary_message();
+        assert!(msg.contains("the piri package"), "{msg}");
+        assert!(msg.contains("piri-lite"), "{msg}");
+    }
+
+    #[test]
+    fn window_binary_prefers_appdir_window_when_present() {
+        let dir = std::env::temp_dir().join(format!("kiri-window-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(super::window_binary(None), std::path::PathBuf::from(super::WINDOW));
+        assert_eq!(super::window_binary(Some(&dir)), std::path::PathBuf::from(super::WINDOW));
+
+        let bundled = dir.join("usr/bin/kiri-window");
+        std::fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        std::fs::write(&bundled, b"window").unwrap();
+        assert_eq!(super::window_binary(Some(&dir)), bundled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

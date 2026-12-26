@@ -5,6 +5,8 @@
 //! 172.18.0.0 up, as Docker picks them, and are saved to `networks.json`.
 //! `IPAM.Config` (`--subnet`, `--gateway`, `--ip-range`, `--aux-address`)
 //! picks them instead, and containers may then ask for fixed addresses.
+//! Settings -> Network -> Container addresses may give them a pool of their
+//! own instead of Docker's (pool.rs).
 //!
 //! On a Linux host the pool keeps clear of the host's own networks, and of
 //! the ones Docker Engine there brings back when it starts; a network whose
@@ -17,10 +19,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+
+use super::statedb::{KEY_NETWORKS, StateDb, legacy_fingerprint_bytes};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Network {
@@ -319,7 +323,7 @@ impl Network {
 #[derive(Debug)]
 pub struct Networks {
     list: Vec<Network>,
-    path: PathBuf,
+    db: Arc<StateDb>,
     /// This engine's ULA /48 (fd + 40 bits), where `--ipv6` networks without
     /// a subnet get theirs: made from the engine's directory, so it stays
     /// the same across restarts and differs between engines.
@@ -721,24 +725,156 @@ pub fn parse_ipam_both(v: &serde_json::Value) -> Result<(Option<Ipam>, Option<Ip
 }
 
 impl Networks {
+    #[cfg(test)]
     pub fn load(root: &std::path::Path) -> io::Result<Networks> {
-        let path = root.join("networks.json");
-        let saved: Vec<Network> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice::<Vec<Network>>(&b).unwrap_or_default().into_iter().filter(|n| !n.builtin()).collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
+        let db = StateDb::open(root)?;
+        Self::load_with_db(root, db)
+    }
+
+    pub fn load_with_db(root: &std::path::Path, db: Arc<StateDb>) -> io::Result<Networks> {
+        let legacy = root.join("networks.json");
+        let saved: Vec<Network> = if db.has_pending_corrupt_db() {
+            Vec::new()
+        } else if db.is_migrated(KEY_NETWORKS)? {
+            let rows = db.load_networks()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (name, bytes) in rows {
+                match serde_json::from_slice::<Network>(&bytes) {
+                    Ok(n) if !n.builtin() => out.push(n),
+                    Ok(_) => {}
+                    Err(e) => {
+                        crate::diag::error!("quarantining unreadable network record in state.db", network = name, error = e);
+                        db.quarantine_row("networks", &name, &bytes);
+                    }
+                }
+            }
+            // Merge only genuinely new user networks added to legacy
+            // `networks.json` after migration (rollback to v0.3.4 then
+            // re-upgrade), never resurrecting networks deleted since.
+            if let Ok(Some((stored_fp, seen_legacy))) = db.legacy_state(KEY_NETWORKS) {
+                match std::fs::read(&legacy) {
+                    Ok(bytes) if legacy_fingerprint_bytes(Some(&bytes)) != stored_fp => {
+                        let (from_legacy, copy_ok): (Vec<Network>, bool) = match serde_json::from_slice(&bytes) {
+                            Ok(v) => (v, true),
+                            Err(e) => {
+                                let salvaged: Vec<Network> = kiri_image::jsonfile::salvage(&bytes);
+                                let copy = kiri_image::jsonfile::keep_copy(&legacy, &bytes);
+                                crate::diag::error!(
+                                    "legacy networks.json unreadable during rollback merge: salvaged readable records",
+                                    file = legacy.display(),
+                                    recovered = salvaged.len(),
+                                    copy = copy.as_ref().ok().map(|p| p.display().to_string()).unwrap_or_default(),
+                                    error = e
+                                );
+                                (salvaged, copy.is_ok())
+                            }
+                        };
+                        let mut present: BTreeSet<String> = out.iter().map(|n| n.name.clone()).collect();
+                        let mut all_seen = seen_legacy;
+                        let mut added = 0usize;
+                        for n in from_legacy {
+                            if n.builtin() {
+                                continue;
+                            }
+                            let was_seen = !all_seen.insert(n.name.clone());
+                            if !was_seen && present.insert(n.name.clone()) {
+                                out.push(n);
+                                added += 1;
+                            }
+                        }
+                        let seen_vec: Vec<String> = all_seen.into_iter().collect();
+                        if copy_ok {
+                            let entries: Vec<(String, Vec<u8>)> = out
+                                .iter()
+                                .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+                                .collect();
+                            if added > 0 {
+                                crate::diag::info!("merged networks created in legacy networks.json after migration", added = added);
+                            }
+                            if let Err(e) = db.commit_legacy_merge(
+                                KEY_NETWORKS,
+                                (added > 0).then_some(entries.as_slice()),
+                                Some(&bytes),
+                                &seen_vec,
+                            ) {
+                                crate::diag::error!("persisting merged legacy networks failed", error = e);
+                            }
+                        }
+                        // When `copy_ok` is false, leave the stored fingerprint
+                        // unadvanced (and do not queue it into `pending_meta_bytes`)
+                        // so ordinary saves cannot mask the damaged legacy file before
+                        // a future boot writes a copy.
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        crate::diag::error!(
+                            "legacy networks.json unreadable during rollback check; keeping damage protection active",
+                            file = legacy.display(),
+                            error = e
+                        );
+                        db.record_legacy_read_error(format!("could not read {}: {e}", legacy.display()));
+                    }
+                }
+            }
+            out
+        } else {
+            let (raw_saved, legacy_bytes): (Vec<Network>, Option<Vec<u8>>) = match std::fs::read(&legacy) {
+                Ok(b) => {
+                    let parsed = match serde_json::from_slice::<Vec<Network>>(&b) {
+                        Ok(v) => v.into_iter().filter(|n| !n.builtin()).collect(),
+                        Err(e) => {
+                            let salvaged: Vec<Network> = kiri_image::jsonfile::salvage::<Network>(&b)
+                                .into_iter()
+                                .filter(|n| !n.builtin())
+                                .collect();
+                            let copy = kiri_image::jsonfile::keep_copy(&legacy, &b).ok();
+                            crate::diag::error!(
+                                "legacy networks.json unreadable: salvaged readable records",
+                                file = legacy.display(),
+                                recovered = salvaged.len(),
+                                copy = copy.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                                error = e
+                            );
+                            salvaged
+                        }
+                    };
+                    (parsed, Some(b))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+                Err(e) => return Err(e),
+            };
+            // Preserve first-entry-wins semantics if legacy JSON held duplicate names.
+            let mut seen = BTreeSet::new();
+            let saved: Vec<Network> = raw_saved
+                .into_iter()
+                .filter(|n| seen.insert(n.name.clone()))
+                .collect();
+            let seen_names: Vec<String> = saved.iter().map(|n| n.name.clone()).collect();
+            db.remember_legacy_state(KEY_NETWORKS, legacy_bytes.as_deref(), &seen_names);
+            if db.is_writable() {
+                let entries: Vec<(String, Vec<u8>)> = saved
+                    .iter()
+                    .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+                    .collect();
+                if let Err(e) = db.migrate_networks(&entries, legacy_bytes.as_deref(), &seen_names) {
+                    crate::diag::error!("migrating networks into state.db failed; continuing with in-memory networks", error = e);
+                }
+            }
+            saved
         };
         // A saved network whose subnet the host has taken since (Docker
         // started while Piri was stopped), or Docker will take back when it
         // starts, moves off it; one whose subnet the user gave is refused at
         // its next container if the host holds it (#489).
         let host = host_networks();
+        let avoid_user = collision_avoidance_enabled();
         let mut saved = saved;
         let mut moved = false;
         for i in 0..saved.len() {
             let taken: Vec<([u8; 4], u8)> = saved.iter().enumerate().filter(|(j, n)| *j != i && !n.bridge.is_empty()).map(|(_, n)| (n.subnet, n.prefix)).collect();
             let n = &mut saved[i];
-            match n.settle(&taken, &host) {
+            match n.settle(&taken, &host, avoid_user) {
                 Ok(Some(was)) => {
                     crate::diag::warn!("network moved off a subnet the host has taken", network = n.name, from = was, to = n.subnet_str());
                     moved = true;
@@ -768,11 +904,40 @@ impl Networks {
         }
         let mut list = vec![bridge, builtin("host", "host", "", [0; 4], [0; 4]), builtin("none", "null", "", [0; 4], [0; 4])];
         list.extend(saved);
-        let networks = Networks { list, path, ula };
+        let networks = Networks { list, db, ula };
         if moved {
-            networks.save();
+            let _ = networks.save();
         }
         Ok(networks)
+    }
+
+    /// Re-picks the default bridge (`kiri0`) from the configured pool when no
+    /// container is using it: called on engine sleep/restart and when Windows'
+    /// host network list arrives after startup in WSL2.
+    pub fn refresh_default_bridge(&mut self) -> Option<([u8; 4], u8)> {
+        #[allow(unused_mut)]
+        let mut routes = host_routes_from(&host_networks());
+        #[cfg(not(test))]
+        routes.extend(super::pool::avoid());
+        self.refresh_default_bridge_with(super::pool::custom(), &routes)
+    }
+
+    fn refresh_default_bridge_with(&mut self, pool: Option<([u8; 4], u8)>, routes: &[(u32, u32)]) -> Option<([u8; 4], u8)> {
+        if self.in_use("bridge") {
+            return None;
+        }
+        let taken: Vec<([u8; 4], u8)> = self.list.iter().filter(|n| !n.bridge.is_empty() && n.name != "bridge").map(|n| (n.subnet, n.prefix)).collect();
+        let (subnet, prefix) = pick_default_bridge(pool, &taken, routes)?;
+        let b = self.find_mut("bridge")?;
+        if (b.subnet, b.prefix) == (subnet, prefix) {
+            return None;
+        }
+        let was = b.subnet_str();
+        b.subnet = subnet;
+        b.prefix = prefix;
+        b.gateway = [subnet[0], subnet[1], subnet[2], 1];
+        crate::diag::info!("default bridge moved", from = was, to = b.subnet_str());
+        Some((subnet, prefix))
     }
 
     /// Before a network's first container: its subnet checked against the
@@ -786,10 +951,15 @@ impl Networks {
         if self.find(key).is_none_or(|n| n.bridge.is_empty() || !n.used.is_empty()) {
             return Ok(());
         }
-        self.settle_with(key, &host_networks())
+        self.settle_with_avoidance(key, &host_networks(), collision_avoidance_enabled())
     }
 
+    #[cfg(test)]
     fn settle_with(&mut self, key: &str, host: &[HostNet]) -> Result<(), String> {
+        self.settle_with_avoidance(key, host, true)
+    }
+
+    fn settle_with_avoidance(&mut self, key: &str, host: &[HostNet], avoid_user_collisions: bool) -> Result<(), String> {
         let Some(n) = self.find(key) else { return Ok(()) };
         if n.bridge.is_empty() || !n.used.is_empty() || host.is_empty() {
             return Ok(());
@@ -797,23 +967,27 @@ impl Networks {
         let name = n.name.clone();
         let taken: Vec<([u8; 4], u8)> = self.list.iter().filter(|o| !o.bridge.is_empty() && o.name != name).map(|o| (o.subnet, o.prefix)).collect();
         let Some(n) = self.find_mut(&name) else { return Ok(()) };
-        let Some(was) = n.settle(&taken, host)? else { return Ok(()) };
+        let Some(was) = n.settle(&taken, host, avoid_user_collisions)? else { return Ok(()) };
         crate::diag::warn!("network moved off a subnet the host has taken", network = name, from = was, to = n.subnet_str());
         let saved = !n.builtin();
         if saved {
-            self.save();
+            let _ = self.save();
         }
         Ok(())
     }
 
-    fn save(&self) {
-        let user: Vec<&Network> = self.list.iter().filter(|n| !n.builtin()).collect();
-        if let Ok(json) = serde_json::to_vec(&user) {
-            let tmp = self.path.with_extension("json.tmp");
-            if let Err(e) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &self.path)) {
-                crate::diag::error!("saving networks failed", error = e);
-            }
+    fn save(&self) -> io::Result<()> {
+        let entries: Vec<(String, Vec<u8>)> = self
+            .list
+            .iter()
+            .filter(|n| !n.builtin())
+            .filter_map(|n| serde_json::to_vec(n).ok().map(|b| (n.name.clone(), b)))
+            .collect();
+        if let Err(e) = self.db.save_networks(&entries) {
+            crate::diag::error!("saving networks failed", error = e);
+            return Err(e);
         }
+        Ok(())
     }
 
     pub fn all(&self) -> &[Network] {
@@ -864,7 +1038,15 @@ impl Networks {
                 ((ipam.subnet, ipam.prefix), ipam.gateway.unwrap_or(first))
             }
             None => {
-                let subnet = free_subnet(&taken, false).ok_or("no free subnet left")?;
+                // IPv6-only networks (`--ipv4=false --ipv6`) only need an
+                // internal IPv4 identifier for guest DNS/MAC bookkeeping, so
+                // an exhausted custom IPv4 pool falls back to Docker's range.
+                let subnet = free_subnet(&taken, false)
+                    .or_else(|| s.no_ipv4.then(|| pick(None, &taken, false, &[])).flatten())
+                    .ok_or_else(|| match super::pool::custom() {
+                        Some(pool) => format!("no free subnet left in the container address pool {} (Settings -> Network -> Container addresses)", super::pool::cidr(pool)),
+                        None => "no free subnet left".to_owned(),
+                    })?;
                 let mut gateway = subnet.0;
                 gateway[3] = 1;
                 (subnet, gateway)
@@ -921,7 +1103,10 @@ impl Networks {
             used: BTreeSet::new(),
         };
         self.list.push(n.clone());
-        self.save();
+        if let Err(e) = self.save() {
+            self.list.pop();
+            return Err(format!("failed to persist network {name}: {e}"));
+        }
         Ok(n)
     }
 
@@ -934,8 +1119,12 @@ impl Networks {
         if !n.used.is_empty() || n.v6.as_ref().is_some_and(|v| !v.used.is_empty()) {
             return Err(format!("error while removing network: network {name} has active endpoints"));
         }
-        self.list.retain(|n| n.name != name);
-        self.save();
+        let pos = self.list.iter().position(|n| n.name == name).expect("found");
+        let removed = self.list.remove(pos);
+        if let Err(e) = self.save() {
+            self.list.insert(pos, removed);
+            return Err(format!("failed to persist removal of network {name}: {e}"));
+        }
         Ok(())
     }
 
@@ -982,6 +1171,13 @@ impl Networks {
         self.list.iter().any(|n| n.name == name && !n.used.is_empty())
     }
 
+    /// All bridge prefixes reachable from the daemon's network namespace on Linux.
+    pub fn all_bridge_subnets(&self) -> impl Iterator<Item = (std::net::IpAddr, u8)> + '_ {
+        self.list.iter().filter(|n| !n.bridge.is_empty()).flat_map(|n| {
+            std::iter::once((n.subnet.into(), n.prefix)).chain(n.v6.as_ref().map(|v| (v.subnet.into(), v.prefix)))
+        })
+    }
+
     /// IPv4 subnets of every `--internal` bridge network.
     pub fn internal_subnets(&self) -> Vec<([u8; 4], u8)> {
         self.list
@@ -990,32 +1186,95 @@ impl Networks {
             .map(|n| (n.subnet, n.prefix))
             .collect()
     }
+
+    /// IPv6 subnets of every `--internal` bridge network with IPv6 enabled.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn internal_subnets6(&self) -> Vec<([u8; 16], u8)> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .filter_map(|n| n.v6.as_ref().map(|v| (v.subnet, v.prefix)))
+            .collect()
+    }
+
+    /// Bridge interface names of every `--internal` bridge network.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn internal_bridges(&self) -> Vec<String> {
+        self.list
+            .iter()
+            .filter(|n| n.internal && !n.bridge.is_empty())
+            .map(|n| n.bridge.clone())
+            .collect()
+    }
 }
 
 /// The default bridge's subnet, or an error when the whole pool is taken:
 /// falling back to 172.17.0.0/16 anyway would hand out a subnet the host
 /// already routes (#489), so the daemon fails to start loudly instead.
+/// With a pool of its own (Settings -> Network -> Container addresses),
+/// takes the pool's first free block; if that pool has no room, falls back
+/// to Docker's pool (still avoiding host routes and interfaces).
+fn pick_default_bridge(pool: Option<([u8; 4], u8)>, taken: &[([u8; 4], u8)], routes: &[(u32, u32)]) -> Option<([u8; 4], u8)> {
+    pick(pool, taken, true, routes).or_else(|| {
+        let p = pool?;
+        crate::diag::warn!("no room for the default bridge in the container address pool: it keeps Docker's addresses", pool = super::pool::cidr(p));
+        pick(None, taken, true, routes)
+    })
+}
+
 fn default_bridge_subnet(taken: &[([u8; 4], u8)], host: &[HostNet]) -> io::Result<([u8; 4], u8)> {
-    free_subnet_with(taken, true, host).ok_or_else(|| io::Error::other(NO_FREE_SUBNET))
+    #[allow(unused_mut)]
+    let mut routes = host_routes_from(host);
+    #[cfg(not(test))]
+    routes.extend(super::pool::avoid());
+    pick_default_bridge(super::pool::custom(), taken, &routes).ok_or_else(|| io::Error::other(NO_FREE_SUBNET))
 }
 
 const NO_FREE_SUBNET: &str = "no free subnet for the default bridge: 172.17.0.0/16 … 172.31.0.0/16 and 10.89.0.0/24 … 10.89.255.0/24 are all routed on this host or used by another network";
 
-/// The first free subnet: 172.17.0.0/16 (only for the default bridge), then
-/// 172.18.0.0/16 … 172.31.0.0/16, then 10.89.N.0/24, skipping ones Piri
-/// already uses and ones on the host's own links and interfaces.
+/// The first free subnet from the pool in Settings, skipping ones Piri
+/// already uses, ones on the host's own links/interfaces, and this
+/// computer's networks and VPNs.
 fn free_subnet(taken: &[([u8; 4], u8)], default_bridge: bool) -> Option<([u8; 4], u8)> {
-    free_subnet_with(taken, default_bridge, &host_networks())
+    let mut routes = host_routes_from(&host_networks());
+    routes.extend(super::pool::avoid());
+    pick(super::pool::custom(), taken, default_bridge, &routes)
 }
 
 /// The first free subnet against `host`'s networks, as `free_subnet` does
 /// against the live host's. Split out so tests can feed it a host.
 fn free_subnet_with(taken: &[([u8; 4], u8)], default_bridge: bool, host: &[HostNet]) -> Option<([u8; 4], u8)> {
-    let first = if default_bridge { 17 } else { 18 };
-    (first..=31u8)
-        .map(|b| ([172, b, 0, 0], 16u8))
-        .chain((0..=255u8).map(|c| ([10, 89, c, 0], 24u8)))
-        .find(|(s, p)| !taken.iter().any(|t| overlaps(*t, (*s, *p))) && !host.iter().any(|h| h.overlaps(*s, *p)))
+    #[allow(unused_mut)]
+    let mut routes = host_routes_from(host);
+    #[cfg(not(test))]
+    routes.extend(super::pool::avoid());
+    pick(super::pool::custom(), taken, default_bridge, &routes)
+}
+
+fn host_routes_from(host: &[HostNet]) -> Vec<(u32, u32)> {
+    host.iter().map(|h| (h.net, h.mask)).collect()
+}
+
+/// The first free subnet. With the default pool, as Docker hands them out:
+/// 172.17.0.0/16 (only for the default bridge), then 172.18.0.0/16 ..
+/// 172.31.0.0/16, then 10.89.N.0/24. With a pool of its own, its blocks in
+/// order (a /16 each from a /15 or larger, else a /24): the first is the
+/// default bridge's, which other networks take only when nothing else is
+/// free.
+fn pick(pool: Option<([u8; 4], u8)>, taken: &[([u8; 4], u8)], default_bridge: bool, routes: &[(u32, u32)]) -> Option<([u8; 4], u8)> {
+    let free = |(s, p): &([u8; 4], u8)| {
+        let (net, mask) = (u32::from_be_bytes(*s), mask4(*p));
+        !taken.iter().any(|t| overlaps(*t, (*s, *p))) && !routes.iter().any(|(rn, rm)| (net & rm) == *rn || (rn & mask) == net)
+    };
+    let Some(pool) = pool else {
+        let first = if default_bridge { 17 } else { 18 };
+        return (first..=31u8).map(|b| ([172, b, 0, 0], 16u8)).chain((0..=255u8).map(|c| ([10, 89, c, 0], 24u8))).find(free);
+    };
+    let block = super::pool::block(pool);
+    let n = super::pool::room(pool);
+    let at = |i: u32| ((u32::from_be_bytes(pool.0) + (i << (32 - block as u32))).to_be_bytes(), block);
+    let order: Box<dyn Iterator<Item = u32>> = if default_bridge { Box::new(0..n) } else { Box::new((1..n).chain(std::iter::once(0))) };
+    order.map(at).find(free)
 }
 
 /// A subnet the host itself is on, outside Piri's bridges: an on-link route
@@ -1080,7 +1339,7 @@ impl Network {
     /// host's network takes its gateway's part: then nothing on it would
     /// work, and its containers are refused with the reason. Returns what
     /// moved, for the log.
-    fn settle(&mut self, taken: &[([u8; 4], u8)], host: &[HostNet]) -> Result<Option<String>, String> {
+    fn settle(&mut self, taken: &[([u8; 4], u8)], host: &[HostNet], avoid_user_collisions: bool) -> Result<Option<String>, String> {
         if self.bridge.is_empty() || self.no_ipv4 {
             return Ok(None);
         }
@@ -1102,6 +1361,9 @@ impl Network {
             )
         };
         if self.user_subnet {
+            if !avoid_user_collisions {
+                return Ok(None);
+            }
             return match shadowed {
                 Some(h) => Err(refuse(h)),
                 None => Ok(None),
@@ -1119,6 +1381,28 @@ impl Network {
         self.gateway = [s[0], s[1], s[2], 1];
         Ok(Some(was))
     }
+}
+
+/// Resolves Linux host-interface collision avoidance for explicit `--subnet`
+/// networks (#489, #1203). `KIRI_NETWORK_COLLISION_AVOIDANCE` (`0|false` or
+/// `1|true`) wins over `daemon.json`'s `network-collision-avoidance`; unknown
+/// env values fall back to `daemon.json`. Automatic pool picks always avoid
+/// host interfaces and `docker0`.
+fn collision_avoidance_enabled_from(env_val: Option<&str>, daemon_json_val: bool) -> bool {
+    if let Some(v) = env_val {
+        if v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    daemon_json_val
+}
+
+fn collision_avoidance_enabled() -> bool {
+    let env = std::env::var("KIRI_NETWORK_COLLISION_AVOIDANCE").ok();
+    collision_avoidance_enabled_from(env.as_deref(), super::daemon_json::network_collision_avoidance())
 }
 
 /// The host's own networks: its on-link routes plus the subnets its
@@ -1367,6 +1651,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn the_default_pool_hands_out_dockers_subnets() {
+        assert_eq!(pick(None, &[], true, &[]), Some(([172, 17, 0, 0], 16)));
+        assert_eq!(pick(None, &[], false, &[]), Some(([172, 18, 0, 0], 16)));
+        let bridge = [([172, 17, 0, 0], 16u8), ([172, 18, 0, 0], 16)];
+        assert_eq!(pick(None, &bridge, false, &[]), Some(([172, 19, 0, 0], 16)));
+        // A routed 172.19.0.0/16 is skipped; once 172.18-31 are gone, 10.89.N.0/24.
+        assert_eq!(pick(None, &bridge, false, &[(u32::from_be_bytes([172, 19, 0, 0]), u32::MAX << 16)]), Some(([172, 20, 0, 0], 16)));
+        let all: Vec<([u8; 4], u8)> = (17..=31u8).map(|b| ([172, b, 0, 0], 16)).collect();
+        assert_eq!(pick(None, &all, false, &[]), Some(([10, 89, 0, 0], 24)));
+        // The bridge falls back the same way when 172.17 is taken.
+        assert_eq!(pick(None, &all[..1], true, &[]), Some(([172, 18, 0, 0], 16)));
+    }
+
+    #[test]
+    fn a_pool_of_its_own_hands_out_its_blocks() {
+        // A /12 gives /16s: the bridge the first, networks the next.
+        let p12 = Some(([10, 96, 0, 0], 12u8));
+        assert_eq!(pick(p12, &[], true, &[]), Some(([10, 96, 0, 0], 16)));
+        assert_eq!(pick(p12, &[([10, 96, 0, 0], 16)], false, &[]), Some(([10, 97, 0, 0], 16)));
+        // Before the bridge has moved (172.17, until the next start), the
+        // pool's first block stays free for it.
+        assert_eq!(pick(p12, &[([172, 17, 0, 0], 16)], false, &[]), Some(([10, 97, 0, 0], 16)));
+        // A /16 gives /24s.
+        let p16 = Some(([10, 200, 0, 0], 16u8));
+        assert_eq!(pick(p16, &[], true, &[]), Some(([10, 200, 0, 0], 24)));
+        assert_eq!(pick(p16, &[([10, 200, 0, 0], 24)], false, &[]), Some(([10, 200, 1, 0], 24)));
+        // A /20 gives sixteen /24s.
+        let p20 = Some(([192, 168, 16, 0], 20u8));
+        assert_eq!(pick(p20, &[([192, 168, 16, 0], 24)], false, &[]), Some(([192, 168, 17, 0], 24)));
+        let most: Vec<([u8; 4], u8)> = (16..31u8).map(|c| ([192, 168, c, 0], 24)).collect();
+        assert_eq!(pick(p20, &most, false, &[]), Some(([192, 168, 31, 0], 24)));
+    }
+
+    #[test]
+    fn a_pool_skips_taken_routed_and_user_subnets() {
+        let p16 = Some(([10, 200, 0, 0], 16u8));
+        // A user's --subnet inside the pool, and a VPN's route.
+        let taken = [([10, 200, 0, 0], 24u8), ([10, 200, 1, 128], 25)];
+        let vpn = [(u32::from_be_bytes([10, 200, 2, 0]), u32::MAX << 8)];
+        assert_eq!(pick(p16, &taken, false, &vpn), Some(([10, 200, 3, 0], 24)));
+        // A route over the whole pool leaves nothing.
+        assert_eq!(pick(p16, &[], false, &[(u32::from_be_bytes([10, 0, 0, 0]), u32::MAX << 24)]), None);
+        // A pool inside a host route that covers it.
+        assert_eq!(pick(Some(([10, 200, 0, 0], 20)), &[], false, &[(u32::from_be_bytes([10, 0, 0, 0]), u32::MAX << 24)]), None);
+    }
+
+    #[test]
+    fn a_full_pool_has_no_subnet_left() {
+        let p15 = Some(([10, 200, 0, 0], 15u8));
+        let both = [([10, 200, 0, 0], 16u8), ([10, 201, 0, 0], 16)];
+        assert_eq!(pick(p15, &both[..1], false, &[]), Some(([10, 201, 0, 0], 16)));
+        assert_eq!(pick(p15, &both, false, &[]), None);
+        assert_eq!(pick(p15, &both, true, &[]), None);
+        // A /24 pool is one network: the bridge's, or another's if the
+        // bridge is elsewhere.
+        let p24 = Some(([192, 168, 5, 0], 24u8));
+        assert_eq!(pick(p24, &[], false, &[]), Some(([192, 168, 5, 0], 24)));
+        assert_eq!(pick(p24, &[([192, 168, 5, 0], 24)], false, &[]), None);
+    }
+
+    #[test]
+    fn refresh_default_bridge_moves_when_idle_and_skips_windows_vpn() {
+        let (mut n, dir) = nets();
+        // Idle bridge moves into the configured pool on sleep/wake restart.
+        assert_eq!(n.refresh_default_bridge_with(Some(([10, 200, 0, 0], 16)), &[]), Some(([10, 200, 0, 0], 24)));
+        assert_eq!(n.find("bridge").unwrap().subnet_str(), "10.200.0.0/24");
+        assert_eq!(n.find("bridge").unwrap().gateway, [10, 200, 0, 1]);
+
+        // Windows VPN arriving after startup moves an idle bridge off the colliding block.
+        let win_vpn = [(u32::from_be_bytes([10, 200, 0, 0]), u32::MAX << 8)];
+        assert_eq!(n.refresh_default_bridge_with(Some(([10, 200, 0, 0], 16)), &win_vpn), Some(([10, 200, 1, 0], 24)));
+        assert_eq!(n.find("bridge").unwrap().subnet_str(), "10.200.1.0/24");
+
+        // While a container is running on bridge, refresh leaves it untouched.
+        let ip = n.allocate_avoiding("bridge", &[]).unwrap();
+        assert_eq!(n.refresh_default_bridge_with(Some(([10, 210, 0, 0], 16)), &[]), None);
+        assert_eq!(n.find("bridge").unwrap().subnet_str(), "10.200.1.0/24");
+
+        // Once the container stops, refresh moves bridge into the new pool.
+        n.release("bridge", ip);
+        assert_eq!(n.refresh_default_bridge_with(Some(([10, 210, 0, 0], 16)), &[]), Some(([10, 210, 0, 0], 24)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Malformed or hand-edited `networks.json` records (prefixes at 0 or past
     /// /32 and /128, out-of-subnet `ip_range`s, or unaligned subnets near
     /// `u32::MAX` / `u128::MAX`) never panic shifts or wrap into bad addresses.
@@ -1472,7 +1841,9 @@ mod tests {
     }
 
     fn nets() -> (Networks, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("kiri-net-test-{}-{}", std::process::id(), now_ns()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kiri-net-test-{}-{}-{seq}", std::process::id(), now_ns()));
         std::fs::create_dir_all(&dir).unwrap();
         (Networks::load(&dir).unwrap(), dir)
     }
@@ -1541,9 +1912,11 @@ mod tests {
         assert_eq!(n.allocate6("plain", None, &[]), Ok(None));
         assert!(n.allocate6("plain", parse_ip6("fd00::5"), &[]).unwrap_err().contains("does not have IPv6 enabled"));
         // Persisted.
+        drop(n);
         let again = Networks::load(&dir).unwrap();
         assert_eq!(again.find("b").unwrap().v6.as_ref().unwrap().subnet, vb.subnet);
         assert!(again.find("plain").unwrap().v6.is_none());
+        drop(again);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1726,7 +2099,10 @@ mod tests {
         n.settle_with("default", &[host("docker0", b.gateway, b.prefix)]).unwrap();
         assert_eq!(n.find("bridge").unwrap().subnet, b.subnet);
         // Not saved: chosen afresh at each start, as Docker's.
-        assert!(!std::fs::read_to_string(dir.join("networks.json")).unwrap_or_default().contains("kiri0"));
+        let persisted: Vec<Network> = n.db.load_networks().unwrap().into_iter().filter_map(|(_, b)| serde_json::from_slice(&b).ok()).collect();
+        assert!(persisted.iter().all(|net| net.bridge != "kiri0"));
+        assert!(!dir.join("networks.json").exists(), "legacy networks.json is not created");
+        drop(n);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1746,7 +2122,7 @@ mod tests {
         assert!(!br.overlaps(moved.subnet, moved.prefix) && moved.subnet != [172, 17, 0, 0], "{}", moved.subnet_str());
         assert!(!overlaps((moved.subnet, moved.prefix), (n.find("bridge").unwrap().subnet, 16)) && !overlaps((moved.subnet, moved.prefix), ([172, 30, 0, 0], 16)));
         // Saved as it is (a load would check it against this machine again).
-        let on_disk: Vec<Network> = serde_json::from_slice(&std::fs::read(dir.join("networks.json")).unwrap()).unwrap();
+        let on_disk: Vec<Network> = n.db.load_networks().unwrap().into_iter().filter_map(|(_, b)| serde_json::from_slice(&b).ok()).collect();
         assert_eq!(on_disk.iter().find(|n| n.name == "pool").map(|n| n.subnet), Some(moved.subnet), "saved");
         // The user's subnet: an equal one on the host takes the gateway.
         let e = n.settle_with("mine", &[host("br-feedfacecafe", [172, 30, 0, 1], 16)]).unwrap_err();
@@ -1943,13 +2319,58 @@ mod tests {
     fn internal_subnets_tracks_only_internal_bridge_networks() {
         let (mut n, dir) = nets();
         assert!(n.internal_subnets().is_empty());
-        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}]})).unwrap();
-        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}]})).unwrap();
-        n.create("open-net", Settings { ipam: open_ipam, internal: false, ..Default::default() }).unwrap();
-        n.create("int-net", Settings { ipam: int_ipam, internal: true, ..Default::default() }).unwrap();
+        assert!(n.internal_subnets6().is_empty());
+        assert!(n.internal_bridges().is_empty());
+        let open_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.90.0.0/24"}, {"Subnet": "fd00:90::/64"}]})).unwrap();
+        let int_ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.91.0.0/24"}, {"Subnet": "fd00:91::/64"}]})).unwrap();
+        n.create("open-net", Settings { ipam: open_ipam, ipv6: true, internal: false, ..Default::default() }).unwrap();
+        n.create("int-net", Settings { ipam: int_ipam, ipv6: true, internal: true, ..Default::default() }).unwrap();
+        let int_net = n.find("int-net").unwrap();
+        let int_v6 = int_net.v6.as_ref().expect("internal network has ipv6");
+        let int_bridge = int_net.bridge.clone();
         assert_eq!(n.internal_subnets(), vec![([10, 91, 0, 0], 24)]);
+        assert_eq!(n.internal_subnets6(), vec![(int_v6.subnet, int_v6.prefix)]);
+        assert_eq!(n.internal_bridges(), vec![int_bridge]);
         n.remove("int-net").unwrap();
         assert!(n.internal_subnets().is_empty());
+        assert!(n.internal_subnets6().is_empty());
+        assert!(n.internal_bridges().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collision_avoidance_opt_out_allows_host_overlapping_user_subnet() {
+        // Env-var precedence and fallback to daemon.json.
+        assert!(collision_avoidance_enabled_from(None, true));
+        assert!(!collision_avoidance_enabled_from(None, false));
+        assert!(!collision_avoidance_enabled_from(Some("0"), true));
+        assert!(!collision_avoidance_enabled_from(Some("false"), true));
+        assert!(!collision_avoidance_enabled_from(Some("FALSE"), true));
+        assert!(collision_avoidance_enabled_from(Some("1"), false));
+        assert!(collision_avoidance_enabled_from(Some("true"), false));
+        assert!(collision_avoidance_enabled_from(Some("TRUE"), false));
+        assert!(collision_avoidance_enabled_from(Some("off"), true), "unrecognized env value falls back to daemon.json");
+        assert!(!collision_avoidance_enabled_from(Some("off"), false), "unrecognized env value falls back to daemon.json");
+
+        let (mut n, dir) = nets();
+        let ipam = parse_ipam(&serde_json::json!({"Config": [{"Subnet": "10.200.0.0/24"}]})).unwrap();
+        n.create("iot", Settings { ipam, ..Default::default() }).unwrap();
+        let host = vec![
+            HostNet::new("eth0", [10, 200, 0, 5], mask4(24)),
+            HostNet::new("docker0", [172, 17, 0, 1], mask4(16)),
+        ];
+
+        // With collision avoidance active, settle refuses the overlapping explicit --subnet.
+        assert!(n.settle_with_avoidance("iot", &host, true).is_err());
+        // With collision avoidance opted out, explicit --subnet is allowed...
+        assert!(n.settle_with_avoidance("iot", &host, false).is_ok());
+        // ...while automatic pool networks (like default bridge) STILL avoid docker0!
+        let before = n.find("bridge").unwrap().subnet;
+        assert!(n.settle_with_avoidance("bridge", &host, false).is_ok());
+        if before == [172, 17, 0, 0] {
+            assert_ne!(n.find("bridge").unwrap().subnet, [172, 17, 0, 0], "automatic default bridge must still avoid docker0");
+        }
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -321,11 +321,16 @@ pub fn request(method: &str, path: &str, body: Option<&Value>) -> io::Result<Res
 /// A GET the window makes on its own (status, lists): it doesn't count as
 /// use, so it never keeps an idle VM awake.
 pub fn get_background(path: &str) -> io::Result<Value> {
-    let r = send("GET", path, None, "X-Kiri-Background: 1\r\n")?;
+    let r = request_background("GET", path, None)?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }
     Ok(r.json())
+}
+
+/// A request the window makes on its own: doesn't count as use or keep an idle VM awake.
+pub fn request_background(method: &str, path: &str, body: Option<&Value>) -> io::Result<Response> {
+    send(method, path, body, "X-Kiri-Background: 1\r\n")
 }
 
 #[cfg(unix)]
@@ -340,7 +345,11 @@ pub(crate) fn request_to(sock: &Path, method: &str, path: &str, body: Option<&Va
 
 #[cfg(unix)]
 fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
-    let mut s = connect_to(sock, Some(Duration::from_secs(120)))?;
+    send_on(connect_to(sock, Some(Duration::from_secs(120)))?, method, path, body, extra)
+}
+
+#[cfg(unix)]
+fn send_on(mut s: UnixStream, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
     let payload = body.map(Value::to_string).unwrap_or_default();
     // The window's action this is part of, for the engine's log lines.
     let op = op_header();
@@ -549,7 +558,14 @@ pub(crate) fn probe_socket(sock: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn get_background_at(sock: &Path, path: &str) -> io::Result<Value> {
-    let r = send_to(sock, "GET", path, None, "X-Kiri-Background: 1\r\n")?;
+    get_background_at_timeout(sock, path, Duration::from_secs(120))
+}
+
+#[cfg(unix)]
+pub(crate) fn get_background_at_timeout(sock: &Path, path: &str, timeout: Duration) -> io::Result<Value> {
+    let s = connect_to(sock, Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    let r = send_on(s, "GET", path, None, "X-Kiri-Background: 1\r\n")?;
     if !r.ok() {
         return Err(io::Error::other(r.error()));
     }
@@ -675,13 +691,19 @@ pub fn post_json_lines(path: &str, body: &Value, mut on_line: impl FnMut(Value))
 
 /// Calls `on_event` for each event until the connection ends or it returns false.
 #[cfg(unix)]
-pub fn events(mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+pub fn events(on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
+    stream_json_lines("/events", on_event)
+}
+
+/// Streams newline-delimited JSON objects from a chunked GET route on Piri's socket.
+#[cfg(unix)]
+pub fn stream_json_lines(path: &str, mut on_event: impl FnMut(Value) -> bool) -> io::Result<()> {
     let mut s = connect(None)?;
-    s.write_all(b"GET /events HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n")?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: kiri\r\nX-Kiri-Background: 1\r\n\r\n").as_bytes())?;
     let mut r = BufReader::new(s);
     let (status, _, chunked) = head(&mut r)?;
     if status != 200 || !chunked {
-        return Err(io::Error::other(format!("events: HTTP {status}")));
+        return Err(io::Error::other(format!("{path}: HTTP {status}")));
     }
     let mut pending = Vec::new();
     while let Some(c) = chunk(&mut r)? {
