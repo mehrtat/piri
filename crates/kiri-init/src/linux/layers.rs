@@ -56,8 +56,22 @@ pub fn present(root: &Path, digest: &str) -> bool {
 /// ahead or have one ready there. `retain` clears what a cut-short unpack
 /// leaves (`.tmp-*`).
 fn fresh_tmp(root: &Path, digest: &str) -> io::Result<PathBuf> {
+    fresh_tmp_for_size(root, digest, 0)
+}
+
+fn fresh_tmp_for_size(root: &Path, digest: &str, compressed_bytes: u64) -> io::Result<PathBuf> {
     let h = hex(digest)?;
-    fs::create_dir_all(root)?;
+    if let Err(e) = fs::create_dir_all(root) {
+        if super::rmtree::is_enospc(&e) && super::rmtree::drain_trash_for_space(root, 0, true) {
+            fs::create_dir_all(root)?;
+        } else {
+            return Err(e);
+        }
+    }
+    let min_avail = compressed_bytes
+        .saturating_mul(4)
+        .max(super::rmtree::LOW_SPACE_TRASH_THRESHOLD);
+    super::rmtree::drain_trash_for_space(root, min_avail, false);
     for _ in 0..16 {
         let mut r = [0u8; 8];
         // SAFETY: getrandom fills at most `r.len()` bytes of `r`.
@@ -68,10 +82,22 @@ fn fresh_tmp(root: &Path, digest: &str) -> io::Result<PathBuf> {
         match fs::create_dir(&tmp) {
             Ok(()) => return Ok(tmp),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if super::rmtree::is_enospc(&e) && super::rmtree::drain_trash_for_space(root, 0, true) => {
+                fs::create_dir(&tmp)?;
+                return Ok(tmp);
+            }
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary layer folder"))
+}
+
+/// Parses an uncompressed `sha256:<64 lowercase hex>` diff_id line from a
+/// `.done` or `.staging` marker file.
+pub fn parse_recorded_diff_id(raw: &str) -> Option<String> {
+    let trimmed = raw.lines().next().unwrap_or("").trim();
+    let hex = trimmed.strip_prefix("sha256:")?;
+    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| trimmed.to_owned())
 }
 
 /// Returns the verified uncompressed `sha256:<64 lowercase hex>` diff_id stored
@@ -84,9 +110,258 @@ pub fn recorded_diff_id(root: &Path, digest: &str) -> Option<String> {
     let raw = fs::read_to_string(marker(root, digest).ok()?)
         .ok()
         .or_else(|| fs::read_to_string(staging_marker(root, digest).ok()?).ok())?;
-    let trimmed = raw.lines().next().unwrap_or("").trim();
-    let hex = trimmed.strip_prefix("sha256:")?;
-    (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| trimmed.to_owned())
+    parse_recorded_diff_id(&raw)
+}
+
+/// How long one inventory may spend measuring layers whose marker does not
+/// record their size yet. Measuring walks every file of a layer; on a slow or
+/// cold disk a store of a few hundred layers took minutes, and the host gives
+/// the inventory 30 s at boot, so every boot was abandoned and retried and
+/// none got through. What is measured is recorded in the marker; what the
+/// budget leaves is measured by a `kiri-measure` child, so the next
+/// inventory reads every figure. A single layer can take longer than any
+/// budget (one with a package manager's cache took over 30 s), so cutting
+/// the walk short at each boot alone would never get through it.
+const INVENTORY_MEASURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The marker line that records a layer's measured disk usage. Layers never
+/// change once committed, so the figure stays true; the diff_id stays on the
+/// first line, where [`parse_recorded_diff_id`] reads it.
+const BYTES_LINE: &str = "unpacked_bytes=";
+
+fn recorded_bytes(raw: &str) -> Option<u64> {
+    raw.lines().skip(1).find_map(|l| l.trim().strip_prefix(BYTES_LINE)?.parse().ok())
+}
+
+/// Adds the measured size to a layer's marker, by a rename of a flushed copy
+/// so the marker is never seen half written. Requires the marker's inode to
+/// still equal `expected_ino` so a concurrent `record_diff_id` or layer
+/// reinstall is never overwritten with stale content. Best effort: without it
+/// the layer is only measured again.
+fn record_bytes(root: &Path, hex: &str, expected_ino: u64, raw: &str, bytes: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut text = raw.to_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if text.is_empty() {
+        // An empty first line still says "no diff_id recorded".
+        text.push('\n');
+    }
+    text.push_str(&format!("{BYTES_LINE}{bytes}\n"));
+    let mark = root.join(format!("{hex}.done"));
+    let tmp = root.join(format!(".tmp-mark-{hex}-{}", std::process::id()));
+    // A leftover of a cut-short write goes first; `create_new` then refuses
+    // anything in its place, a link included, rather than write through it.
+    let _ = fs::remove_file(&tmp);
+    let written = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        // A marker removed or replaced meanwhile (layer retired, diff_id
+        // updated, or layer reinstalled) is not revived or clobbered.
+        if !fs::symlink_metadata(&mark).is_ok_and(|m| m.file_type().is_file() && m.ino() == expected_ino) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "marker replaced or removed while measuring"));
+        }
+        fs::rename(&tmp, &mark)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Scans `root` for committed `<hex>.done` layer markers, ignoring `.staging`,
+/// `.tmp-*`, `.stale-*`, symlinks, and incomplete layers without a directory.
+/// Returns sorted `(hex, diff_id, unpacked_bytes)` entries where `diff_id` is
+/// empty if the `.done` marker has no verified `sha256:<64 hex>` diff_id.
+/// `unpacked_bytes` comes from the marker when recorded there; otherwise the
+/// layer is measured and the figure recorded, within
+/// [`INVENTORY_MEASURE_BUDGET`], and is 0 (not known yet) past it, while a
+/// `kiri-measure` child measures the rest.
+pub fn inventory(root: &Path) -> io::Result<Vec<(String, String, u64)>> {
+    let (entries, unmeasured) = inventory_until(root, Instant::now() + INVENTORY_MEASURE_BUDGET)?;
+    if unmeasured {
+        measure_in_background(root);
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+fn inventory_within(root: &Path, budget: std::time::Duration) -> io::Result<Vec<(String, String, u64)>> {
+    inventory_until(root, Instant::now() + budget).map(|(entries, _)| entries)
+}
+
+/// The inventory, measuring until `deadline`; also says whether a layer was
+/// left unmeasured.
+fn inventory_until(root: &Path, deadline: Instant) -> io::Result<(Vec<(String, String, u64)>, bool)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut unmeasured = false;
+    let read = match fs::read_dir(root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+        Err(e) => return Err(e),
+    };
+    let mut entries = Vec::new();
+    for entry in read {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(h) = name.strip_suffix(".done") else { continue };
+        if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let done_path = entry.path();
+        let Ok(mut done_file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&done_path) else {
+            continue;
+        };
+        let Ok(done_meta) = done_file.metadata() else { continue };
+        if !done_meta.file_type().is_file() {
+            continue;
+        }
+        let done_ino = done_meta.ino();
+        let layer_dir = root.join(h);
+        let Ok(dir_meta) = fs::symlink_metadata(&layer_dir) else { continue };
+        if !dir_meta.file_type().is_dir() {
+            continue;
+        }
+        let mut raw = String::new();
+        if done_file.read_to_string(&mut raw).is_err() {
+            continue;
+        }
+        let diff_id = parse_recorded_diff_id(&raw).unwrap_or_default();
+        let unpacked_bytes = match recorded_bytes(&raw) {
+            Some(bytes) => bytes,
+            // One layer can hold hundreds of thousands of files (a package
+            // manager's cache), so the walk itself stops at the deadline too.
+            None => match layer_disk_usage(&layer_dir, deadline) {
+                Some(bytes) => {
+                    if let Err(e) = record_bytes(root, h, done_ino, &raw, bytes) {
+                        eprintln!("kiri-init: layer {h}: size not recorded: {e}");
+                    }
+                    bytes
+                }
+                None => {
+                    unmeasured = true;
+                    0
+                }
+            },
+        };
+        entries.push((h.to_owned(), diff_id, unpacked_bytes));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((entries, unmeasured))
+}
+
+thread_local! {
+    /// The `kiri-measure` child, while it runs.
+    static MEASURER: std::cell::Cell<Option<libc::pid_t>> = const { std::cell::Cell::new(None) };
+}
+
+/// Measures every layer the inventory had no time for in a forked child, at
+/// low priority, recording each figure in its marker; one child at a time.
+/// A child, not a thread: the agent stays single-threaded, as clone3 needs.
+fn measure_in_background(root: &Path) {
+    if MEASURER.get().is_some() {
+        return;
+    }
+    // SAFETY: `getpid` is always safe; captured before fork so the child can
+    // detect parent death even if the parent exited before `PR_SET_PDEATHSIG`.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: `kiri-init` is single-threaded. The child closes every inherited
+    // descriptor but the standard ones, measures, and leaves by `_exit`.
+    match unsafe { libc::fork() } {
+        0 => {
+            // SAFETY: setup in the single-threaded forked child.
+            unsafe {
+                sys::close_fds_from(3, -1, 1 << 16);
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if libc::getppid() != parent {
+                    libc::_exit(0);
+                }
+                libc::prctl(libc::PR_SET_NAME, c"kiri-measure".as_ptr());
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                // Best-effort idle I/O scheduling class (IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_IDLE=3).
+                let _ = libc::syscall(libc::SYS_ioprio_set, 1 as libc::c_int, 0 as libc::c_int, 3i32 << 13);
+            }
+            let ok = inventory_until(root, Instant::now() + std::time::Duration::from_secs(86_400)).is_ok();
+            // SAFETY: leaving without running the parent's destructors.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) }
+        }
+        pid if pid < 0 => eprintln!("kiri-init: layer sizes: fork: {}", io::Error::last_os_error()),
+        pid => MEASURER.set(Some(pid)),
+    }
+}
+
+/// Called from `agent::reap` for every reaped child.
+pub fn measurer_exited(pid: libc::pid_t) {
+    if MEASURER.get() == Some(pid) {
+        MEASURER.set(None);
+    }
+}
+
+/// Stops and reaps the `kiri-measure` child, so nothing holds the layer
+/// store open at shutdown. Its figures so far are kept; the rest are
+/// measured after the next boot.
+pub fn stop_measuring() {
+    let Some(pid) = MEASURER.take() else { return };
+    // SAFETY: killing and reaping our own child within a bounded wait so a
+    // wedged disk read cannot stall shutdown indefinitely.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        for _ in 0..200 {
+            if libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// Disk bytes allocated under `root` on `root`'s own filesystem, deduplicating
+/// hard links and never following symbolic links. Returns `None` when `deadline`
+/// passes or any directory/entry cannot be inspected, so a partial or failed
+/// walk is never persisted into a `.done` marker.
+fn layer_disk_usage(root: &Path, deadline: Instant) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let Ok(top) = fs::symlink_metadata(root) else { return None };
+    if !top.file_type().is_dir() {
+        return None;
+    }
+    let dev = top.dev();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = top.blocks().saturating_mul(512);
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0u32;
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = fs::read_dir(&dir) else { return None };
+        for entry in read {
+            let Ok(entry) = entry else { return None };
+            visited = visited.wrapping_add(1);
+            if visited.is_multiple_of(256) && Instant::now() >= deadline {
+                return None;
+            }
+            let path = entry.path();
+            let Ok(m) = fs::symlink_metadata(&path) else { return None };
+            if m.dev() != dev {
+                continue;
+            }
+            if m.nlink() > 1 && !m.file_type().is_dir() && !seen.insert(m.ino()) {
+                continue;
+            }
+            total = total.saturating_add(m.blocks().saturating_mul(512));
+            if m.file_type().is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Some(total)
 }
 
 /// Reads exactly `begin.size` bytes of blob from `stream` and unpacks them.
@@ -94,17 +369,26 @@ pub fn recorded_diff_id(root: &Path, digest: &str) -> Option<String> {
 pub fn receive(stream: &mut impl Read, begin: &LayerBegin<'_>, root: &Path) -> io::Result<Stored> {
     let started = Instant::now();
     let final_dir = dir(root, begin.digest)?;
-    let tmp = fresh_tmp(root, begin.digest)?;
+    let tmp = fresh_tmp_for_size(root, begin.digest, begin.size)?;
 
     let mut limited = stream.take(begin.size);
     let result = unpack(&mut limited, &tmp);
-    // Whatever happened, consume the rest of the blob so the next frame lines up.
-    io::copy(&mut limited, &mut io::sink())?;
+    // Whatever happened, consume the rest of the blob so the next frame lines up,
+    // and always clean up `tmp` even when draining the stream itself fails.
+    let drain = io::copy(&mut limited, &mut io::sink());
+    let outcome = drain.and_then(|_| {
+        result.and_then(|(unpacked_bytes, diff_id)| {
+            install(root, begin.digest, &diff_id, &tmp, &final_dir).map(|()| (unpacked_bytes, diff_id))
+        })
+    });
 
-    match result.and_then(|(unpacked_bytes, diff_id)| install(root, begin.digest, &diff_id, &tmp, &final_dir).map(|()| (unpacked_bytes, diff_id))) {
+    match outcome {
         Ok((unpacked_bytes, diff_id)) => Ok(Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id }),
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(root, 0, true);
+            }
             Err(e)
         }
     }
@@ -168,6 +452,9 @@ pub fn unpack_streamed(blob: &mut impl Read, digest: &str, _media_type: &str, ro
         }
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(root, 0, true);
+            }
             Err(e)
         }
     }
@@ -186,15 +473,21 @@ pub fn keep_opts(root: &Path, digest: &str, folder: &Path, diff_id: &str, sync: 
 }
 
 /// Writes `diff_id` into a whole layer's marker (by a rename, so the marker
-/// is never seen half written).
+/// is never seen half written), preserving any already-recorded `unpacked_bytes`.
 pub fn record_diff_id(root: &Path, digest: &str, diff_id: &str) -> io::Result<()> {
     if !present(root, digest) || recorded_diff_id(root, digest).as_deref() == Some(diff_id) {
         return Ok(());
     }
     let m = marker(root, digest)?;
+    let existing_bytes = fs::read_to_string(&m).ok().and_then(|s| recorded_bytes(&s));
     let tmp = root.join(format!(".tmp-mark-{}-{}", hex(digest)?, std::process::id()));
     let mut f = fs::File::create(&tmp)?;
-    io::Write::write_all(&mut f, diff_id.as_bytes())?;
+    let mut text = diff_id.to_owned();
+    if let Some(bytes) = existing_bytes {
+        text.push('\n');
+        text.push_str(&format!("{BYTES_LINE}{bytes}\n"));
+    }
+    io::Write::write_all(&mut f, text.as_bytes())?;
     f.sync_all()?;
     fs::rename(&tmp, &m)
 }
@@ -244,6 +537,7 @@ fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir:
     if sync {
         sync_fs(tmp)?;
     }
+    super::selinux::ensure_ro_layer_label(tmp);
     let mark = if sync { marker(root, digest)? } else { staging_marker(root, digest)? };
     let _ = fs::remove_file(&mark);
     if final_dir.exists() {
@@ -423,9 +717,33 @@ fn sync_fs(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a `.tmp-<hex>-<pid>-<nonce>` or `.tmp-mark-<hex>-<pid>` entry still
+/// belongs to another live unpack process so `retain` never deletes an in-flight
+/// streamed unpack directory (#1480).
+///
+/// Entries owned by `my_pid` (the single-threaded agent currently running `retain`)
+/// or PID 1 (always alive across reboots) are never in-flight concurrently with
+/// `retain` and must be swept so aborted uploads cannot leak disk space forever.
+fn tmp_owner_alive(name: &str, my_pid: libc::pid_t) -> bool {
+    let pid_str = if let Some(rest) = name.strip_prefix(".tmp-mark-") {
+        rest.rsplit_once('-').map(|(_, p)| p)
+    } else if let Some(rest) = name.strip_prefix(".tmp-") {
+        let mut parts = rest.split('-');
+        let _hex = parts.next();
+        parts.next()
+    } else {
+        None
+    };
+    let Some(pid) = pid_str.and_then(|s| s.parse::<libc::pid_t>().ok()).filter(|&p| p > 1 && p != my_pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` only probes process existence.
+    unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
 /// Deletes every layer not in `keep` (blob digests), every layer without
-/// its marker, and whatever an unpack left half-done. Anything that isn't
-/// one of those names is left alone.
+/// its marker, and whatever a dead unpack left half-done. Anything that isn't
+/// one of those names, or a `.tmp-*` owned by another live process, is left alone.
 ///
 /// The `.done` marker is removed before the layer directory so a layer
 /// stops counting as present immediately, even if deleting its directory is
@@ -435,11 +753,18 @@ pub fn retain<'a>(root: &Path, keep: impl Iterator<Item = &'a str>) {
     let Ok(entries) = fs::read_dir(root) else { return };
     let mut leftovers = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let my_pid = std::process::id().to_string();
+    let my_pid_num = std::process::id() as libc::pid_t;
+    let my_pid = my_pid_num.to_string();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(".tmp-") || name.starts_with(".stale-") {
+        if name.starts_with(".tmp-") {
+            if !tmp_owner_alive(name, my_pid_num) {
+                leftovers.push(entry.path());
+            }
+            continue;
+        }
+        if name.starts_with(".stale-") {
             leftovers.push(entry.path());
             continue;
         }
@@ -569,7 +894,7 @@ pub(super) fn untar(reader: impl Read, dest: &Path) -> io::Result<u64> {
 
 /// [`untar`], with how a user namespace is detected passed in, so tests can
 /// say "in one" without making one.
-fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::Result<u64> {
+pub(super) fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::Result<u64> {
     // Only looked at once a device or fifo entry turns up.
     let mut userns = None;
     let raw_pax: super::tarnum::RawPaxSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -589,13 +914,27 @@ fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bool) -> io::
     let mut total = 0u64;
     // Each directory's time, set once the layer is unpacked: tar-rs gives a
     // directory none, and what is unpacked into it later would move it.
+    // Cap total tar entries and whiteout mutations per layer so a tiny
+    // compressed archive cannot amplify into millions of mknod/setxattr ops.
+    const MAX_LAYER_ENTRIES: usize = 500_000;
+    const MAX_LAYER_WHITEOUTS: usize = 100_000;
+    let mut entry_count = 0usize;
+    let mut whiteout_count = 0usize;
     let mut dir_times = Vec::new();
     for entry in archive.entries()? {
+        entry_count += 1;
+        if entry_count > MAX_LAYER_ENTRIES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer exceeds {MAX_LAYER_ENTRIES} tar entries")));
+        }
         let mut entry = entry?;
         let entry_pax = raw_pax.borrow_mut().take();
         let path = entry.path()?.into_owned();
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
         if let Some(hidden) = name.strip_prefix(b".wh.") {
+            whiteout_count += 1;
+            if whiteout_count > MAX_LAYER_WHITEOUTS {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer exceeds {MAX_LAYER_WHITEOUTS} whiteout entries")));
+            }
             // `.wh.`, `.wh..` and `.wh...` would hide the directory itself or its parent.
             if matches!(hidden, b"" | b"." | b"..") {
                 return Err(escapes());
@@ -961,6 +1300,9 @@ pub fn receive_delta_opts(delta: &mut impl Read, base: &str, new: &str, removed:
         Ok(unpacked_bytes) => Ok(Stored { unpacked_bytes, elapsed_ns: started.elapsed().as_nanos() as u64, diff_id }),
         Err(e) => {
             let _ = super::rmtree::remove_tree(&tmp);
+            if super::rmtree::is_enospc(&e) {
+                super::rmtree::drain_trash_for_space(root, 0, true);
+            }
             Err(e)
         }
     }
@@ -2041,6 +2383,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trusted_xattrs_from_a_layer_are_dropped() {
+        assert!(!xattr_from_input(b"trusted.overlay.redirect"));
+        assert!(!xattr_from_input(b"trusted.overlay.metacopy"));
+        assert!(!xattr_from_input(b"trusted.overlay.opaque"));
+        assert!(!xattr_from_input(b"trusted.anything"));
+        assert!(xattr_from_input(b"security.capability"));
+        assert!(xattr_from_input(b"user.kiri"));
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.trusted.overlay.redirect", &b"/etc"[..])]).unwrap();
+        let mut h = header(0, 0o755);
+        h.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut h, "./d", &b""[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("trusted");
+        untar(&bytes[..], &dest).unwrap();
+        let p = sys::cstr(&dest.join("d")).unwrap();
+        // SAFETY: valid path and name; a zero-length probe.
+        let n = unsafe { libc::lgetxattr(p.as_ptr(), c"trusted.overlay.redirect".as_ptr(), std::ptr::null_mut(), 0) };
+        assert!(n < 0, "a layer set trusted.overlay.redirect");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// A macOS tar's `com.apple.*` xattr (no such namespace on Linux) is
+    /// skipped, not a failed layer.
+    #[test]
+    fn foreign_xattrs_are_skipped() {
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.com.apple.provenance", &b"\x01\x02"[..]), ("SCHILY.xattr.user.kiri", &b"1"[..])]).unwrap();
+        let mut h = header(1, 0o644);
+        b.append_data(&mut h, "./icid", &b"x"[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("xattrs");
+        untar(&bytes[..], &dest).expect("a foreign xattr must not fail the layer");
+        assert_eq!(fs::read_to_string(dest.join("icid")).unwrap(), "x");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
     /// A layer whose first entry makes `foo` a symlink to `/` and whose
     /// second writes `foo/x` must not write outside the layer directory.
     #[test]
@@ -2896,6 +3276,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
     }
 
+    static LOOP_EXT4_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn layer_unpack_surfaces_enospc_os_cause_and_cleans_staging() {
         use std::os::unix::fs::PermissionsExt;
@@ -2931,6 +3313,7 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
             return;
         }
+        let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         struct LoopExt4Guard {
             dev_path: PathBuf,
@@ -3013,6 +3396,7 @@ mod tests {
         fs::create_dir_all(&layers_dir).unwrap();
         let avail_blocks = |p: &Path| -> u64 {
             let f = fs::File::open(p).unwrap();
+            unsafe { libc::syncfs(f.as_raw_fd()) };
             let mut st: libc::statfs = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0);
             st.f_bavail as u64
@@ -3073,7 +3457,17 @@ mod tests {
         assert!(!present(&layers_dir, &digest));
         let leftover: Vec<_> = fs::read_dir(&layers_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert!(leftover.is_empty(), "failed unpack must clean up .tmp-* staging, left: {leftover:?}");
-        let after_blocks = avail_blocks(&layers_dir);
+        // Another test thread calling `fork()` without `execve` while `unpack`
+        // held a chunk file open briefly retains a duplicate descriptor to the
+        // unlinked orphan inode until that short-lived child exits.
+        let mut after_blocks = avail_blocks(&layers_dir);
+        for _ in 0..200 {
+            if after_blocks + 8 >= before_blocks {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after_blocks = avail_blocks(&layers_dir);
+        }
         assert!(
             after_blocks + 8 >= before_blocks,
             "free blocks must return after staging cleanup (before={before_blocks}, after={after_blocks})"
@@ -3105,5 +3499,457 @@ mod tests {
 
         drop(guard);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layer_unpack_drains_pending_trash_before_hitting_enospc() {
+        // Exercises `drain_trash_for_space` on a real 12 MiB loopback ext4
+        // filesystem when root; unprivileged runs still exercise the non-root
+        // staging path on a temporary store directory.
+        let nonroot_store = scratch("trash-drain-nonroot-1129");
+        let nr_trash = nonroot_store.join(".trash");
+        let nr_layers = nonroot_store.join("layers");
+        fs::create_dir_all(nr_trash.join("reap-pending")).unwrap();
+        fs::write(nr_trash.join("reap-pending/blob"), vec![b'a'; 8192]).unwrap();
+        fs::create_dir_all(&nr_layers).unwrap();
+
+        let tiny_gz = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            {
+                let mut tb = tar::Builder::new(&mut enc);
+                let mut h = header(4, 0o644);
+                h.set_uid(unsafe { libc::geteuid() } as u64);
+                h.set_gid(unsafe { libc::getegid() } as u64);
+                h.set_cksum();
+                tb.append_data(&mut h, "ok.txt", &b"yes\n"[..]).unwrap();
+                tb.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+        let tiny_digest = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &tiny_gz);
+            h
+        });
+        if crate::linux::rmtree::avail_bytes_on_for_test(&nr_layers)
+            .is_some_and(|avail| avail < crate::linux::rmtree::LOW_SPACE_TRASH_THRESHOLD)
+        {
+            receive(
+                &mut &tiny_gz[..],
+                &kiri_proto::LayerBegin { digest: &tiny_digest, size: tiny_gz.len() as u64 },
+                &nr_layers,
+            )
+            .unwrap();
+            assert!(!nr_trash.join("reap-pending").exists());
+        } else {
+            assert!(crate::linux::rmtree::drain_trash_for_space(&nr_layers, u64::MAX, false));
+            assert!(!nr_trash.join("reap-pending").exists());
+        }
+        let _ = fs::remove_dir_all(&nonroot_store);
+
+        if unsafe { libc::geteuid() } != 0 || in_user_namespace() {
+            return;
+        }
+        let _loop_lock = LOOP_EXT4_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        struct LoopExt4Guard {
+            dev_path: PathBuf,
+            mnt: PathBuf,
+            mounted: bool,
+        }
+        impl Drop for LoopExt4Guard {
+            fn drop(&mut self) {
+                const LOOP_CLR_FD: libc::Ioctl = 0x4C01 as libc::Ioctl;
+                crate::linux::rmtree::stop_trash_reaper();
+                if self.mounted
+                    && let Ok(mnt_c) = crate::linux::sys::cstr(&self.mnt)
+                {
+                    unsafe { libc::umount2(mnt_c.as_ptr(), libc::MNT_DETACH) };
+                }
+                if let Ok(dev_c) = crate::linux::sys::cstr(&self.dev_path) {
+                    let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                    if fd >= 0 {
+                        unsafe {
+                            libc::ioctl(fd, LOOP_CLR_FD, 0 as libc::c_ulong);
+                            libc::close(fd);
+                        }
+                    }
+                }
+            }
+        }
+
+        let base = scratch("trash-enospc-ext4-1129");
+        let img = base.join("disk.img");
+        let mnt = base.join("mnt");
+        fs::create_dir_all(&mnt).unwrap();
+        {
+            let f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&img).unwrap();
+            f.set_len(24 * 1024 * 1024).unwrap();
+        }
+        let mkfs = ["/sbin/mkfs.ext4", "/usr/sbin/mkfs.ext4", "/bin/mkfs.ext4", "/usr/bin/mkfs.ext4"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("mkfs.ext4 must be installed");
+        let out = std::process::Command::new(mkfs).args(["-q", "-F", "-m", "0"]).arg(&img).output().unwrap();
+        assert!(out.status.success(), "mkfs.ext4: {}", String::from_utf8_lossy(&out.stderr));
+
+        const LOOP_CTL_GET_FREE: libc::Ioctl = 0x4C82 as libc::Ioctl;
+        const LOOP_SET_FD: libc::Ioctl = 0x4C00 as libc::Ioctl;
+        let img_c = crate::linux::sys::cstr(&img).unwrap();
+        let img_fd = unsafe { OwnedFd::from_raw_fd(crate::linux::sys::check(libc::open(img_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open img").unwrap() as _) };
+        let ctl_fd = unsafe { OwnedFd::from_raw_fd(crate::linux::sys::check(libc::open(c"/dev/loop-control".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) as _, "open loop-control").unwrap() as _) };
+        let mut guard = None;
+        for _ in 0..32 {
+            let n = unsafe { libc::ioctl(ctl_fd.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as libc::c_ulong) };
+            assert!(n >= 0);
+            let dev_path = PathBuf::from(format!("/dev/loop{n}"));
+            let dev_c = crate::linux::sys::cstr(&dev_path).unwrap();
+            let mut lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if lraw < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                let _ = crate::linux::sys::mknod(&dev_c, libc::S_IFBLK | 0o660, 7, n as u32);
+                lraw = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            }
+            assert!(lraw >= 0);
+            let loop_fd = unsafe { OwnedFd::from_raw_fd(lraw) };
+            if unsafe { libc::ioctl(loop_fd.as_raw_fd(), LOOP_SET_FD, img_fd.as_raw_fd() as libc::c_ulong) } == 0 {
+                drop(loop_fd);
+                guard = Some(LoopExt4Guard { dev_path, mnt: mnt.clone(), mounted: false });
+                break;
+            }
+        }
+        drop((img_fd, ctl_fd));
+        let mut guard = guard.expect("claim loop device");
+        crate::linux::sys::mount(&crate::linux::sys::cstr(&guard.dev_path).unwrap(), &crate::linux::sys::cstr(&guard.mnt).unwrap(), c"ext4", libc::MS_NOATIME, Some(c"noinit_itable")).unwrap();
+        guard.mounted = true;
+
+        let trash_dir = mnt.join(".trash");
+        let vol_dir = mnt.join("volumes/bigvol");
+        let layers_dir = mnt.join("layers");
+        crate::linux::rmtree::init_trash(&trash_dir);
+        fs::create_dir_all(vol_dir.join("_data")).unwrap();
+        fs::create_dir_all(&layers_dir).unwrap();
+
+        // Fill `bigvol` with 12 MiB on the 24 MiB ext4 filesystem (~6-7 MiB left free
+        // after ext4 journal/metadata), stage into `.trash/reap-*`, and halt the
+        // background reaper to simulate a race where `docker pull` starts before
+        // `kiri-trash` has unlinked the volume.
+        let payload = vec![0x5au8; 512 * 1024];
+        for i in 0..24 {
+            fs::write(vol_dir.join(format!("_data/chunk-{i}")), &payload).unwrap();
+        }
+        crate::linux::rmtree::remove_via_trash(&vol_dir, &trash_dir, std::time::Duration::ZERO).unwrap();
+        crate::linux::rmtree::stop_trash_reaper();
+        // Ensure a `reap-*` entry is sitting on disk holding the 12 MiB if the reaper already swept part of it.
+        let staged = trash_dir.join("reap-pinned");
+        if fs::read_dir(&trash_dir).unwrap().next().is_none() {
+            fs::create_dir_all(&staged).unwrap();
+            for i in 0..24 {
+                fs::write(staged.join(format!("chunk-{i}")), &payload).unwrap();
+            }
+        }
+
+        // Now unpack a 10 MiB incompressible layer via `unpack_streamed` (and `keep_opts`),
+        // which would hit `ENOSPC` (~6-7 MiB free < 10 MiB) without draining `.trash` first.
+        let gz_5m = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            {
+                let mut tb = tar::Builder::new(&mut enc);
+                let mut rng = 0x1234_5678_9abc_def0u64;
+                let mut block = vec![0u8; 512 * 1024];
+                for i in 0..20 {
+                    for s in block.as_chunks_mut::<8>().0 {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        *s = rng.to_le_bytes();
+                    }
+                    tb.append_data(&mut header(block.len() as u64, 0o644), format!("app/bin-{i}"), &block[..]).unwrap();
+                }
+                tb.finish().unwrap();
+            }
+            enc.finish().unwrap()
+        };
+        let digest_5m = digest_of({
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, &gz_5m);
+            h
+        });
+        let (diff_id, folder, _) = unpack_streamed(
+            &mut &gz_5m[..],
+            &digest_5m,
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            &layers_dir,
+        )
+        .expect("unpack_streamed must drain pending .trash instead of failing with ENOSPC");
+        keep_opts(&layers_dir, &digest_5m, &folder, &diff_id, true).unwrap();
+        assert!(present(&layers_dir, &digest_5m));
+        assert!(fs::read_dir(&trash_dir).unwrap().next().is_none(), ".trash must be empty after drain");
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inventory_returns_only_committed_done_layers_sorted_ignoring_staging() {
+        let root = scratch("inventory");
+        let hex_a = "a".repeat(64);
+        let hex_b = "b".repeat(64);
+        let hex_c = "c".repeat(64);
+        let hex_d = "d".repeat(64);
+        let hex_e = "e".repeat(64);
+        let diff_b = format!("sha256:{}", "1".repeat(64));
+
+        // Legacy layer `a`: valid `.done` (empty -> empty diff_id) + directory.
+        fs::create_dir_all(root.join(&hex_a)).unwrap();
+        fs::write(root.join(format!("{hex_a}.done")), b"").unwrap();
+        fs::write(root.join(&hex_a).join("f"), vec![b'a'; 8192]).unwrap();
+
+        // Layer `b`: `.done` with verified diff_id, hard link counted once, symlink not followed.
+        let outside = root.join("outside-file");
+        fs::write(&outside, vec![b'z'; 256 * 1024]).unwrap();
+        fs::create_dir_all(root.join(&hex_b)).unwrap();
+        fs::write(root.join(&hex_b).join("data"), vec![b'b'; 64 * 1024]).unwrap();
+        fs::hard_link(root.join(&hex_b).join("data"), root.join(&hex_b).join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(&hex_b).join("sym")).unwrap();
+        fs::write(root.join(format!("{hex_b}.done")), diff_b.as_bytes()).unwrap();
+
+        // Staged layer `c`: `.staging` only, must be ignored.
+        fs::create_dir_all(root.join(&hex_c)).unwrap();
+        fs::write(root.join(&hex_c).join("staged"), b"pending").unwrap();
+        fs::write(root.join(format!("{hex_c}.staging")), format!("sha256:{}\n1\n", "2".repeat(64))).unwrap();
+
+        // Orphan directory `d`, orphan `.done` `e`, `.tmp-*`, `.stale-*`, non-hex, symlinked `.done`: all ignored.
+        fs::create_dir_all(root.join(&hex_d)).unwrap();
+        fs::write(root.join(format!("{hex_e}.done")), format!("sha256:{}", "3".repeat(64))).unwrap();
+        fs::create_dir_all(root.join(format!(".tmp-{hex_a}-1-1"))).unwrap();
+        fs::create_dir_all(root.join(format!(".stale-{hex_a}-1-0"))).unwrap();
+        fs::create_dir_all(root.join("nothex")).unwrap();
+        fs::write(root.join("nothex.done"), diff_b.as_bytes()).unwrap();
+        let hex_f = "f".repeat(64);
+        fs::create_dir_all(root.join(&hex_f)).unwrap();
+        std::os::unix::fs::symlink(root.join(format!("{hex_b}.done")), root.join(format!("{hex_f}.done"))).unwrap();
+
+        let got = inventory(&root).unwrap();
+        assert_eq!(got.len(), 2, "only committed .done layers expected: {got:?}");
+        assert_eq!(got[0].0, hex_a);
+        assert_eq!(got[0].1, "");
+        assert!(got[0].2 >= 8192, "expected disk blocks >= 8192, got {}", got[0].2);
+        assert_eq!(got[1].0, hex_b);
+        assert_eq!(got[1].1, diff_b);
+        assert!((64 * 1024..256 * 1024).contains(&got[1].2), "hardlink double-counted or outside symlink followed: {}", got[1].2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A layer is measured once: the size goes into its marker, which keeps
+    /// its diff_id, and later inventories read it from there.
+    #[test]
+    fn inventory_records_each_layer_size_in_its_marker_once() {
+        let root = scratch("inventory-recorded");
+        let (hex_a, hex_b) = ("a".repeat(64), "b".repeat(64));
+        let diff_b = format!("sha256:{}", "1".repeat(64));
+        for h in [&hex_a, &hex_b] {
+            fs::create_dir_all(root.join(h)).unwrap();
+            fs::write(root.join(h).join("f"), vec![b'x'; 8192]).unwrap();
+        }
+        fs::write(root.join(format!("{hex_a}.done")), b"").unwrap();
+        // A promoted build layer's marker: diff_id, then its builder's pid.
+        fs::write(root.join(format!("{hex_b}.done")), format!("{diff_b}\n4242\n")).unwrap();
+
+        let first = inventory(&root).unwrap();
+        assert!(first.iter().all(|e| e.2 >= 8192), "{first:?}");
+        assert_eq!(recorded_diff_id(&root, &format!("sha256:{hex_a}")), None);
+        assert_eq!(recorded_diff_id(&root, &format!("sha256:{hex_b}")).as_deref(), Some(diff_b.as_str()));
+        for (h, _, bytes) in &first {
+            let raw = fs::read_to_string(root.join(format!("{h}.done"))).unwrap();
+            assert_eq!(recorded_bytes(&raw), Some(*bytes), "{raw:?}");
+        }
+        // Grown on disk after being measured: the recorded figure stands, so
+        // nothing was walked again.
+        fs::write(root.join(&hex_a).join("g"), vec![b'y'; 64 * 1024]).unwrap();
+        let second = inventory_within(&root, std::time::Duration::ZERO).unwrap();
+        assert_eq!(first, second);
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-mark-")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Past the budget, layers not measured yet are reported as 0 and left
+    /// for a later inventory, rather than holding the reply.
+    #[test]
+    fn inventory_past_its_budget_reports_unmeasured_layers_as_zero() {
+        let root = scratch("inventory-budget");
+        let hex = "c".repeat(64);
+        fs::create_dir_all(root.join(&hex)).unwrap();
+        fs::write(root.join(&hex).join("f"), vec![b'x'; 8192]).unwrap();
+        fs::write(root.join(format!("{hex}.done")), b"").unwrap();
+
+        let got = inventory_within(&root, std::time::Duration::ZERO).unwrap();
+        assert_eq!(got, vec![(hex.clone(), String::new(), 0)]);
+        assert_eq!(fs::read(root.join(format!("{hex}.done"))).unwrap(), b"");
+        // The next one, with time, measures it.
+        assert!(inventory(&root).unwrap()[0].2 >= 8192);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What the boot inventory had no time for is measured by a child, which
+    /// records it, so the next inventory reads it without walking the layer.
+    #[test]
+    fn layers_left_unmeasured_are_measured_by_a_child() {
+        let root = scratch("inventory-child");
+        let hex = "e".repeat(64);
+        fs::create_dir_all(root.join(&hex)).unwrap();
+        fs::write(root.join(&hex).join("f"), vec![b'x'; 8192]).unwrap();
+        fs::write(root.join(format!("{hex}.done")), b"").unwrap();
+
+        assert_eq!(inventory_within(&root, std::time::Duration::ZERO).unwrap()[0].2, 0);
+        measure_in_background(&root);
+        let pid = MEASURER.get().expect("a kiri-measure child");
+        let mut status = 0;
+        // SAFETY: waiting for the child this test made.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        measurer_exited(pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(MEASURER.get(), None);
+        let raw = fs::read_to_string(root.join(format!("{hex}.done"))).unwrap();
+        assert!(recorded_bytes(&raw).is_some_and(|b| b >= 8192), "{raw:?}");
+        assert!(inventory_within(&root, std::time::Duration::ZERO).unwrap()[0].2 >= 8192);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Recording a size never brings back a marker removed while the layer
+    /// was measured, never overwrites a marker replaced concurrently (new inode),
+    /// and never writes through a link left at its temporary name.
+    #[test]
+    fn recording_a_size_neither_revives_a_marker_nor_follows_a_link() {
+        use std::os::unix::fs::MetadataExt;
+        let root = scratch("inventory-record");
+        let hex = "d".repeat(64);
+        fs::create_dir_all(root.join(&hex)).unwrap();
+        assert!(record_bytes(&root, &hex, 0, "", 4096).is_err());
+        assert!(!root.join(format!("{hex}.done")).exists(), "a retired layer's marker must stay gone");
+
+        let done = root.join(format!("{hex}.done"));
+        fs::write(&done, b"").unwrap();
+        let old_ino = fs::symlink_metadata(&done).unwrap().ino();
+        // Simulate a concurrent `record_diff_id` replacing the marker via rename (new inode).
+        let diff_id = format!("sha256:{}", "9".repeat(64));
+        let fresh = root.join(".fresh-done");
+        fs::write(&fresh, diff_id.as_bytes()).unwrap();
+        fs::rename(&fresh, &done).unwrap();
+        let new_ino = fs::symlink_metadata(&done).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
+        assert!(record_bytes(&root, &hex, old_ino, "", 4096).is_err(), "replaced marker must not be clobbered");
+        assert_eq!(fs::read_to_string(&done).unwrap(), diff_id);
+
+        let outside = root.join("outside");
+        fs::write(&outside, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(format!(".tmp-mark-{hex}-{}", std::process::id()))).unwrap();
+        record_bytes(&root, &hex, new_ino, &diff_id, 4096).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(fs::read_to_string(&done).unwrap(), format!("{diff_id}\nunpacked_bytes=4096\n"));
+        assert!(fs::read_dir(&root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-mark")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A failed or incomplete walk returns `None` rather than `Some(0)` or a
+    /// partial byte count, so a transient error is never persisted forever.
+    #[test]
+    fn failed_or_non_dir_layer_walk_returns_none() {
+        let root = scratch("inventory-incomplete");
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        assert_eq!(layer_disk_usage(&root.join("missing"), deadline), None);
+        let file = root.join("not-a-dir");
+        fs::write(&file, b"hello").unwrap();
+        assert_eq!(layer_disk_usage(&file, deadline), None);
+
+        // When running unprivileged, verify an unreadable subdir returns None
+        // rather than silently dropping its bytes.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let layer = root.join("unreadable-layer");
+            let secret = layer.join("sub");
+            fs::create_dir_all(&secret).unwrap();
+            fs::write(secret.join("big"), vec![b'x'; 16 * 1024]).unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            let got = layer_disk_usage(&layer, deadline);
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(got, None, "partial walk with unreadable dir must return None");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `retain` must preserve a `.tmp-<hex>-<pid>-<nonce>` directory owned by
+    /// another live unpack child process while sweeping dead-PID, self-PID, PID-1,
+    /// and `.stale-*` leftovers (#1480).
+    #[test]
+    fn retain_preserves_live_tmp_dir_and_sweeps_dead_tmp_dir() {
+        let root = scratch("retain-live-tmp");
+        let hex = "a".repeat(64);
+        // Spawn a real live child process (pid > 1 and pid != self) to mirror an active copy worker.
+        let mut live_child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let live_pid = live_child.id();
+        // Spawn and immediately reap a short-lived child to guarantee a non-running PID.
+        let dead_child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        let _ = dead_child.wait_with_output();
+        let self_pid = std::process::id();
+
+        let live_tmp = root.join(format!(".tmp-{hex}-{live_pid}-0000000000000001"));
+        let dead_tmp = root.join(format!(".tmp-{hex}-{dead_pid}-0000000000000002"));
+        let self_tmp = root.join(format!(".tmp-{hex}-{self_pid}-0000000000000003"));
+        let pid1_tmp = root.join(format!(".tmp-{hex}-1-0000000000000004"));
+        let pid1_mark = root.join(format!(".tmp-mark-{hex}-1"));
+        let stale = root.join(format!(".stale-{hex}-1"));
+        fs::create_dir_all(&live_tmp).unwrap();
+        fs::write(live_tmp.join("file"), b"in-progress").unwrap();
+        fs::create_dir_all(&dead_tmp).unwrap();
+        fs::create_dir_all(&self_tmp).unwrap();
+        fs::create_dir_all(&pid1_tmp).unwrap();
+        fs::write(&pid1_mark, b"stale-marker").unwrap();
+        fs::create_dir_all(&stale).unwrap();
+
+        retain(&root, std::iter::empty());
+
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+
+        assert!(live_tmp.is_dir() && live_tmp.join("file").is_file(), "live child unpack .tmp dir must survive retain");
+        assert!(!dead_tmp.exists(), "dead-PID .tmp dir must be swept");
+        assert!(!self_tmp.exists(), "self-PID leftover .tmp dir must be swept");
+        assert!(!pid1_tmp.exists(), "PID-1 leftover .tmp dir must be swept");
+        assert!(!pid1_mark.exists(), "PID-1 leftover .tmp-mark file must be swept");
+        assert!(!stale.exists(), ".stale dir must be swept");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// When a `layers::receive` stream fails mid-transfer (including during drain),
+    /// `receive` must remove its temporary unpack directory before returning Err.
+    #[test]
+    fn receive_removes_tmp_dir_when_stream_drain_fails() {
+        struct FailingStream;
+        impl Read for FailingStream {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "simulated disconnect"))
+            }
+        }
+        let root = scratch("receive-drain-fail");
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let begin = LayerBegin { digest: &digest, size: 1024 };
+        let err = receive(&mut FailingStream, &begin, &root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".tmp-")))
+            .collect();
+        assert!(leftovers.is_empty(), "aborted receive must not leave .tmp dirs behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

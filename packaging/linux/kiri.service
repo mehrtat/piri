@@ -29,7 +29,8 @@ LimitCORE=infinity
 TasksMax=infinity
 # Not docker.service's KillMode=process: nothing of the engine outlives it
 # (containers stop with it). Nor its OOMScoreAdjust=-500: containers would
-# inherit it, where Docker gives a container 0.
+# inherit it, where Docker gives a container 0. On a Kubernetes node,
+# kiri.service.d/node.conf (`kiri node enable`) sets KillMode=process.
 KillMode=mixed
 Restart=on-failure
 # Tools that ignore docker contexts (docker-py, Go's client.FromEnv,
@@ -38,7 +39,7 @@ Restart=on-failure
 # 0660 root:kiri is what counts. Docker's docker.socket or dockerd replaces
 # a link when it starts, so Docker keeps the path whenever it runs, and the
 # link goes when Piri stops, if it is still Piri's.
-ExecStartPost=-/bin/sh -c '[ "$$(readlink /run/docker.sock)" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'
+ExecStartPost=-/bin/sh -c '[ -e /etc/kiri/no-docker-sock ] || [ "$$(readlink /run/docker.sock)" = /run/kiri/docker.sock ] || [ -e /run/docker.sock ] || [ -L /run/docker.sock ] || ln -s /run/kiri/docker.sock /run/docker.sock'
 ExecStopPost=-/bin/sh -c '[ "$$(readlink /run/docker.sock)" != /run/kiri/docker.sock ] || rm -f /run/docker.sock'
 RuntimeDirectory=kiri
 # 0755: members of kiri reach the socket (itself 0660 root:kiri) through it.

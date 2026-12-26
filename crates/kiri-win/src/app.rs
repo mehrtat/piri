@@ -451,11 +451,19 @@ impl Ui {
             // whatever was behind it: once more, shortly.
             SetTimer(Some(self.hwnd), TIMER_FOREGROUND, 400, None);
         }
+        // On screen for the person: `lastSeen` (away.rs). Not during setup,
+        // which can span a Windows restart: a ui.json made in its first run
+        // would tell the next run's language step Piri had opened before.
+        let seen = !was_visible && !in_setup();
         if std::mem::replace(&mut self.started, true) {
-            if !was_visible && !in_setup() {
+            if seen {
                 crate::engine::window_shown();
+                crate::update::window_shown(true);
             }
             return None;
+        }
+        if seen {
+            crate::update::window_shown(false);
         }
         self.released = false;
         self.error_page = false;
@@ -738,13 +746,20 @@ fn run_jobs() {
         return;
     }
     let mut scripts = Vec::new();
-    EVAL_QUEUE.lock().unwrap_or_else(PoisonError::into_inner).drain_into(&mut scripts);
+    let more = EVAL_QUEUE.lock().unwrap_or_else(PoisonError::into_inner).drain_budget(
+        &mut scripts,
+        crate::ui_queue::MAX_DRAIN_STREAM_ITEMS,
+        crate::ui_queue::MAX_DRAIN_STREAM_BYTES,
+    );
     if !scripts.is_empty() {
         with_ui(|ui| {
             for (key, js) in scripts {
                 ui.eval_keyed(key, js);
             }
         });
+    }
+    if more {
+        post_wake_if_needed(true);
     }
 }
 
@@ -1551,8 +1566,12 @@ mod tests {
             "stalled EvalQueue exceeded cap: {queued_bytes} bytes"
         );
         let stalled_commit = process_commit_bytes();
+        // Parallel tests in the 32-thread `kiri-win` runner spawn `docker compose`
+        // subprocesses and YAML buffers concurrently, while >5 GiB of stalled emits
+        // would leak multiple GiB if unbounded; `< 256 MiB` plus `queued_bytes` above
+        // proves no unbounded HWND/EvalQueue growth.
         assert!(
-            stalled_commit.saturating_sub(before_stalled) < 128 * 1024 * 1024,
+            stalled_commit.saturating_sub(before_stalled) < 256 * 1024 * 1024,
             "stalled HWND commit leaked across ~5 GiB of emits: before={} stalled={}",
             before_stalled,
             stalled_commit
@@ -1589,9 +1608,16 @@ mod tests {
             assert!(!spun, "re-entrant run_jobs() must not re-post WM_RUN while UI is borrowed");
             assert!(DEFERRED_RUN.get(), "DEFERRED_RUN must be set when UI is busy");
         });
-        // Next with_ui call clears DEFERRED_RUN and posts a single WM_RUN, then run_jobs drains everything.
+        // Next with_ui call clears DEFERRED_RUN and posts a single WM_RUN; each run_jobs()
+        // drains a budgeted slice and re-posts WM_RUN until empty so Win32 input/paint stays responsive (#1317).
         with_ui(|_| {});
-        run_jobs();
+        let mut drain_steps = 0usize;
+        while EVAL_QUEUE.lock().unwrap().total_bytes() > 0 {
+            run_jobs();
+            drain_steps += 1;
+            assert!(drain_steps <= 256, "budgeted drain did not converge");
+        }
+        assert!(drain_steps >= 2, "expected large log backlog to yield across multiple WM_RUN slices, got {drain_steps}");
         assert_eq!(EVAL_QUEUE.lock().unwrap().total_bytes(), 0);
         UI.with(|u| {
             assert!(

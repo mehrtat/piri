@@ -424,7 +424,19 @@ mod tests {
     fn the_profile_is_kiris_own_and_complete() {
         assert!(PROFILE_TEXT.contains("profile kiri-default flags=(attach_disconnected, mediate_deleted) {"));
         assert!(!PROFILE_TEXT.contains("#include"), "no includes: it must not depend on the host's policy files");
-        for rule in ["deny mount,", "deny umount,", "deny pivot_root,", "deny /proc/{kcore,kmem,mem,sysrq-trigger} rwklx,", "deny /sys/kernel/security/** rwklx,", "deny /sys/fs/cgroup/**release_agent w,", "signal (receive) peer=unconfined,"] {
+        for rule in [
+            "deny mount,",
+            "deny umount,",
+            "deny pivot_root,",
+            "deny /proc/{kcore,kmem,mem,sysrq-trigger} rwklx,",
+            "deny /sys/kernel/security/** rwklx,",
+            "deny /sys/fs/cgroup/**release_agent w,",
+            "signal (receive) peer=unconfined,",
+            "signal (send, receive) peer=kiri-default,",
+            "signal (send, receive) peer=kiri-default//&unconfined,",
+            "ptrace (trace, read, tracedby, readby) peer=kiri-default,",
+            "ptrace (trace, read, tracedby, readby) peer=kiri-default//&unconfined,",
+        ] {
             assert!(PROFILE_TEXT.contains(rule), "{rule}");
         }
     }
@@ -446,7 +458,15 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(PROFILE_TEXT.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(out.stderr.is_empty(), "no warnings: {}", String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let warnings: Vec<&str> = stderr
+            .lines()
+            .filter(|l| {
+                !l.trim().is_empty()
+                    && *l != "Cache read/write disabled: interface file missing. (Kernel needs AppArmor 2.4 compatibility patch.)"
+            })
+            .collect();
+        assert!(warnings.is_empty(), "no warnings: {stderr}");
     }
 }

@@ -30,11 +30,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 # -Update: waits for the kiri-win that downloaded the MSI to quit (its files
-# are in use until then), verifies the staged MSI's SHA-256 and Authenticode
-# signature (matching kiri-win.exe's SignerCertificate.Thumbprint when
-# kiri-win.exe is signed, refusing silent /qn install of unsigned MSIs),
-# upgrades silently (per user, no prompt; 3010 is "done, restart Windows
-# later"), clears the stage when that went through, and opens the new Piri.
+# are in use until then), verifies the staged MSI's SHA-256 and, when the
+# installed kiri-win.exe is Authenticode-signed, that the MSI is signed by the
+# same certificate (an unsigned Piri has no signer to hold the MSI to, so only
+# the SHA-256 is checked), upgrades silently (per user, no prompt; 3010 is
+# "done, restart Windows later"), clears the stage when that went through,
+# and opens the new Piri.
 if ($Update) {
   if (-not $Msi) { throw "-Update needs -Msi" }
   if (-not $Sha256 -or $Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "-Update needs a 64-character hex -Sha256" }
@@ -49,20 +50,30 @@ if ($Update) {
     if ($actualHash -notlike $Sha256 -or $actualHash.ToLowerInvariant() -ne $Sha256.ToLowerInvariant()) {
       throw "refusing silent install: SHA-256 mismatch for $Msi (expected $Sha256, got $actualHash)"
     }
-    $msiSig = Get-AuthenticodeSignature -LiteralPath $Msi
-    if ($msiSig.Status -ne 'Valid' -or -not $msiSig.SignerCertificate) {
-      throw "refusing silent install: $Msi does not have a valid Authenticode signature (status: $($msiSig.Status))"
-    }
     $installedExe = Join-Path $env:LOCALAPPDATA "Kiri\kiri-win.exe"
-    if (Test-Path -LiteralPath $installedExe -PathType Leaf) {
-      $exeSig = Get-AuthenticodeSignature -LiteralPath $installedExe
-      if ($exeSig.Status -eq 'Valid' -and $exeSig.SignerCertificate) {
-        if ($msiSig.SignerCertificate.Thumbprint -ne $exeSig.SignerCertificate.Thumbprint) {
-          throw "refusing silent install: MSI signer thumbprint $($msiSig.SignerCertificate.Thumbprint) does not match installed kiri-win.exe ($($exeSig.SignerCertificate.Thumbprint))"
-        }
-      }
+    if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) { throw "refusing silent install: $installedExe is missing" }
+    # Only a file with no signature at all counts as unsigned. A signature
+    # that is there but broken, revoked or untrusted is refused, on the
+    # installed Piri and on the MSI alike.
+    $exeSig = Get-AuthenticodeSignature -LiteralPath $installedExe
+    $msiSig = Get-AuthenticodeSignature -LiteralPath $Msi
+    if ($msiSig.Status -ne 'Valid' -and $msiSig.Status -ne 'NotSigned') {
+      throw "refusing silent install: $Msi has an Authenticode signature that does not verify (status: $($msiSig.Status))"
     }
-    Say "installing verified $Msi (sha256=$($actualHash.ToLowerInvariant()), signer=$($msiSig.SignerCertificate.Thumbprint))"
+    if ($exeSig.Status -eq 'NotSigned') {
+      $signer = "none: this Piri is unsigned"
+    } elseif ($exeSig.Status -eq 'Valid' -and $exeSig.SignerCertificate) {
+      if ($msiSig.Status -ne 'Valid' -or -not $msiSig.SignerCertificate) {
+        throw "refusing silent install: $Msi does not have a valid Authenticode signature (status: $($msiSig.Status))"
+      }
+      if ($msiSig.SignerCertificate.Thumbprint -ne $exeSig.SignerCertificate.Thumbprint) {
+        throw "refusing silent install: MSI signer thumbprint $($msiSig.SignerCertificate.Thumbprint) does not match installed kiri-win.exe ($($exeSig.SignerCertificate.Thumbprint))"
+      }
+      $signer = $msiSig.SignerCertificate.Thumbprint
+    } else {
+      throw "refusing silent install: the installed kiri-win.exe has an Authenticode signature that does not verify (status: $($exeSig.Status))"
+    }
+    Say "installing verified $Msi (sha256=$($actualHash.ToLowerInvariant()), signer=$signer)"
     $p = Start-Process -FilePath (Join-Path $env:SystemRoot "System32\msiexec.exe") -ArgumentList "/i", "`"$Msi`"", "/qn", "/norestart", "/L*V", "`"$(Join-Path $stage 'install.log')`"" -Wait -PassThru
     Say "msiexec exit $($p.ExitCode)"
     if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
@@ -83,7 +94,7 @@ $exe = Join-Path $dir "kiri-win.exe"
 $bin = Join-Path $dir "bin"
 $plugins = Join-Path $bin "cli-plugins"
 $link = Join-Path ([Environment]::GetFolderPath("Startup")) "Kiri.lnk"
-$dockerConfig = Join-Path $env:USERPROFILE ".docker\config.json"
+$dockerConfig = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # Piri's bin on this user's PATH: last, so a docker CLI already installed
@@ -136,32 +147,110 @@ function Set-KiriPlugins([bool]$On) {
       }
     }
   }
-  $userPlugins = Join-Path (Split-Path $dockerConfig) "cli-plugins"
+  $dockerDir = Split-Path $dockerConfig
+  $userPlugins = Join-Path $dockerDir "cli-plugins"
+  $stampsFile = Join-Path $dockerDir ".kiri-cli-plugins.json"
+  $epochTicks = 621355968000000000L
+  function Get-KiriPluginStamp([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $fi = Get-Item -LiteralPath $Path -Force
+    $unixTicks = $fi.LastWriteTimeUtc.Ticks - $epochTicks
+    if ($unixTicks -lt 0) { return $null }
+    [ordered]@{
+      size = [int64]$fi.Length
+      mtime_sec = [int64]($unixTicks / 10000000L)
+      mtime_nsec = [int64](($unixTicks % 10000000L) * 100L)
+    }
+  }
+  function Test-KiriPluginOurs([string]$Dst, [string]$Src, $SavedStamp) {
+    if (-not (Test-Path -LiteralPath $Dst -PathType Leaf)) { return $false }
+    $cur = Get-KiriPluginStamp $Dst
+    if ($null -ne $SavedStamp -and $null -ne $cur -and
+        [int64]$SavedStamp.size -eq $cur.size -and
+        [int64]$SavedStamp.mtime_sec -eq $cur.mtime_sec -and
+        [int64]$SavedStamp.mtime_nsec -eq $cur.mtime_nsec) { return $true }
+    if (-not (Test-Path -LiteralPath $Src -PathType Leaf)) { return $false }
+    if ((Get-Item -LiteralPath $Dst -Force).Length -ne (Get-Item -LiteralPath $Src -Force).Length) { return $false }
+    (Get-FileHash -LiteralPath $Dst -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $Src -Algorithm SHA256).Hash
+  }
+  $stamps = [ordered]@{}
+  if (Test-Path -LiteralPath $stampsFile -PathType Leaf) {
+    try {
+      $rawStamps = Get-Content -LiteralPath $stampsFile -Raw | ConvertFrom-Json
+      foreach ($p in $rawStamps.PSObject.Properties) {
+        if ($null -ne $p.Value.size -and $null -ne $p.Value.mtime_sec -and $null -ne $p.Value.mtime_nsec) {
+          $stamps[$p.Name] = [ordered]@{
+            size = [int64]$p.Value.size
+            mtime_sec = [int64]$p.Value.mtime_sec
+            mtime_nsec = [int64]$p.Value.mtime_nsec
+          }
+        }
+      }
+    } catch {}
+  }
   if ($On) {
     $sysDirs = @($extraDirs) + @(
       $(if ($env:ProgramData) { Join-Path $env:ProgramData "Docker\cli-plugins" }),
       $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Docker\cli-plugins" })
     ) | Where-Object { $_ }
+    $removedOurs = $false
     foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
-      $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-      if (-not $elsewhere) {
-        $dst = Join-Path $userPlugins $name
-        if (-not (Test-Path -LiteralPath $dst)) {
-          New-Item -ItemType Directory -Force $userPlugins | Out-Null
-          $src = Join-Path $plugins $name
-          try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
-          catch { Copy-Item $src $dst -Force }
+      $src = Join-Path $plugins $name
+      $dst = Join-Path $userPlugins $name
+      $dstExists = Test-Path -LiteralPath $dst -PathType Leaf
+      $dstOurs = $dstExists -and (Test-KiriPluginOurs $dst $src $stamps[$name])
+      if ($dstExists -and -not $dstOurs) {
+        $stamps.Remove($name)
+        # Kept only if docker can run it: one it can't (cut short, for another CPU)
+        # hides every other copy, and `docker buildx` is then no command (#1517).
+        # Continue: with Stop, what docker writes to stderr would end this script.
+        $dockerExe = (Join-Path $bin "docker.exe")
+        if (-not (Test-Path -LiteralPath $dockerExe -PathType Leaf)) { continue }
+        & { $ErrorActionPreference = "Continue"; & $dockerExe ($name -replace '^docker-|\.exe$') version 2>$null } | Out-Null
+        if ($LASTEXITCODE -eq 0) { continue }
+        $bak = "$dst.before-kiri"
+        if (Test-Path -LiteralPath $bak) {
+          $i = 1
+          while (Test-Path -LiteralPath "$bak.$i") { $i++ }
+          $bak = "$bak.$i"
         }
+        Move-Item -LiteralPath $dst -Destination $bak
+        $dstExists = $false
+      }
+      $elsewhere = $sysDirs | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+      if ($elsewhere) {
+        if ($dstOurs) { Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue; $removedOurs = $true }
+        $stamps.Remove($name)
+        continue
+      }
+      if (-not $dstExists -or ((Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash)) {
+        New-Item -ItemType Directory -Force $userPlugins | Out-Null
+        try { New-Item -ItemType HardLink -Path $dst -Target $src -ErrorAction Stop | Out-Null }
+        catch { Copy-Item -LiteralPath $src -Destination $dst -Force }
+      }
+      $s = Get-KiriPluginStamp $dst
+      if ($null -ne $s) { $stamps[$name] = $s }
+    }
+    if ($stamps.Count -gt 0) {
+      New-Item -ItemType Directory -Force $dockerDir | Out-Null
+      [IO.File]::WriteAllText($stampsFile, ($stamps | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding $false))
+    } else {
+      Remove-Item -LiteralPath $stampsFile -Force -ErrorAction SilentlyContinue
+      if ($removedOurs -and (Test-Path -LiteralPath $userPlugins -PathType Container) -and @(Get-ChildItem -LiteralPath $userPlugins -Force).Count -eq 0) {
+        Remove-Item -LiteralPath $userPlugins -Force -ErrorAction SilentlyContinue
       }
     }
   } else {
-    $stampsFile = Join-Path (Split-Path $dockerConfig) ".kiri-cli-plugins.json"
-    if (Test-Path $stampsFile) {
-      $stamps = Get-Content $stampsFile -Raw | ConvertFrom-Json
-      foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
-        if ($null -ne $stamps.$name) { Remove-Item (Join-Path $userPlugins $name) -Force -ErrorAction SilentlyContinue }
+    foreach ($name in @("docker-compose.exe", "docker-buildx.exe")) {
+      $dst = Join-Path $userPlugins $name
+      $src = Join-Path $plugins $name
+      if (Test-KiriPluginOurs $dst $src $stamps[$name]) {
+        Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
       }
-      Remove-Item $stampsFile -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $stampsFile -Force -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $userPlugins -PathType Container) -and @(Get-ChildItem -LiteralPath $userPlugins -Force).Count -eq 0) {
+      Remove-Item -LiteralPath $userPlugins -Force -ErrorAction SilentlyContinue
     }
   }
 }
@@ -197,7 +286,7 @@ if ($Uninstall) {
   # kiri or docker command still running from Piri's folder (`kiri share`, a
   # docker compose up) goes too, before the engine in WSL stops (below).
   Step "Piri commands still running stopped" {
-    Get-Process kiri, kiri-forge, kfg, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
+    Get-Process kiri, kiri-forge, kfg, docker-credential-wincred, docker, docker-compose, docker-buildx -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) } |
       Stop-Process -Force
   }
@@ -257,7 +346,7 @@ if ($Uninstall) {
     }
   } else {
     Step "engine removed from $Distro (systemd unit and /usr/local/bin/kiri*)" {
-      wsl.exe -d $Distro -u root sh -c "systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg"
+      wsl.exe -d $Distro -u root sh -c "systemctl disable --now kiri 2>/dev/null; rm -f /etc/systemd/system/kiri.service /etc/kiri/no-docker-sock /usr/local/bin/kiri /usr/local/bin/kiri-init /usr/local/bin/kiri-forge /usr/local/bin/kfg"
       if ($LASTEXITCODE -ne 0) { throw "wsl exited $LASTEXITCODE" }
     }
     Write-Host "Its images, containers and volumes stay in /var/lib/kiri and /var/lib/kiri-daemon in $Distro."
@@ -292,9 +381,66 @@ if ($LASTEXITCODE -ne 0) { throw "install.sh failed in $Distro" }
 
 New-Item -ItemType Directory -Force $dir, $plugins | Out-Null
 Copy-Item (Join-Path $Bundle "kiri-win.exe") $exe -Force
+if ([IO.Path]::GetFullPath($Bundle).TrimEnd('\') -ne [IO.Path]::GetFullPath($dir).TrimEnd('\')) {
+  foreach ($helper in @("kiri.ps1", "setup-tools.ps1", "kiri-admin.ps1")) {
+    $helperSrc = Join-Path $Bundle $helper
+    if (Test-Path -LiteralPath $helperSrc -PathType Leaf) {
+      Copy-Item -LiteralPath $helperSrc -Destination (Join-Path $dir $helper) -Force
+    }
+  }
+}
+# kiri-forge.exe and kfg.exe are multicall copies of kiri.exe. `kiri setup`
+# (ensure_windows_forge_exe) makes them hard links of it, and Copy-Item onto a
+# hard link of its own source fails ("being used by another process" in
+# Windows PowerShell 5.1), which ended step 4 with "installing the Docker tools
+# failed" (#1293). Remove the destination first so the copy is always fresh.
+# BEGIN Copy-Multicall
+function Copy-Multicall([string]$Source, [string]$Destination) {
+  $srcFull = [IO.Path]::GetFullPath($Source)
+  $dstFull = [IO.Path]::GetFullPath($Destination)
+  if ($srcFull -ieq $dstFull) {
+    throw "Copy-Multicall source and destination are the same path: $dstFull"
+  }
+  $srcItem = Get-Item -LiteralPath $srcFull -Force
+  if ($srcItem.PSIsContainer -or ($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Copy-Multicall source is not a regular file: $srcFull"
+  }
+  $dstItem = Get-Item -LiteralPath $dstFull -Force -ErrorAction SilentlyContinue
+  if ($null -ne $dstItem) {
+    if ($dstItem.PSIsContainer -or ($dstItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "Copy-Multicall destination is not a regular file: $dstFull"
+    }
+  }
+  $parent = Split-Path -Parent $dstFull
+  $tmp = Join-Path $parent (".$([IO.Path]::GetFileName($dstFull)).tmp.$PID.$([guid]::NewGuid().ToString('N'))")
+  $clearedRo = $false
+  try {
+    Copy-Item -LiteralPath $srcFull -Destination $tmp -Force
+    if ($null -ne $dstItem) {
+      if ($dstItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
+        $dstItem.Attributes = $dstItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        $clearedRo = $true
+      }
+      [IO.File]::Replace($tmp, $dstFull, [NullString]::Value, $true)
+      $clearedRo = $false
+    } else {
+      [IO.File]::Move($tmp, $dstFull)
+    }
+  } finally {
+    if ($clearedRo) {
+      $cur = Get-Item -LiteralPath $dstFull -Force -ErrorAction SilentlyContinue
+      if ($null -ne $cur) { $cur.Attributes = $cur.Attributes -bor [IO.FileAttributes]::ReadOnly }
+    }
+    if (Test-Path -LiteralPath $tmp) {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+# END Copy-Multicall
 Copy-Item (Join-Path $Bundle "bin\docker.exe"), (Join-Path $Bundle "bin\kiri.exe") $bin -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe") -Force
-Copy-Item (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe") -Force
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kiri-forge.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "kfg.exe")
+Copy-Multicall (Join-Path $bin "kiri.exe") (Join-Path $bin "docker-credential-wincred.exe")
 Copy-Item (Join-Path $Bundle "bin\cli-plugins\*.exe") $plugins -Force
 Set-KiriPath $true
 Set-KiriPlugins $true
@@ -309,8 +455,14 @@ $s.Save()
 Start-Process $exe -ArgumentList "--distro", $Distro
 
 $docker = (Get-Command docker.exe).Source
+# Removing the current context resets the saved one to default: put it back
+# after. Read from the file, as DOCKER_CONTEXT and DOCKER_HOST change what
+# `docker context show` says.
+$saved = Join-Path $(if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { "$env:USERPROFILE\.docker" }) "config.json"
+$was = if (Test-Path -LiteralPath $saved) { try { (Get-Content -LiteralPath $saved -Raw | ConvertFrom-Json).currentContext } catch { $null } }
 & $docker context rm -f kiri 2>$null | Out-Null
 & $docker context create kiri --description "Piri (WSL2)" --docker "host=npipe:////./pipe/kiri" | Out-Null
+if ($was) { & $docker context use $was 2>$null | Out-Null }
 # docker build: BuildKit in a Piri container, loading what it builds into
 # Piri (kiri-win makes it too, if this finds the engine not up yet).
 & $docker buildx inspect kiri-build 2>$null | Out-Null
@@ -320,7 +472,7 @@ if ($LASTEXITCODE -ne 0) { & $docker buildx create --name kiri-build --driver do
 # kiri-win makes the `kiri` one a copy of Piri's, and which builder plain
 # `docker build` uses beside Docker Desktop is asked in its window
 # (crates/kiri/src/buildwith.rs).
-$desktop = Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")
+$desktop = (Test-Path (Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe")) -or (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"))
 if ($Default -or -not $desktop) {
   & $docker context use kiri | Out-Null
   Write-Host "Piri is docker's default engine: docker run --rm alpine echo hello"

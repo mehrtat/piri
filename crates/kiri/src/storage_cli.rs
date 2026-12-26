@@ -9,7 +9,7 @@ use crate::client;
 
 const USAGE: &str = "\
 usage: piri storage [status]   show storage location, disk usage, and reclaimable space
-       kiri storage reclaim    reclaim unused VM disk space back to the host";
+       piri storage reclaim    reclaim unused VM disk space back to the host";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {

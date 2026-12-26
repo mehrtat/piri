@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::api::{Next, copy_error, error, filters, guest_frame, reply};
+use super::api::{Next, copy_error, error, filters, guest_frame, parse_platform_query, reply};
 use super::caller::Caller;
 use super::engine::{Engine, Error, Status};
 use super::http::{self, Request};
@@ -27,6 +27,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
     Some(match (m, p) {
         ("GET", "/events") => events(req, engine, w),
         ("GET", "/system/df") => reply(w, system_df(engine), 200),
+        ("GET", "/kiri/disk-usage") => reply(w, system_df_with(engine, false), 200),
         ("GET", "/kiri/volumes/sizes") => reply(w, volume_sizes(engine), 200),
         ("POST", "/containers/prune") => reply(w, container_prune(req, engine), 200),
         ("POST", "/images/prune") => reply(w, image_prune(req, engine), 200),
@@ -50,7 +51,7 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
             }
             if let Some(rest) = p.strip_prefix("/images/") {
                 if let (Some(name), "GET") = (rest.strip_suffix("/history"), m) {
-                    return Some(reply(w, history(engine, name), 200));
+                    return Some(reply(w, history(req, engine, name), 200));
                 }
                 return None;
             }
@@ -267,6 +268,7 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
 
 /// `docker commit`: the container's writable layer on top of its image.
 pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
+    let _gc = engine.gc.job();
     let key = req.query("container").unwrap_or_default();
     let (id, spec, running, own_layers) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running, c.layers.clone()))?;
     let (base, cfg_pin, _base_layer_pins) = engine
@@ -421,7 +423,7 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let f = filters(req, &["dangling", "until", "label", "label!"])?;
     // Without `-a` only untagged images go; Piri keeps none of those around.
-    let dangling_only = f.bool("dangling").unwrap_or(true);
+    let dangling_only = f.bool("dangling").map_err(Error::BadRequest)?.unwrap_or(true);
     let until = prune_until(&f, "until")?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
     let mut deleted = Vec::new();
@@ -453,6 +455,8 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
             }
         }
     }
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    reclaimed = reclaimed.saturating_add(blob_reclaimed);
     if any_deleted {
         engine.prune_layers();
     }
@@ -492,19 +496,37 @@ impl DiskUsage {
 /// guest doesn't answer, so does every layer, and containers and volumes go
 /// unmeasured, as before.
 fn system_df(engine: &Engine) -> Result<Value, Error> {
+    system_df_with(engine, true)
+}
+
+/// `system df`, booting a sleeping VM to measure it only when `wake` is set.
+/// Settings > Storage asks with `wake` off (`GET /kiri/disk-usage`), so opening
+/// it never starts the VM: asleep, layers count at their download size,
+/// containers go unmeasured, and local volumes reuse cached sizes from
+/// [`Engine::volume_sizes_snapshot`] when available.
+fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
-    let measured = {
+    let link = if wake { engine.vm().ok() } else { engine.awake_link() };
+    let measured = link.and_then(|vm| {
         let _awake = engine.hold_awake();
-        engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)))
-    };
+        vm.usage(std::time::Duration::from_secs(120))
+    });
     let du = measured.as_deref().map(DiskUsage::parse);
     if let Some(d) = &du {
         engine.cache_volume_sizes(None, d.volumes.clone());
     }
+    let cached_volumes = (!wake && du.is_none()).then(|| engine.volume_sizes_snapshot(VOLUME_SIZES_TTL));
     // With the uncompressed copy the native builder keeps of a pulled
     // layer, as Docker counts an image's unpacked snapshots in its size.
-    let layer_size = |l: &kiri_image::Layer| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size) + engine.store.layer_tar_size(&l.digest);
+    // When VM is asleep (or guest omitted a layer), fall back to recorded
+    // `unpacked_bytes` when available, otherwise download size.
+    let layer_size = |l: &kiri_image::Layer| {
+        du.as_ref()
+            .and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied())
+            .unwrap_or_else(|| l.unpacked_bytes.unwrap_or(l.size))
+            + engine.store.layer_tar_size(&l.digest)
+    };
     // How many images use each layer, for each image's shared size.
     let mut users: HashMap<&str, usize> = HashMap::new();
     for i in &images {
@@ -565,7 +587,14 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
         .volume_list()
         .iter()
         .map(|v| {
-            let size = du.as_ref().and_then(|d| d.volumes.get(&v.name)).map_or(-1, |b| *b as i64);
+            let size = match &du {
+                Some(d) => d.volumes.get(&v.name).map_or(-1, |b| i64::try_from(*b).unwrap_or(i64::MAX)),
+                None => cached_volumes
+                    .as_ref()
+                    .filter(|_| v.options.is_empty())
+                    .and_then(|snap| snap.sizes.get(&v.name))
+                    .map_or(-1, |&b| i64::try_from(b).unwrap_or(i64::MAX)),
+            };
             json!({
                 "Name": v.name,
                 "Driver": "local",
@@ -682,8 +711,11 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
 
 /// `docker history`: the config's history, newest first, with each
 /// layer-making step's size.
-fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+fn history(req: &Request, engine: &Engine, name: &str) -> Result<Value, Error> {
+    let platform = parse_platform_query(req)?;
+    let (i, _blob_pins) = engine
+        .image_pinned_for_platform(name, platform.as_ref())?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
     let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let mut layers = i.layers.iter();
     let mut rows: Vec<Value> = cfg["history"]
@@ -723,16 +755,36 @@ fn hub_tags(req: &Request) -> Result<Value, Error> {
     Ok(json!(tags))
 }
 
-fn search(req: &Request) -> Result<Value, Error> {
-    let term = req.query("term").unwrap_or_default();
-    let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
-    let results = kiri_image::Client::new().search(term, limit).map_err(|e| Error::BadRequest(format!("search failed: {e}")))?;
+fn parse_search_filters(req: &Request) -> Result<(Option<bool>, Option<bool>, Option<u64>), Error> {
     let f = filters(req, &["is-official", "is-automated", "stars"])?;
-    let rows: Vec<Value> = results
+    let official = f.bool("is-official").map_err(Error::BadRequest)?;
+    let automated = f.bool("is-automated").map_err(Error::BadRequest)?;
+    let min_stars = f
+        .values("stars")
+        .map(|vals| {
+            vals.iter().try_fold(0u64, |acc, s| {
+                let n = s
+                    .parse::<u64>()
+                    .map_err(|e| Error::BadRequest(format!("invalid filter 'stars={s}': {e}")))?;
+                Ok::<_, Error>(acc.max(n))
+            })
+        })
+        .transpose()?;
+    Ok((official, automated, min_stars))
+}
+
+fn filter_search_results(
+    results: Vec<Value>,
+    official: Option<bool>,
+    automated: Option<bool>,
+    min_stars: Option<u64>,
+) -> Vec<Value> {
+    results
         .into_iter()
         .filter(|r| {
-            f.bool("is-official").is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
-                && f.any("stars", |s| r["star_count"].as_u64().unwrap_or(0) >= s.parse().unwrap_or(0))
+            official.is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
+                && automated.is_none_or(|a| r["is_automated"].as_bool().unwrap_or(false) == a)
+                && min_stars.is_none_or(|m| r["star_count"].as_u64().unwrap_or(0) >= m)
         })
         .map(|r| {
             json!({
@@ -743,8 +795,17 @@ fn search(req: &Request) -> Result<Value, Error> {
                 "is_automated": r["is_automated"],
             })
         })
-        .collect();
-    Ok(Value::Array(rows))
+        .collect()
+}
+
+fn search(req: &Request) -> Result<Value, Error> {
+    let (official, automated, min_stars) = parse_search_filters(req)?;
+    let term = req.query("term").unwrap_or_default();
+    let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+    let results = kiri_image::Client::new()
+        .search(term, limit)
+        .map_err(|e| Error::BadRequest(format!("search failed: {}", super::api::format_registry_transport_error(&e, "docker.io", false))))?;
+    Ok(Value::Array(filter_search_results(results, official, automated, min_stars)))
 }
 
 fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
@@ -768,18 +829,50 @@ fn epoch(v: Option<&str>) -> Option<f64> {
     v.filter(|s| !s.is_empty()).and_then(|s| s.parse().ok())
 }
 
+/// Strips any tag or digest from an image reference and drops canonical Docker Hub
+/// prefixes (`docker.io/`, `library/`) so `alpine` matches `alpine:latest` and
+/// `docker.io/library/alpine:latest`, matching Docker's `reference.FamiliarName`.
+fn familiar_image_name(image: &str) -> Option<String> {
+    if image.is_empty() || image.starts_with("sha256:") {
+        return None;
+    }
+    if let Ok(r) = kiri_image::Reference::parse(image) {
+        return Some(if r.registry == "docker.io" {
+            r.repository.strip_prefix("library/").unwrap_or(&r.repository).to_owned()
+        } else {
+            format!("{}/{}", r.registry, r.repository)
+        });
+    }
+    let without_digest = image.split_once('@').map_or(image, |(n, _)| n);
+    Some(
+        without_digest
+            .rsplit_once(':')
+            .filter(|(_, t)| !t.contains('/'))
+            .map_or(without_digest, |(r, _)| r)
+            .to_owned(),
+    )
+}
+
 fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
     let typ = ev["Type"].as_str().unwrap_or_default();
     let action = ev["Action"].as_str().unwrap_or_default();
     let actor = ev["Actor"]["ID"].as_str().unwrap_or_default();
     let attrs = &ev["Actor"]["Attributes"];
     let name = attrs["name"].as_str().unwrap_or_default();
+    let scope = ev["scope"].as_str().unwrap_or("local");
+    let image_name = if typ == "image" { attrs["name"].as_str() } else { attrs["image"].as_str() };
+    let image_familiar = f.values("image").and_then(|_| image_name.and_then(familiar_image_name));
+    let id_or_name = |v: &str| actor.starts_with(v) || name.starts_with(v);
     f.any("type", |v| v == typ)
         && f.any("event", |v| action == v || action.split(':').next() == Some(v))
-        && f.any("container", |v| typ == "container" && (actor.starts_with(v) || name == v))
-        && f.any("image", |v| attrs["image"].as_str() == Some(v) || (typ == "image" && actor == v))
-        && f.any("network", |v| typ == "network" && (actor.starts_with(v) || name == v))
-        && f.any("volume", |v| typ == "volume" && actor == v)
+        && f.any("container", |v| typ == "container" && id_or_name(v))
+        && f.any("image", |v| {
+            actor == v || image_name.is_some_and(|n| n == v) || image_familiar.as_deref() == Some(v)
+        })
+        && f.any("network", |v| typ == "network" && id_or_name(v))
+        && f.any("volume", |v| typ == "volume" && id_or_name(v))
+        && f.any("scope", |v| v == scope)
+        && f.any("daemon", |v| typ == "daemon" && id_or_name(v))
         && f.labels(attrs)
 }
 
@@ -896,6 +989,212 @@ mod events_tests {
         assert!(replayed(&recent, &only_c3, None, Some(2.5)).is_empty());
         assert_eq!(ids(replayed(&recent, &only_c3, None, Some(3.0))), ["c3"]);
     }
+
+    #[test]
+    fn events_filter_matches_image_scope_and_daemon_like_docker() {
+        use super::event_matches;
+
+        let parse = |raw: &str| Filters::parse(Some(raw)).unwrap();
+        let ctr_ev = json!({
+            "Type": "container",
+            "Action": "create",
+            "Actor": {"ID": "ctr123456", "Attributes": {"name": "alpine", "image": "alpine:latest"}},
+            "scope": "local",
+            "timeNano": 1_000_000_000u64,
+        });
+        let hub_ev = json!({
+            "Type": "container",
+            "Action": "start",
+            "Actor": {"ID": "ctr2", "Attributes": {"name": "web", "image": "docker.io/library/alpine:latest"}},
+            "scope": "local",
+        });
+        let port_ev = json!({
+            "Type": "container",
+            "Action": "create",
+            "Actor": {"ID": "ctr3", "Attributes": {"name": "app", "image": "localhost:5000/app:v1"}},
+            "scope": "local",
+        });
+        let img_ev = json!({
+            "Type": "image",
+            "Action": "tag",
+            "Actor": {"ID": "sha256:0123456789abcdef", "Attributes": {"name": "myorg/demo:2"}},
+            "scope": "local",
+        });
+        let untagged_img_ev = json!({
+            "Type": "image",
+            "Action": "delete",
+            "Actor": {"ID": "sha256:deadbeef", "Attributes": {"name": "sha256:deadbeef"}},
+            "scope": "local",
+        });
+        let daemon_ev = json!({
+            "Type": "daemon",
+            "Action": "reload",
+            "Actor": {"ID": "kiri", "Attributes": {"name": "kiri"}},
+            "scope": "local",
+        });
+
+        // `image` matches exact tag, tag-stripped familiar name, image `attrs["name"]`, and `Actor.ID`,
+        // without confusing container `attrs["name"]` (`"alpine"` container running `busybox`) for an image.
+        assert!(event_matches(&parse(r#"{"image":["alpine:latest"]}"#), &ctr_ev));
+        assert!(event_matches(&parse(r#"{"image":["alpine"]}"#), &ctr_ev));
+        assert!(event_matches(&parse(r#"{"image":["ctr123456"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"image":["alpine:3.21"]}"#), &ctr_ev));
+        let wrong_ctr = json!({
+            "Type": "container",
+            "Action": "create",
+            "Actor": {"ID": "ctr999", "Attributes": {"name": "alpine", "image": "busybox:latest"}},
+            "scope": "local",
+        });
+        assert!(!event_matches(&parse(r#"{"image":["alpine"]}"#), &wrong_ctr));
+
+        assert!(event_matches(&parse(r#"{"image":["alpine"]}"#), &hub_ev));
+        assert!(event_matches(&parse(r#"{"image":["docker.io/library/alpine:latest"]}"#), &hub_ev));
+        assert!(!event_matches(&parse(r#"{"image":["alpine:latest"]}"#), &hub_ev));
+
+        assert!(event_matches(&parse(r#"{"image":["localhost:5000/app:v1"]}"#), &port_ev));
+        assert!(event_matches(&parse(r#"{"image":["localhost:5000/app"]}"#), &port_ev));
+        assert!(!event_matches(&parse(r#"{"image":["localhost"]}"#), &port_ev));
+
+        assert!(event_matches(&parse(r#"{"image":["myorg/demo:2"]}"#), &img_ev));
+        assert!(event_matches(&parse(r#"{"image":["myorg/demo"]}"#), &img_ev));
+        assert!(event_matches(&parse(r#"{"image":["sha256:0123456789abcdef"]}"#), &img_ev));
+        assert!(!event_matches(&parse(r#"{"image":["sha256"]}"#), &untagged_img_ev));
+        assert!(event_matches(&parse(r#"{"image":["sha256:deadbeef"]}"#), &untagged_img_ev));
+
+        // `scope` matches `ev["scope"]` (`"local"` in Piri) and rejects `"swarm"`.
+        assert!(event_matches(&parse(r#"{"scope":["local"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"scope":["swarm"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"scope":["bogus"]}"#), &ctr_ev));
+        let swarm_ev = json!({"Type": "node", "Action": "update", "Actor": {"ID": "n1", "Attributes": {}}, "scope": "swarm"});
+        assert!(event_matches(&parse(r#"{"scope":["swarm"]}"#), &swarm_ev));
+        assert!(!event_matches(&parse(r#"{"scope":["local"]}"#), &swarm_ev));
+
+        // `daemon` matches only `Type == "daemon"` events by ID prefix or name, never leaking container/image events.
+        assert!(!event_matches(&parse(r#"{"daemon":["other"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"daemon":["kiri"]}"#), &ctr_ev));
+        assert!(!event_matches(&parse(r#"{"daemon":["other"]}"#), &img_ev));
+        assert!(event_matches(&parse(r#"{"daemon":["kiri"]}"#), &daemon_ev));
+        assert!(event_matches(&parse(r#"{"daemon":["ki"]}"#), &daemon_ev));
+        assert!(!event_matches(&parse(r#"{"daemon":["other"]}"#), &daemon_ev));
+
+        // End-to-end with Engine::emit_image and Engine::create via subscribe()/replayed().
+        let root = std::env::temp_dir().join(format!("kiri-events-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "alpine:latest".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: super::super::engine::Spec = serde_json::from_value(json!({
+            "image": "alpine:latest", "image_id": "sha256:0123", "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        engine.emit_image("pull", "sha256:0123", "alpine:latest");
+        engine.create(Some("ev-web".into()), spec, &image).unwrap();
+        let (recent, _rx) = engine.subscribe();
+        assert_eq!(replayed(&recent, &parse(r#"{"image":["alpine"]}"#), Some(0.0), None).len(), 2);
+        assert!(replayed(&recent, &parse(r#"{"scope":["swarm"]}"#), Some(0.0), None).is_empty());
+        assert!(replayed(&recent, &parse(r#"{"daemon":["other"]}"#), Some(0.0), None).is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Piri matches container, network, volume and daemon filters against prefixes
+    /// of the actor's ID or name (as in Docker's fuzzy match), while keeping each
+    /// filter scoped to its own event type.
+    #[test]
+    fn events_name_filters_match_prefixes_like_docker() {
+        use super::event_matches;
+
+        let matches = |key: &str, value: &str, ev: &Value| {
+            let raw = json!({key: [value]}).to_string();
+            event_matches(&Filters::parse(Some(&raw)).unwrap(), ev)
+        };
+        let actors = ["container", "network", "volume", "daemon"].map(|typ| {
+            let ev = json!({
+                "Type": typ,
+                "Action": "create",
+                "Actor": {"ID": "0123abcd", "Attributes": {"name": "web-front", "image": "busybox:latest"}},
+                "scope": "local",
+            });
+            (typ, ev)
+        });
+        for (typ, ev) in &actors {
+            for value in ["web-front", "web-", "0123abcd", "0123", ""] {
+                assert!(matches(typ, value, ev), "{typ}={value}");
+            }
+            for value in ["front", "abcd", "web-front-2", "/web-front", "Web-"] {
+                assert!(!matches(typ, value, ev), "{typ}={value}");
+            }
+            for (other, _) in actors.iter().filter(|(other, _)| other != typ) {
+                assert!(!matches(other, "web-", ev), "{other} on {typ}");
+            }
+        }
+        // A volume's ID is its name, and its events carry no `name` attribute.
+        let volume = json!({"Type": "volume", "Action": "create", "Actor": {"ID": "pgdata", "Attributes": {"driver": "local"}}});
+        assert!(matches("volume", "pg", &volume));
+        assert!(matches("volume", "", &volume));
+        assert!(!matches("volume", "data", &volume));
+        assert!(!matches("volume", "Pg", &volume));
+        // `image` stays exact.
+        assert!(!matches("image", "busy", &actors[0].1));
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::{Error, Request, filter_search_results, parse_search_filters, search};
+    use serde_json::json;
+
+    #[test]
+    fn search_filters_validate_stars_and_evaluate_is_automated() {
+        // Invalid filter values fail upfront with 400 without making registry calls.
+        for bad in [
+            r#"{"is-automated":["yes"]}"#,
+            r#"{"is-automated":["true","false"]}"#,
+            r#"{"stars":["abc"]}"#,
+            r#"{"stars":["10","abc"]}"#,
+            r#"{"stars":["-1"]}"#,
+            r#"{"bogus":["1"]}"#,
+        ] {
+            let req = Request::internal("GET", "/images/search", &[("term", "alpine"), ("filters", bad)], Vec::new());
+            assert!(matches!(search(&req), Err(Error::BadRequest(_))), "{bad}");
+        }
+
+        let sample = vec![
+            json!({"name": "alpine", "description": "Official", "star_count": 1000, "is_official": true, "is_automated": false}),
+            json!({"name": "user/auto-high", "description": "Auto", "star_count": 250, "is_official": false, "is_automated": true}),
+            json!({"name": "user/auto-low", "description": "Auto low", "star_count": 15, "is_official": false, "is_automated": true}),
+            json!({"name": "user/manual", "description": "Manual", "star_count": 300, "is_official": false, "is_automated": false}),
+        ];
+        let run = |f: &str| -> Vec<String> {
+            let req = Request::internal("GET", "/images/search", &[("term", "alpine"), ("filters", f)], Vec::new());
+            let (official, automated, min_stars) = parse_search_filters(&req).unwrap();
+            filter_search_results(sample.clone(), official, automated, min_stars)
+                .into_iter()
+                .map(|r| r["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        assert_eq!(run(r#"{"is-automated":["true"]}"#), ["user/auto-high", "user/auto-low"]);
+        assert_eq!(run(r#"{"is-automated":["1"],"stars":["50"]}"#), ["user/auto-high"]);
+        assert_eq!(run(r#"{"is-automated":["false"]}"#), ["alpine", "user/manual"]);
+        assert_eq!(run(r#"{"is-official":["false"],"is-automated":["0"]}"#), ["user/manual"]);
+        assert_eq!(run(r#"{"stars":["10","200"]}"#), ["alpine", "user/auto-high", "user/manual"]);
+        assert_eq!(run(r#"{"stars":["200","10"]}"#), ["alpine", "user/auto-high", "user/manual"]);
+    }
 }
 
 #[cfg(test)]
@@ -993,7 +1292,7 @@ mod disk_usage_tests {
         let config = serde_json::json!({"os": "linux", "architecture": kiri_image::Platform::host_linux().architecture, "config": {}, "rootfs": {"type": "layers", "diff_ids": [diff_id]}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let (layer, size) = put(&gz);
-        let mut image = kiri_image::archive::from_config("pulled:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let mut image = kiri_image::archive::from_config("pulled:1".into(), &cfg, &config, vec![kiri_image::Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar+gzip".into())]);
         image.digest = cfg.clone();
         engine.store.put_image(image).unwrap();
         let df = |e: &super::Engine| super::system_df(e).unwrap();
@@ -1060,6 +1359,37 @@ mod disk_usage_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A `dangling` value other than `true`/`1` or `false`/`0`, or both at
+    /// once, is Docker's 400 (`GetBoolOrDefault`), not `dangling=false`,
+    /// which would prune every unused tagged image too.
+    #[test]
+    fn image_prune_refuses_a_dangling_value_docker_refuses() {
+        use super::{Error, Request};
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("kiri-image-prune-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+        let cfg = json!({"created": "2020-01-01T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {}});
+        let mut w = engine.store.ingest().unwrap();
+        std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let (digest, _) = w.finish().unwrap();
+        engine.store.put_image(kiri_image::archive::from_config("tagged:1".into(), &digest, &cfg, Vec::new())).unwrap();
+        let prune = |f: &str| super::image_prune(&Request::internal("POST", "/images/prune", &[("filters", f)], Vec::new()), &engine);
+        let names = || -> Vec<String> { engine.store.images().unwrap().into_iter().map(|i| i.name).collect() };
+        for bad in [r#"{"dangling":["yes"]}"#, r#"{"dangling":["ture"]}"#, r#"{"dangling":["true","false"]}"#] {
+            assert!(matches!(prune(bad), Err(Error::BadRequest(m)) if m.starts_with("invalid filter 'dangling=[")), "{bad}");
+            assert_eq!(names(), ["tagged:1"], "{bad} pruned a tagged image");
+        }
+        assert!(matches!(prune(r#"{"dangling":["yes"]}"#), Err(Error::BadRequest(m)) if m == "invalid filter 'dangling=[yes]'"));
+        prune(r#"{"dangling":["1"]}"#).unwrap();
+        assert_eq!(names(), ["tagged:1"]);
+        prune(r#"{"dangling":["0"]}"#).unwrap();
+        assert!(names().is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// `system df` image rows carry the image's labels, and `{}` (not
     /// `null`) for an image without any, as Docker's do.
     #[test]
@@ -1120,7 +1450,8 @@ mod disk_usage_tests {
         measured.insert("pg_data".into(), 807_700_000u64);
         let gen_before = engine.volume_sizes_snapshot(Duration::from_secs(30)).generation;
         engine.cache_volume_sizes(Some(gen_before), measured.clone());
-        assert!(root.join("volume-sizes.json").is_file(), "volume-sizes.json persisted");
+        assert!(root.join(super::super::statedb::FILE_NAME).is_file(), "state.db persisted");
+        assert!(!root.join("volume-sizes.json").exists(), "legacy volume-sizes.json is not written");
 
         engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(31), measured.clone());
         let after_ttl = super::volume_sizes_with_ttl(&engine, Duration::from_secs(30)).unwrap();
@@ -1140,8 +1471,7 @@ mod disk_usage_tests {
         );
 
         engine.volume_remove("new_vol", false).unwrap();
-        let saved_raw: HashMap<String, u64> =
-            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap()).unwrap();
+        let saved_raw = engine.db.read_volume_sizes_snapshot().unwrap();
         assert!(!saved_raw.contains_key("new_vol"));
         assert_eq!(saved_raw.get("pg_data"), Some(&807_700_000));
 
@@ -1159,6 +1489,161 @@ mod disk_usage_tests {
         assert!(!asleep_engine.is_awake(), "persisted volume sizes returned without waking asleep VM");
 
         drop(asleep_engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn image_prune_sweeps_orphaned_blobs_without_touching_container_blobs() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-image-prune-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        engine.skip_prepare_layers_for_test();
+
+        let put = |data: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let (orphan, orphan_size) = put(b"unreferenced-orphan-blob");
+        let (in_use_layer, in_use_size) = put(b"container-used-layer");
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "arm64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [in_use_layer]},
+        });
+        let (cfg_digest, cfg_size) = put(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "used:1".into(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer::new(
+                in_use_layer.clone(),
+                in_use_size,
+                "application/vnd.oci.image.layer.v1.tar".into(),
+            )],
+        );
+        let spec: super::super::engine::Spec = serde_json::from_value(serde_json::json!({
+            "image": "used:1", "image_id": img.config_digest, "entrypoint": [], "cmd": ["true"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        engine.create(Some("holder".into()), spec, &img).unwrap();
+
+        let res = super::image_prune(&super::Request::internal("POST", "/images/prune", &[], Vec::new()), &engine).unwrap();
+        assert_eq!(res["SpaceReclaimed"], orphan_size);
+        assert!(!engine.store.has_blob(&orphan, orphan_size));
+        assert!(engine.store.has_blob(&in_use_layer, in_use_size));
+        assert!(engine.store.has_blob(&cfg_digest, cfg_size));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn system_df_uses_cached_volume_sizes_only_without_wake() {
+        use serde_json::json;
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+        let root = std::env::temp_dir().join(format!("kiri-ops-df-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        engine.volume_ensure("pg_data", json!({}), false).unwrap();
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("type".to_owned(), "tmpfs".to_owned());
+        opts.insert("device".to_owned(), "tmpfs".to_owned());
+        engine.volume_ensure_with("nfs_vol", json!({}), opts).unwrap();
+
+        engine.cache_volume_sizes(None, HashMap::from([("pg_data".to_owned(), 55_000_000)]));
+
+        let asleep = super::system_df_with(&engine, false).unwrap();
+        let vols = asleep["Volumes"].as_array().unwrap();
+        let find = |n: &str| vols.iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
+        assert_eq!(find("pg_data"), 55_000_000, "asleep df should reuse cached volume size");
+        assert_eq!(find("nfs_vol"), -1, "driver-opts volume stays unknown (-1)");
+
+        // Even after TTL expires while VM stays asleep, cached snapshot is reused instead of -1.
+        engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(600), HashMap::from([("pg_data".to_owned(), 77_000_000)]));
+        let stale_asleep = super::system_df_with(&engine, false).unwrap();
+        let find_stale = |n: &str| stale_asleep["Volumes"].as_array().unwrap().iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
+        assert_eq!(find_stale("pg_data"), 77_000_000);
+
+        // Raw `/system/df` (`wake = true`) without VM still returns `-1` (Docker-compatible).
+        let live_miss = super::system_df_with(&engine, true).unwrap();
+        let find_live = |n: &str| live_miss["Volumes"].as_array().unwrap().iter().find(|v| v["Name"] == n).unwrap()["UsageData"]["Size"].as_i64().unwrap();
+        assert_eq!(find_live("pg_data"), -1);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn system_df_asleep_prefers_unpacked_bytes_over_compressed_size() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!("kiri-df-unpacked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+        let put = |bytes: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "config": {},
+            "rootfs": {"type": "layers", "diff_ids": [kiri_image::store::sha256_digest(b"tar")]},
+        });
+        let (cfg_d, _) = put(&serde_json::to_vec(&cfg).unwrap());
+        let (l1_d, l1_sz) = put(b"gzipped-small");
+        let (l2_d, l2_sz) = put(b"asleep-no-unpacked-bytes");
+        let mut l1 = kiri_image::Layer::new(l1_d, l1_sz, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+        l1.diff_id = Some(kiri_image::store::sha256_digest(b"tar"));
+        l1.unpacked_bytes = Some(4096);
+        let l2 = kiri_image::Layer::new(l2_d, l2_sz, "application/vnd.oci.image.layer.v1.tar+gzip".into());
+
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(
+                "unpacked-df:1".into(),
+                &cfg_d,
+                &cfg,
+                vec![l1],
+            ))
+            .unwrap();
+        engine
+            .store
+            .put_image(kiri_image::archive::from_config(
+                "asleep-df:1".into(),
+                &cfg_d,
+                &cfg,
+                vec![l2],
+            ))
+            .unwrap();
+
+        let df = super::system_df_with(&engine, false).unwrap();
+        assert!(!engine.is_awake());
+        let size_of = |tag: &str| {
+            df["Images"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["RepoTags"][0] == tag)
+                .unwrap()["Size"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(size_of("unpacked-df:1"), 4096);
+        assert_eq!(size_of("asleep-df:1"), l2_sz);
+        assert_eq!(df["LayersSize"].as_u64().unwrap(), 4096 + l2_sz);
+
+        drop(engine);
         let _ = std::fs::remove_dir_all(root);
     }
 }
@@ -1213,5 +1698,155 @@ mod hub_tags_tests {
         }
         let missing = Request::internal("GET", "/kiri/hub/tags", &[], Vec::new());
         assert!(matches!(super::hub_tags(&missing), Err(Error::BadRequest(_))));
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::{Error, Request, history};
+    use serde_json::json;
+
+    #[test]
+    fn history_honours_platform_query() {
+        let root =
+            std::env::temp_dir().join(format!("kiri-history-platform-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        let add_image = |name: &str, arch: &str, variant: Option<&str>, index_digest: Option<&str>, created_by: &str| {
+            let mut cfg = json!({
+                "architecture": arch,
+                "os": "linux",
+                "config": {},
+                "rootfs": {"type": "layers", "diff_ids": []},
+                "history": [{"created": "2026-12-20T00:00:00Z", "created_by": created_by, "empty_layer": true}]
+            });
+            if let Some(variant) = variant {
+                cfg["variant"] = json!(variant);
+            }
+            let bytes = serde_json::to_vec(&cfg).unwrap();
+            let digest = engine.store.put_blob(&bytes).unwrap();
+            let mut img = kiri_image::archive::from_config(
+                name.into(),
+                &digest,
+                &cfg,
+                Vec::new(),
+            );
+            img.index_digest = index_digest.map(str::to_owned);
+            engine.store.put_image(img).unwrap();
+            digest
+        };
+
+        let shared_index = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let amd64_digest = add_image("demo/history:amd64", "amd64", None, Some(shared_index), "amd64 layer");
+        add_image("demo/history:armv7", "arm", Some("v7"), None, "armv7 layer");
+        add_image("demo/history:arm64", "arm64", Some("v8"), Some(shared_index), "arm64 layer");
+
+        let req = |query: &[(&str, &str)]| {
+            Request::internal("GET", "/images/demo/history/history", query, Vec::new())
+        };
+        let created_by = |name: &str, query: &[(&str, &str)]| {
+            history(&req(query), &engine, name).unwrap()[0]["CreatedBy"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        assert_eq!(created_by("demo/history:amd64", &[]), "amd64 layer");
+        assert_eq!(
+            created_by("demo/history:amd64", &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(
+                "demo/history:amd64",
+                &[("platform", r#"{"architecture":"amd64","os":"linux"}"#)]
+            ),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm64")]),
+                &engine,
+                "demo/history:amd64"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/amd64")]),
+                &engine,
+                "demo/history:missing"
+            ),
+            Err(Error::NotFound(_))
+        ));
+
+        for query in [
+            vec![("platform", "/")],
+            vec![("platform", r#"{"architecture":"amd64""#)],
+            vec![("platform", "linux/amd64"), ("platform", "linux/arm64")],
+            vec![("platform", ""), ("platform", "linux/amd64")],
+            vec![("platform", r#"["linux/amd64","linux/arm64"]"#)],
+            vec![("platform", "[]")],
+        ] {
+            assert!(
+                matches!(
+                    history(&req(&query), &engine, "demo/history:amd64"),
+                    Err(Error::BadRequest(_))
+                ),
+                "{query:?}"
+            );
+        }
+
+        let short_id = &amd64_digest.strip_prefix("sha256:").unwrap()[..12];
+        assert_eq!(
+            created_by(short_id, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, short_id),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by(&amd64_digest, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert!(matches!(
+            history(&req(&[("platform", "linux/arm64")]), &engine, &amd64_digest),
+            Err(Error::NotFound(_))
+        ));
+        // When two local images share an OCI index digest, platform selection picks the matching one.
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/amd64")]),
+            "amd64 layer"
+        );
+        assert_eq!(
+            created_by(shared_index, &[("platform", "linux/arm64")]),
+            "arm64 layer"
+        );
+
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm")]),
+            "armv7 layer"
+        );
+        assert_eq!(
+            created_by("demo/history:armv7", &[("platform", "linux/arm/v7")]),
+            "armv7 layer"
+        );
+        assert!(matches!(
+            history(
+                &req(&[("platform", "linux/arm/v6")]),
+                &engine,
+                "demo/history:armv7"
+            ),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(
+            created_by("demo/history:arm64", &[("platform", "linux/arm64/v8")]),
+            "arm64 layer"
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

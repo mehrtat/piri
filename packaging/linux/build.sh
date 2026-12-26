@@ -10,8 +10,8 @@
 #              the full `piri` package is built too, else only `piri-lite`
 #     window   kiri built with --features window for this arch (glibc, GTK 3,
 #              WebKitGTK 4.1); with it the full package gets the window as
-#              /usr/lib/kiri/kiri-window, its launcher and icons, and depends
-#              on GTK and WebKitGTK. Without it, `kiri ui` says there's none.
+#              /usr/lib/kiri/kiri-window, its launcher and icons, and recommends
+#              GTK and WebKitGTK. Without it, `kiri ui` says there's none.
 # Packages:
 #   piri-lite  the engine: kiri, kiri-init, the systemd unit        (~2 MB)
 #   piri       the same plus the docker CLI, Compose and buildx      (~60 MB)
@@ -159,10 +159,12 @@ Provides: $old
 Conflicts: $other, kiri-lite, kiri
 Replaces: $other, kiri-lite, kiri
 $([ "$full" = 1 ] || echo "Suggests: docker-cli | docker.io")
-$([ "$full" = 1 ] && [ -n "$window" ] && echo "Depends: libc6 (>= $(glibc_floor "$window" || ldd --version | sed -n '1s/.* //p')), libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0")
+$([ "$full" = 1 ] && [ -n "$window" ] && echo "Depends: libc6 (>= $(glibc_floor "$window" || ldd --version | sed -n '1s/.* //p'))")
 $(# apparmor: apparmor_parser, with which the engine loads its container
   # profile on a host with AppArmor enabled (crates/kiri/src/daemon/apparmor.rs).
-  r=apparmor; [ "$full" = 1 ] && [ -n "$window" ] && r="$r, pkexec | policykit-1"; echo "Recommends: $r")
+  # GTK 3 and WebKitGTK 4.1 sit in Recommends so desktop apt installs them by
+  # default while headless servers can pass --no-install-recommends.
+  r=apparmor; [ "$full" = 1 ] && [ -n "$window" ] && r="$r, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, pkexec | policykit-1"; echo "Recommends: $r")
 Description: Tiny, fast container runtime (Docker API)$([ "$full" = 1 ] || echo ", engine only")
  Piri runs containers on this machine's kernel and speaks the Docker API on
  /run/kiri/docker.sock for users in the kiri group. No VM, no daemon other

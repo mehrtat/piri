@@ -120,6 +120,7 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Kiri")).unwrap_or_else(|| PathBuf::from("."))
@@ -134,13 +135,44 @@ pub(crate) fn clean_distro_name(raw: &str) -> Option<String> {
 }
 
 fn saved_from(path: &Path) -> Saved {
-    let mut s: Saved = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let Ok(bytes) = std::fs::read(path) else {
+        return Saved::default();
+    };
+    let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(mut s) = serde_json::from_slice::<Saved>(json) else {
+        return Saved::default();
+    };
+    let raw_distro = s.distro.clone();
     s.distro = s.distro.as_deref().and_then(clean_distro_name);
+    if raw_distro != s.distro {
+        // Best-effort self-heal of legacy NUL-contaminated setup.json files;
+        // read-only or transient write errors are ignored so startup never fails.
+        save_to(path, &s);
+    }
     s
 }
 
 fn saved() -> Saved {
     saved_from(&dir().join("setup.json"))
+}
+
+/// Removes `%LOCALAPPDATA%\Kiri\downloads` once `setup.json` records `done = true`.
+/// Never deletes `downloads` while `done == false`, so a reboot or retry keeps
+/// downloaded WSL/Ubuntu installers intact.
+pub fn clean_stale_downloads() {
+    clean_stale_downloads_in(&dir());
+}
+
+fn clean_stale_downloads_in(root: &Path) {
+    let dl = root.join("downloads");
+    let Ok(meta) = std::fs::symlink_metadata(&dl) else { return };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    if !saved_from(&root.join("setup.json")).done {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dl);
 }
 
 /// The WSL distro setup put the engine in, if it has.
@@ -151,10 +183,29 @@ pub(crate) fn saved_distro() -> Option<String> {
 fn save_to(path: &Path, s: &Saved) {
     let mut cleaned = s.clone();
     cleaned.distro = cleaned.distro.as_deref().and_then(clean_distro_name);
-    if let Some(parent) = path.parent() {
+    let Ok(bytes) = serde_json::to_vec_pretty(&cleaned) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, serde_json::to_vec_pretty(&cleaned).unwrap_or_default());
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 fn save(s: &Saved) {
@@ -199,23 +250,135 @@ pub fn distro() -> Option<String> {
 /// `cargo xtask windows` (`name=hash;…`). A dev build has none.
 const BUNDLE_SHA256: Option<&str> = option_env!("KIRI_BUNDLE_SHA256");
 
+fn expected_sha256(rel: &str) -> io::Result<Option<&'static str>> {
+    match BUNDLE_SHA256.and_then(|m| m.split(';').find_map(|e| e.strip_prefix(rel).and_then(|r| r.strip_prefix('=')))) {
+        Some(want) => Ok(Some(want)),
+        // A debug build (plain `cargo build`) has no manifest and uses the
+        // file as is. A release must have one: otherwise building kiri-win on
+        // its own would quietly skip every bundle check.
+        None if cfg!(debug_assertions) => Ok(None),
+        None => Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`"))),
+    }
+}
+
+fn is_disk_file(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+    // SAFETY: `file` owns a valid open Windows handle.
+    unsafe { GetFileType(file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE) == FILE_TYPE_DISK }
+}
+
+fn normalize_final_path(raw: &str) -> PathBuf {
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = raw.strip_prefix(r"\\?\")
+        && matches!(drive.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..])
+    {
+        drive.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    PathBuf::from(normalized)
+}
+
+fn final_path(file: &std::fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+    let mut buf = vec![0u16; 260];
+    // SAFETY: `handle` is a valid open file handle and `buf` is a writable UTF-16 buffer.
+    let mut len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) } as usize;
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        // SAFETY: `buf` is resized to hold the full UTF-16 path plus NUL terminator.
+        len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, flags) } as usize;
+        if len == 0 || len >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let raw = String::from_utf16_lossy(&buf[..len]);
+    Ok(normalize_final_path(&raw))
+}
+
+/// A verified bundle script held open with `FILE_SHARE_READ` only (no write or
+/// delete sharing) so no process can modify, truncate, rename, or delete it (or
+/// its ancestor directories) between SHA-256 verification and execution across a
+/// UAC prompt.
+#[derive(Debug)]
+pub struct VerifiedScript {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl VerifiedScript {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn open(rel: &str) -> io::Result<Self> {
+        let want = expected_sha256(rel)?;
+        let path = bundle().join(rel);
+        match Self::open_path(&path, rel, want) {
+            Ok(s) => Ok(s),
+            Err(e) if want.is_none() && e.kind() == io::ErrorKind::NotFound => {
+                let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
+                if contrib.is_file() {
+                    return Self::open_path(&contrib, rel, None);
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn open_path(path: &Path, rel: &str, expected: Option<&str>) -> io::Result<Self> {
+        let mut file = match crate::win::open_locked_read(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Piri's folder")));
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Piri's folder")));
+            }
+            Err(e) => return Err(e),
+        };
+        if !file.metadata()?.is_file() || !is_disk_file(&file) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Piri's folder")));
+        }
+        let resolved = final_path(&file)?;
+        if let Some(want) = expected {
+            let got = sha256_reader(&mut file)?;
+            if got != want {
+                return Err(io::Error::other(format!("{rel} in Piri's folder does not match this build (SHA-256 {got}); download Piri again")));
+            }
+        }
+        Ok(Self { path: resolved, _file: file })
+    }
+}
+
 /// A file from the bundle, checked against its embedded SHA-256 so a file
 /// swapped in the unzipped folder (a drive-by download, another process)
 /// is refused rather than imported into WSL or installed on PATH. With no
 /// embedded hashes (a dev build) the file is used as is.
 pub(crate) fn verified(rel: &str) -> io::Result<PathBuf> {
     let path = bundle().join(rel);
-    let Some(want) = BUNDLE_SHA256.and_then(|m| m.split(';').find_map(|e| e.strip_prefix(rel).and_then(|r| r.strip_prefix('=')))) else {
-        // A debug build (plain `cargo build`) has no manifest and uses the
-        // file as is. A release must have one: otherwise building kiri-win on
-        // its own would quietly skip every bundle check.
-        if cfg!(debug_assertions) {
-            return Ok(path);
+    let Some(want) = expected_sha256(rel)? else {
+        if !path.is_file() {
+            let contrib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/windows").join(rel);
+            if contrib.is_file() {
+                return Ok(contrib);
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Piri's folder")));
         }
-        return Err(io::Error::other(format!("this build carries no checksum for {rel}; build the bundle with `cargo xtask windows`")));
+        return Ok(path);
     };
     if !path.is_file() {
-        return Err(io::Error::other(format!("{rel} is missing from Piri's folder")));
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel} is missing from Piri's folder")));
     }
     let got = sha256(&path)?;
     if got != want {
@@ -383,7 +546,7 @@ fn existing_ubuntu() -> Option<String> {
 
 /// Another Docker on this PC: Docker Desktop, or a docker CLI on PATH that is not Piri's.
 fn other_docker() -> bool {
-    let desktop = std::env::var_os("ProgramFiles").is_some_and(|p| Path::new(&p).join(r"Docker\Docker\Docker Desktop.exe").is_file());
+    let desktop = crate::dockerctx::docker_desktop_installed();
     let ours = dir().join("bin");
     let on_path = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d != ours && d.join("docker.exe").is_file()));
     desktop || on_path
@@ -651,12 +814,11 @@ fn download(pin: &Pin, task_index: usize) -> io::Result<PathBuf> {
     Ok(dest)
 }
 
-pub(crate) fn sha256(path: &Path) -> io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
+pub(crate) fn sha256_reader<R: Read>(reader: &mut R) -> io::Result<String> {
     let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -665,15 +827,20 @@ pub(crate) fn sha256(path: &Path) -> io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub(crate) fn sha256(path: &Path) -> io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    sha256_reader(&mut f)
+}
+
 /// Runs kiri-admin.ps1 (contrib/windows, installed beside this exe) with
 /// `args` in an elevated PowerShell (Windows asks for approval) and returns
-/// its exit code; a refusal is "cancelled". A script file checked against
-/// this build's SHA-256, not script text in this binary run with
-/// -EncodedCommand: an elevated, hidden PowerShell fed an encoded script is
-/// what malware droppers do, and Defender quarantined kiri-win.exe 0.1.7 as
-/// Trojan:Win32/Bearfoos.A!ml for carrying it.
+/// its exit code; a refusal is "cancelled". A script file held open with
+/// `FILE_SHARE_READ` only and checked against this build's SHA-256, not script
+/// text in this binary run with -EncodedCommand: an elevated, hidden
+/// PowerShell fed an encoded script is what malware droppers do, and Defender
+/// quarantined kiri-win.exe 0.1.7 as Trojan:Win32/Bearfoos.A!ml for carrying it.
 fn elevated(args: &[&str]) -> io::Result<i32> {
-    let script = verified("kiri-admin.ps1")?;
+    let script = VerifiedScript::open("kiri-admin.ps1")?;
     match crate::win::elevated_script(&script, args) {
         // As before: anything that kept it from starting reads as declined.
         Err(e) => {
@@ -930,8 +1097,29 @@ fn engine() -> io::Result<()> {
     if !dir().join("bin").join("docker.exe").is_file() {
         verified("bin/docker.exe")?;
     }
-    let out = quiet(&docker().to_string_lossy()).args(["--host", &format!("npipe://{}", pipe.replace('\\', "/")), "run", "--rm", "alpine", "echo", "hello"]).output()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    // Run with the user's normal DOCKER_CONFIG first so logged-in Docker Hub
+    // accounts keep their pull quota. If a pre-existing `credsStore` helper is
+    // missing from `%PATH%` (for example `"wincred"` left by Podman Desktop
+    // before step 4 installs Piri's built-in helper), retry anonymously with an
+    // isolated empty DOCKER_CONFIG (#1595).
+    let host_arg = format!("npipe://{}", pipe.replace('\\', "/"));
+    let run_smoke = |isolated: Option<&Path>| {
+        let mut cmd = quiet(&docker().to_string_lossy());
+        cmd.args(["--host", &host_arg, "run", "--rm", "alpine", "echo", "hello"]);
+        if let Some(cfg) = isolated {
+            cmd.env("DOCKER_CONFIG", cfg);
+        }
+        cmd.output()
+    };
+    let mut out = run_smoke(None)?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if (!out.status.success() || !text.contains("hello")) && is_credential_helper_error(&text) {
+        crate::serve::log("setup engine: credential helper missing during alpine smoke test; retrying anonymously");
+        let smoke_cfg = TempDockerConfig::new()?;
+        out = run_smoke(Some(smoke_cfg.path()))?;
+        drop(smoke_cfg);
+        text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    }
     for l in text.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
         log_line(l);
     }
@@ -944,6 +1132,40 @@ fn engine() -> io::Result<()> {
     }
     task(2, "done", "hello");
     tools()
+}
+
+/// Empty temporary `DOCKER_CONFIG` directory removed on drop, so step 3's
+/// anonymous `alpine` smoke test is not blocked by a missing `credsStore`
+/// helper in `%USERPROFILE%\.docker\config.json` (#1595).
+struct TempDockerConfig(PathBuf);
+
+impl TempDockerConfig {
+    fn new() -> io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kiri-setup-docker-cfg-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDockerConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// True when `docker run` failed because the user's configured credential
+/// helper could not be executed (e.g. `"credsStore": "wincred"` without
+/// `docker-credential-wincred` on `%PATH%`, #1595).
+fn is_credential_helper_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("error getting credentials") || lower.contains("docker-credential-")
 }
 
 /// Why `docker run alpine` failed, from what docker printed: the engine's
@@ -985,9 +1207,9 @@ fn tools() -> io::Result<()> {
     // copy in this binary run through [scriptblock]::Create from Base64:
     // that is the textbook dropper, and Defender's heuristics flagged
     // kiri-win.exe 0.1.7 for it (Trojan:Win32/Bearfoos.A!ml).
-    let script = verified("setup-tools.ps1")?;
+    let script = VerifiedScript::open("setup-tools.ps1")?;
     let mut cmd = quiet("powershell.exe");
-    cmd.args(crate::win::PS_FILE).arg(&script).arg("-Bundle").arg(bundle());
+    cmd.args(crate::win::PS_FILE).arg(script.path()).arg("-Bundle").arg(bundle());
     if make_default {
         cmd.arg("-Default");
     }
@@ -1017,6 +1239,7 @@ fn tools() -> io::Result<()> {
         }
     }
     let status = child.wait()?;
+    drop(script);
     let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
     if !status.success() {
         let why = error
@@ -1080,6 +1303,7 @@ fn finish() {
     s.components_on_at = None;
     s.last_error = None;
     save(&s);
+    clean_stale_downloads();
     crate::serve::set_setup_pending(false);
     let exe = dir().join("kiri-win.exe");
     if autostart {
@@ -1367,11 +1591,24 @@ mod tests {
         assert!(admin_block("Components").contains("if ($features -eq 0 -or $features -eq 3010) { exit $features }"));
     }
 
+    /// An elevated PowerShell looks for modules in the user's own Documents
+    /// first, so one put there could stand in for Get-FileHash, which checks
+    /// the WSL installer.
+    #[test]
+    fn the_admin_script_loads_windows_own_modules_only() {
+        let after_param = ADMIN_SCRIPT.lines().skip_while(|l| *l != "param(").skip_while(|l| *l != ")").nth(1);
+        assert_eq!(after_param, Some(r#"$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules""#));
+        assert_eq!(admin_code().filter(|l| l.contains("PSModulePath")).count(), 1, "nothing puts it back");
+    }
+
     #[test]
     fn the_admin_script_takes_one_mode_per_run() {
-        let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent) -eq $true).Count -ne 1) { throw"));
+        let check = admin_code().position(|l| l.contains("@($Wsl.IsPresent, $Components.IsPresent, $Dns.IsPresent, $CompactVhdx.IsPresent) -eq $true).Count -ne 1) { throw"));
         let first_mode = admin_code().position(|l| l.starts_with("if ($Wsl) {"));
         assert!(check.is_some() && check < first_mode, "kiri-admin.ps1 must refuse two modes before running either");
+        let compact = admin_block("CompactVhdx");
+        assert!(compact.contains("Optimize-VHD"), "kiri-admin.ps1 -CompactVhdx must try Optimize-VHD first:\n{compact}");
+        assert!(compact.contains(r#"System32\diskpart.exe"#), "kiri-admin.ps1 -CompactVhdx must fall back to System32\\diskpart.exe:\n{compact}");
     }
 
     #[test]
@@ -1589,20 +1826,540 @@ mod tests {
         assert_eq!(super::clean_distro_name("\0\0  \r\n\0"), None);
         assert_eq!(super::clean_distro_name(""), None);
 
-        let tmp = std::env::temp_dir().join(format!("kiri-setup-nul-{}.json", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kiri-setup-nul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("setup.json");
+
+        // `saved_from` itself proactively heals a legacy NUL-contaminated setup.json on disk.
         std::fs::write(&tmp, br#"{"done":true,"linux":"kiri","distro":"k\u0000i\u0000r\u0000i\u0000\r\u0000\n\u0000"}"#).unwrap();
         let loaded = super::saved_from(&tmp);
+        assert!(loaded.done);
+        assert_eq!(loaded.linux.as_deref(), Some("kiri"));
         assert_eq!(loaded.distro.as_deref(), Some("kiri"));
         assert!(!super::needs_setup(loaded.done, loaded.distro.as_deref(), || Some(vec!["kiri".to_owned()])));
-
-        super::save_to(&tmp, &loaded);
         let disk = std::fs::read_to_string(&tmp).unwrap();
         assert!(!disk.contains("\\u0000") && !disk.contains('\0'), "{disk}");
         assert!(disk.contains(r#""distro": "kiri""#), "{disk}");
+        assert!(disk.contains(r#""done": true"#), "{disk}");
+        assert!(disk.contains(r#""linux": "kiri""#), "{disk}");
 
+        // Already-clean setup.json is left untouched (no needless rewrite).
+        let sentinel = br#"{"done":true,"linux":"kiri","distro":"kiri"}"#;
+        std::fs::write(&tmp, sentinel).unwrap();
+        let clean_loaded = super::saved_from(&tmp);
+        assert_eq!(clean_loaded.distro.as_deref(), Some("kiri"));
+        assert_eq!(std::fs::read(&tmp).unwrap(), sentinel);
+
+        // BOM + whitespace heals on disk as well.
+        std::fs::write(&tmp, "{\"done\":true,\"distro\":\"\u{feff}  Ubuntu-24.04  \"}").unwrap();
+        let bom_loaded = super::saved_from(&tmp);
+        assert_eq!(bom_loaded.distro.as_deref(), Some("Ubuntu-24.04"));
+        let disk_bom = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!disk_bom.contains('\u{feff}') && disk_bom.contains(r#""distro": "Ubuntu-24.04""#), "{disk_bom}");
+
+        // NUL-only distro heals to null on disk.
         std::fs::write(&tmp, br#"{"done":true,"distro":"\u0000 \u0000"}"#).unwrap();
         let empty = super::saved_from(&tmp);
         assert_eq!(empty.distro, None);
-        let _ = std::fs::remove_file(&tmp);
+        let disk_empty = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!disk_empty.contains("\\u0000") && disk_empty.contains(r#""distro": null"#), "{disk_empty}");
+
+        // Read-only NUL-contaminated file must still return cleaned distro without failing startup or leaving temp files.
+        let ro_raw = br#"{"done":true,"distro":"k\u0000i\u0000r\u0000i\u0000"}"#;
+        std::fs::write(&tmp, ro_raw).unwrap();
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+        let ro_loaded = super::saved_from(&tmp);
+        assert_eq!(ro_loaded.distro.as_deref(), Some("kiri"));
+        assert_eq!(std::fs::read(&tmp).unwrap(), ro_raw);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["setup.json"]);
+
+        let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&tmp, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_from_accepts_leading_utf8_bom() {
+        let root = std::env::temp_dir().join(format!("kiri-setup-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("downloads");
+        std::fs::create_dir_all(&dl).unwrap();
+        let wsl_msi = dl.join("wsl.msi");
+        std::fs::write(&wsl_msi, b"installer").unwrap();
+
+        let setup_path = root.join("setup.json");
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(br#"{"done":true,"linux":"kiri","distro":"kiri"}"#);
+        std::fs::write(&setup_path, &with_bom).unwrap();
+
+        let loaded = super::saved_from(&setup_path);
+        assert!(loaded.done, "BOM-prefixed setup.json must still parse done=true");
+        assert_eq!(loaded.linux.as_deref(), Some("kiri"));
+        assert_eq!(loaded.distro.as_deref(), Some("kiri"));
+        assert_eq!(std::fs::read(&setup_path).unwrap(), with_bom, "clean BOM-prefixed file is not needlessly rewritten");
+
+        super::clean_stale_downloads_in(&root);
+        assert!(!dl.exists(), "BOM-prefixed setup.json with done=true must still clean downloads");
+
+        // BOM prefix combined with legacy NUL-contaminated distro still parses and self-heals.
+        let mut bom_and_nul = vec![0xEF, 0xBB, 0xBF];
+        bom_and_nul.extend_from_slice(br#"{"done":true,"distro":"k\u0000i\u0000r\u0000i\u0000"}"#);
+        std::fs::write(&setup_path, &bom_and_nul).unwrap();
+        let healed = super::saved_from(&setup_path);
+        assert!(healed.done);
+        assert_eq!(healed.distro.as_deref(), Some("kiri"));
+        let disk = std::fs::read(&setup_path).unwrap();
+        assert!(!disk.starts_with(&[0xEF, 0xBB, 0xBF]), "self-healed setup.json must be clean UTF-8");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_stale_downloads_deletes_only_when_setup_done_is_true() {
+        let root = std::env::temp_dir().join(format!("kiri-setup-dl-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("downloads");
+        std::fs::create_dir_all(&dl).unwrap();
+        let wsl_msi = dl.join("wsl.3.0.3.0.x64.msi");
+        std::fs::write(&wsl_msi, b"installer").unwrap();
+
+        // 1. Missing setup.json -> done is false -> keeps downloads intact.
+        super::clean_stale_downloads_in(&root);
+        assert!(wsl_msi.is_file(), "must keep downloads when setup.json is missing");
+
+        // 2. setup.json with done: false -> keeps downloads intact for reboot/resume.
+        super::save_to(&root.join("setup.json"), &super::Saved { done: false, linux: Some("ubuntu".into()), ..Default::default() });
+        super::clean_stale_downloads_in(&root);
+        assert!(wsl_msi.is_file(), "must keep downloads while setup done == false");
+
+        // 3. setup.json with done: true -> removes downloads directory.
+        super::save_to(&root.join("setup.json"), &super::Saved { done: true, linux: Some("ubuntu".into()), ..Default::default() });
+        super::clean_stale_downloads_in(&root);
+        assert!(!dl.exists(), "must remove downloads once setup done == true");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_script_locks_against_tampering_until_dropped() {
+        use std::os::windows::process::CommandExt;
+
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let root = std::env::temp_dir().join(format!("kiri-setup-script-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("bundle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("kiri-admin.ps1");
+        let body = b"Write-Output 'kiri-locked-ps-ok'\r\nexit 0\r\n";
+        std::fs::write(&script_path, body).unwrap();
+        let expected = super::sha256_reader(&mut &body[..]).unwrap();
+
+        let verified = super::VerifiedScript::open_path(&script_path, "kiri-admin.ps1", Some(&expected)).unwrap();
+        // Read-only openings (including a second VerifiedScript guard) succeed under FILE_SHARE_READ.
+        let concurrent = super::VerifiedScript::open_path(&script_path, "kiri-admin.ps1", Some(&expected)).unwrap();
+        assert!(std::fs::File::open(verified.path()).is_ok());
+        drop(concurrent);
+
+        // Modifying, truncating, renaming, or deleting the script or its parent fails while held.
+        let write_err = std::fs::write(&script_path, b"Write-Output 'tampered'\r\n").unwrap_err();
+        assert_eq!(write_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "write: {write_err}");
+
+        let open_write_err = std::fs::OpenOptions::new().write(true).open(&script_path).unwrap_err();
+        assert_eq!(open_write_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "open write: {open_write_err}");
+
+        let trunc_err = std::fs::OpenOptions::new().write(true).truncate(true).open(&script_path).unwrap_err();
+        assert_eq!(trunc_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "truncate: {trunc_err}");
+
+        let rename_err = std::fs::rename(&script_path, dir.join("renamed.ps1")).unwrap_err();
+        assert_eq!(rename_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "rename: {rename_err}");
+
+        let delete_err = std::fs::remove_file(&script_path).unwrap_err();
+        assert_eq!(delete_err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "delete: {delete_err}");
+
+        let dir_rename_err = std::fs::rename(&dir, root.join("bundle-renamed")).unwrap_err();
+        assert!(dir_rename_err.kind() == std::io::ErrorKind::PermissionDenied || dir_rename_err.raw_os_error() == Some(ERROR_SHARING_VIOLATION), "dir rename: {dir_rename_err}");
+
+        // Real powershell.exe -ExecutionPolicy Bypass -File can open and run the FILE_SHARE_READ-locked script.
+        let out = crate::win::tool("powershell.exe")
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .args(crate::win::PS_FILE)
+            .arg(verified.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "powershell failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("kiri-locked-ps-ok"));
+
+        // Dropping VerifiedScript releases the lock cleanly.
+        drop(verified);
+        std::fs::write(&script_path, b"Write-Output 'unlocked'\r\n").unwrap();
+        let moved = dir.join("moved.ps1");
+        std::fs::rename(&script_path, &moved).unwrap();
+        std::fs::remove_file(&moved).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_script_rejects_mismatch_missing_and_resolves_junctions() {
+        let root = std::env::temp_dir().join(format!("kiri-setup-script-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("real");
+        let junc = root.join("junc");
+        std::fs::create_dir_all(&real).unwrap();
+
+        // Missing file preserves ErrorKind::NotFound (required for storage::compact_vhdx fallback).
+        let missing = real.join("kiri-admin.ps1");
+        let missing_err = super::VerifiedScript::open_path(&missing, "kiri-admin.ps1", None).unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound, "{missing_err}");
+
+        // Directory at script path also fails cleanly with NotFound.
+        let dir_err = super::VerifiedScript::open_path(&real, "kiri-admin.ps1", None).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::NotFound, "{dir_err}");
+
+        // Hash mismatch refuses and releases its lock immediately.
+        let script = real.join("kiri-admin.ps1");
+        let body = b"Write-Output 'ok'\r\n";
+        std::fs::write(&script, body).unwrap();
+        let wrong = "0".repeat(64);
+        let mismatch_err = super::VerifiedScript::open_path(&script, "kiri-admin.ps1", Some(&wrong)).unwrap_err();
+        assert!(mismatch_err.to_string().contains("does not match this build"), "{mismatch_err}");
+        std::fs::write(&script, body).unwrap();
+
+        // Opening through a junction resolves verified.path() to the real locked target
+        // (or fails with ERROR_UNTRUSTED_MOUNT_POINT 448 under RedirectionGuard).
+        let expected = super::sha256_reader(&mut &body[..]).unwrap();
+        let mk = super::quiet("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(mk.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&mk.stderr));
+        let via_junc = junc.join("kiri-admin.ps1");
+        match super::VerifiedScript::open_path(&via_junc, "kiri-admin.ps1", Some(&expected)) {
+            Ok(verified) => {
+                let canon_script = super::final_path(&std::fs::File::open(&script).unwrap()).unwrap();
+                assert_eq!(verified.path(), canon_script.as_path(), "resolved path must bypass junction");
+                // Even if an attacker deletes the junction after open, verified.path() stays valid and locked.
+                std::fs::remove_dir(&junc).unwrap();
+                assert_eq!(std::fs::write(&script, b"tamper").unwrap_err().raw_os_error(), Some(32));
+                drop(verified);
+            }
+            Err(e) if e.raw_os_error() == Some(448) => {
+                std::fs::remove_dir(&junc).unwrap();
+            }
+            Err(e) => panic!("unexpected junction open error: {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn final_path_normalizes_multibyte_drive_paths_and_preserves_volume_guid() {
+        use std::os::windows::process::CommandExt;
+
+        let seg = "日本語".repeat(28); // 84 UTF-16 code units (< 248), 252 UTF-8 bytes (>= 248)
+        let raw_drive = format!(r"\\?\C:\Users\{seg}\kiri-admin.ps1");
+        let stripped = raw_drive.strip_prefix(r"\\?\").unwrap();
+        assert!(stripped.len() >= 248 && stripped.encode_utf16().count() < 248);
+        assert_eq!(super::normalize_final_path(&raw_drive), std::path::Path::new(stripped));
+        assert_eq!(super::normalize_final_path(r"\\?\UNC\server\share\kiri-admin.ps1"), std::path::Path::new(r"\\server\share\kiri-admin.ps1"));
+        let vol = r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\kiri\kiri-admin.ps1";
+        assert_eq!(super::normalize_final_path(vol), std::path::Path::new(vol));
+
+        // End-to-end on real NTFS: >= 248 UTF-8 bytes with < 248 UTF-16 units strips `\\?\` so PowerShell -File succeeds.
+        let root = std::env::temp_dir().join(format!("kiri-setup-multibyte-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uni_dir = root.join(&seg);
+        std::fs::create_dir_all(&uni_dir).unwrap();
+        let script_path = uni_dir.join("kiri-admin.ps1");
+        let body = b"Write-Output 'kiri-multibyte-ok'\r\nexit 0\r\n";
+        std::fs::write(&script_path, body).unwrap();
+        let expected = super::sha256_reader(&mut &body[..]).unwrap();
+
+        let verified = super::VerifiedScript::open_path(&script_path, "kiri-admin.ps1", Some(&expected)).unwrap();
+        let verified_str = verified.path().to_string_lossy();
+        assert!(verified_str.len() >= 248 && verified_str.encode_utf16().count() < 248, "{verified_str}");
+        assert!(!verified_str.starts_with(r"\\?\"), "must strip verbatim drive prefix on non-ASCII path: {verified_str}");
+
+        let out = crate::win::tool("powershell.exe")
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .args(crate::win::PS_FILE)
+            .arg(verified.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "powershell failed on multibyte path: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("kiri-multibyte-ok"));
+
+        drop(verified);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admin_script_checks_exact_microsoft_organization() {
+        let wsl_block = admin_block("Wsl");
+        assert!(wsl_block.contains("$sig.Status -ne 'Valid'"), "missing Status check:\n{wsl_block}");
+        assert!(wsl_block.contains("O=Microsoft Corporation"), "missing exact O=Microsoft Corporation check:\n{wsl_block}");
+        assert!(!wsl_block.contains("*Microsoft*"), "loose *Microsoft* wildcard must be removed:\n{wsl_block}");
+    }
+
+    /// Removing docker's current context resets it to `default`, so both
+    /// scripts must put the saved one back when they make Piri's again. With
+    /// DOCKER_CONTEXT=kiri that is so whichever context is saved.
+    #[test]
+    fn remaking_the_context_keeps_the_current_one() {
+        use std::os::windows::process::CommandExt;
+        // A docker that only knows which context is saved.
+        const FAKE: &str = "param($cur)\n$docker = 'Fake'\n$Pipe = 'x'\nfunction Docker { & $docker @args }\nfunction Fake {\n  $global:LASTEXITCODE = 0\n  switch ($args[1]) {\n    'show' { 'kiri' }\n    'rm' { $script:cur = 'default' }\n    'use' { $script:cur = $args[2] }\n  }\n}\n";
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let create = lines.iter().position(|l| l.contains("context create kiri")).unwrap();
+            let start = lines[..create].iter().rposition(|l| l.is_empty() || l.starts_with("$docker =")).unwrap() + 1;
+            let end = create + lines[create..].iter().position(|l| l.contains("buildx inspect")).unwrap();
+            let driver = std::env::temp_dir().join(format!("kiri-setup-context-{}-{name}", std::process::id()));
+            std::fs::write(&driver, format!("{FAKE}{}\n\"now=$cur\"\n", lines[start..end].join("\n"))).unwrap();
+            let config = driver.with_extension("docker");
+            std::fs::create_dir_all(&config).unwrap();
+            for current in ["kiri", "other"] {
+                std::fs::write(config.join("config.json"), format!("{{\"currentContext\":\"{current}\"}}")).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(current)
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert!(said.contains(&format!("now={current}")), "{name}, from {current}: {said}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            // Corrupt or empty config.json must not abort setup when reading currentContext.
+            for bad in ["", "{not json"] {
+                std::fs::write(config.join("config.json"), bad).unwrap();
+                let out = crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg("default")
+                    .env("DOCKER_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{name}, bad config {bad:?}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let _ = std::fs::remove_file(&driver);
+            let _ = std::fs::remove_dir_all(&config);
+        }
+    }
+
+    /// #1517: a docker-buildx.exe docker can't run, left in its cli-plugins
+    /// folder, was kept as another engine's, and `docker buildx create` then
+    /// ended setup with "unknown flag: --name". Piri's goes in its place, one
+    /// that runs stays, and the folder is the one DOCKER_CONFIG names.
+    #[test]
+    fn a_plugin_docker_cannot_run_is_replaced_and_a_working_one_kept() {
+        use std::os::windows::process::CommandExt;
+        // A docker that can run any plugin in its config folder but a "broken" one,
+        // and says so on stderr as docker does.
+        const FAKE: &str = "@echo off\r\nset \"d=%DOCKER_CONFIG%\"\r\nif not defined d set \"d=%USERPROFILE%\\.docker\"\r\nfindstr broken \"%d%\\cli-plugins\\docker-%1.exe\" >nul || exit /b 0\r\necho docker: unknown command: docker %1 1>&2\r\nexit /b 1\r\n";
+        for (name, script, from, to, call) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1"), "$extraDirs = @()", "$prev = $ErrorActionPreference", ""),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1"), "function Set-KiriPlugins", "# A WSL distro's folder", "Set-KiriPlugins $true\n"),
+        ] {
+            let text = script.replace("\r\n", "\n").replace("(Join-Path $bin \"docker.exe\")", "$docker");
+            let config = text.lines().find(|l| l.starts_with("$dockerConfig =")).unwrap();
+            let helper = text.find("\nfunction Docker {").map_or("", |i| &text[i..i + text[i..].find("\n}\n").unwrap() + 3]);
+            let start = text.find(&format!("\n{from}")).unwrap();
+            let end = start + text[start..].find(&format!("\n{to}")).unwrap();
+            let root = std::env::temp_dir().join(format!("kiri-setup-plugins-{}-{name}", std::process::id()));
+            for custom in [false, true] {
+                let _ = std::fs::remove_dir_all(&root);
+                let ours = root.join("ours");
+                let home = root.join("home");
+                let docker_dir = if custom { root.join("custom") } else { home.join(".docker") };
+                let theirs = docker_dir.join("cli-plugins");
+                std::fs::create_dir_all(&ours).unwrap();
+                std::fs::create_dir_all(&theirs).unwrap();
+                for plugin in ["docker-compose.exe", "docker-buildx.exe"] {
+                    std::fs::write(ours.join(plugin), "kiri's").unwrap();
+                }
+                std::fs::write(theirs.join("docker-compose.exe"), "theirs").unwrap();
+                std::fs::write(theirs.join("docker-buildx.exe"), "broken").unwrap();
+                std::fs::write(theirs.join("docker-buildx.exe.before-kiri"), "earlier").unwrap();
+                let docker = root.join("docker.cmd");
+                std::fs::write(&docker, FAKE).unwrap();
+                let driver = root.join("driver.ps1");
+                std::fs::write(&driver, format!("param($plugins, $docker)\n$ErrorActionPreference = 'Stop'{helper}\n{config}{}\n{call}", &text[start..end])).unwrap();
+                let sys_modules = std::path::PathBuf::from(
+                    std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+                )
+                .join(r"System32\WindowsPowerShell\v1.0\Modules");
+                let mut cmd = crate::win::tool("powershell.exe");
+                cmd.creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(&ours)
+                    .arg(&docker)
+                    .env("USERPROFILE", &home)
+                    .env("ProgramData", root.join("none"))
+                    .env("ProgramFiles", root.join("none"))
+                    .env("PSModulePath", &sys_modules)
+                    .env_remove("DOCKER_CONFIG");
+                if custom {
+                    cmd.env("DOCKER_CONFIG", &docker_dir);
+                }
+                let out = cmd.output().unwrap();
+                let case = format!("{name}, DOCKER_CONFIG {custom}");
+                assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+                let read = |f: &str| std::fs::read_to_string(theirs.join(f)).unwrap_or_default();
+                assert_eq!(read("docker-buildx.exe"), "kiri's", "{case}: the broken plugin stayed");
+                assert_eq!(read("docker-buildx.exe.before-kiri"), "earlier", "{case}: earlier backup was overwritten");
+                assert_eq!(read("docker-buildx.exe.before-kiri.1"), "broken", "{case}: no copy of what was replaced");
+                assert_eq!(read("docker-compose.exe"), "theirs", "{case}: a working plugin was replaced");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// #1293: `kiri setup` leaves kiri-forge.exe and kfg.exe as hard links of
+    /// kiri.exe, and Copy-Item onto a hard link of its own source failed, which
+    /// stopped step 4 with "installing the Docker tools failed". Both scripts
+    /// copy through Copy-Multicall, which must work on such links.
+    #[test]
+    fn multicall_copy_replaces_hard_links_of_its_source() {
+        use std::os::windows::process::CommandExt;
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            let text = script.replace("\r\n", "\n");
+            let function: String = text
+                .lines()
+                .skip_while(|l| !l.starts_with("# BEGIN Copy-Multicall"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("# END Copy-Multicall"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(function.contains("function Copy-Multicall"), "{name} lacks Copy-Multicall");
+            assert!(!text.contains("Copy-Item (Join-Path $bin \"kiri.exe\")"), "{name} copies kiri.exe without Copy-Multicall");
+
+            let root = std::env::temp_dir().join(format!("kiri-setup-multicall-{}-{}", name.replace('.', "-"), std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let src = root.join("kiri.exe");
+            let linked = root.join("kiri-forge.exe");
+            let missing = root.join("kfg.exe");
+            let readonly = root.join("kfg-ro.exe");
+            let dir_dst = root.join("dir-dst");
+            let locked = root.join("locked.exe");
+            std::fs::write(&src, b"kiri-v2-longer").unwrap();
+            std::fs::hard_link(&src, &linked).unwrap();
+            std::fs::write(&readonly, b"old-ro").unwrap();
+            let mut ro_perms = std::fs::metadata(&readonly).unwrap().permissions();
+            ro_perms.set_readonly(true);
+            std::fs::set_permissions(&readonly, ro_perms).unwrap();
+            std::fs::create_dir_all(&dir_dst).unwrap();
+            std::fs::write(&locked, b"keep-existing-locked").unwrap();
+
+            let driver = root.join("probar.ps1");
+            let code = format!(
+                "param([string]$Src, [string]$Dst)\r\n$ErrorActionPreference = 'Stop'\r\n{function}\r\nCopy-Multicall $Src $Dst\r\n"
+            );
+            std::fs::write(&driver, code).unwrap();
+            let run_copy = |s: &std::path::Path, d: &std::path::Path| {
+                crate::win::tool("powershell.exe")
+                    .creation_flags(super::CREATE_NO_WINDOW)
+                    .stdin(std::process::Stdio::null())
+                    .args(crate::win::PS_FILE)
+                    .arg(&driver)
+                    .arg(s)
+                    .arg(d)
+                    .output()
+                    .unwrap()
+            };
+
+            for dest in [&linked, &missing, &readonly] {
+                let out = run_copy(&src, dest);
+                assert!(
+                    out.status.success(),
+                    "{name}: Copy-Multicall failed for {}: {}{}",
+                    dest.display(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(std::fs::read(dest).unwrap(), b"kiri-v2-longer", "{name}: {}", dest.display());
+            }
+            // The copy is its own file now: changing it leaves kiri.exe alone.
+            std::fs::write(&linked, b"other").unwrap();
+            assert_eq!(std::fs::read(&src).unwrap(), b"kiri-v2-longer", "{name}: still a hard link");
+
+            // Same-path and directory destinations are rejected without destroying them.
+            assert!(!run_copy(&src, &src).status.success(), "{name}: same path must fail");
+            assert_eq!(std::fs::read(&src).unwrap(), b"kiri-v2-longer", "{name}: source modified on same-path call");
+            assert!(!run_copy(&src, &dir_dst).status.success(), "{name}: directory destination must fail");
+            assert!(dir_dst.is_dir(), "{name}: directory destination removed");
+
+            // A locked destination fails cleanly without deleting the existing binary or leaking temp files.
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let _lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&locked).unwrap();
+                assert!(!run_copy(&src, &locked).status.success(), "{name}: locked destination must fail");
+            }
+            assert_eq!(std::fs::read(&locked).unwrap(), b"keep-existing-locked", "{name}: locked destination was lost");
+            let leftover_tmp = std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            assert!(!leftover_tmp, "{name}: staged temp file leaked");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// #1595: step 3's anonymous `alpine` smoke test runs with an empty
+    /// temporary `DOCKER_CONFIG` so a missing `credsStore` helper in the user's
+    /// `.docker\config.json` cannot block setup, and both Windows install
+    /// scripts install `docker-credential-wincred.exe` through `Copy-Multicall`.
+    #[test]
+    fn setup_smoke_config_is_isolated_and_scripts_install_wincred() {
+        let path = {
+            let cfg = super::TempDockerConfig::new().unwrap();
+            let p = cfg.path().to_path_buf();
+            assert!(p.is_dir(), "temp DOCKER_CONFIG must exist while held");
+            assert!(std::fs::read_dir(&p).unwrap().next().is_none(), "temp DOCKER_CONFIG must be empty");
+            p
+        };
+        assert!(!path.exists(), "temp DOCKER_CONFIG must be removed on drop");
+        assert!(super::is_credential_helper_error(
+            r#"docker: error getting credentials - err: exec: "docker-credential-wincred": executable file not found in %PATH%"#
+        ));
+        assert!(!super::is_credential_helper_error(
+            "docker: Error response from daemon: Get https://registry-1.docker.io/v2/: dial tcp: lookup failed"
+        ));
+        for (name, script) in [
+            ("setup-tools.ps1", include_str!("../../../contrib/windows/setup-tools.ps1")),
+            ("kiri.ps1", include_str!("../../../contrib/windows/kiri.ps1")),
+        ] {
+            assert!(
+                script.contains("Copy-Multicall (Join-Path $bin \"kiri.exe\") (Join-Path $bin \"docker-credential-wincred.exe\")"),
+                "{name} must install docker-credential-wincred.exe via Copy-Multicall"
+            );
+        }
     }
 }

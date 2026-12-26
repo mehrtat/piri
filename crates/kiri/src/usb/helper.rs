@@ -72,7 +72,12 @@ fn install() -> io::Result<()> {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     let sum = digest(&me)?;
-    let command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
+    let mut command = install_script(&me, &bin, &source(), &plist, label, uid, &sum)?;
+    if !crate::flavor::dev()
+        && let Some(mig) = crate::setup::docker_socket_migration_script()
+    {
+        command.push_str(&format!("; ({mig}) || true"));
+    }
     crate::setup::as_admin(&command, "Piri wants to install its USB helper, so it can connect USB devices to its Linux VM. It asks once.")
 }
 
@@ -230,7 +235,8 @@ pub fn serve(label: &str, uid: &str) -> io::Result<()> {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
         let (exe, sessions) = (exe.clone(), sessions.clone());
-        std::thread::spawn(move || {
+        // Not `thread::spawn`: anyone may connect, and out of threads it would end the helper.
+        let _ = std::thread::Builder::new().name("kiri-usb-request".into()).spawn(move || {
             if let Err(e) = request(&conn, uid, &exe, &sessions) {
                 let _ = writeln!(&conn, "error: {e}");
             }

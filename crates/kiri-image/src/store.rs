@@ -3,24 +3,27 @@
 //! Layout under the data directory:
 //!
 //! ```text
-//! blobs/sha256/<hex>     compressed layers and configs, exactly as the registry served them
-//! images.json            the image index
+//! blobs/sha256/<hex>     compressed layers, configs, manifests and indexes,
+//!                        exactly as the registry served them
+//! images.db              redb database holding the image index and guest store ID
 //! images.lock            held while the index is read, changed and rewritten
 //! tmp/                   in-flight downloads, renamed into blobs/ once verified
 //! ```
 //!
-//! The index is only ever replaced whole, by renaming a finished temporary
-//! file over it, so a reader sees the old index or the new one, never a mix.
-//! A change reads the index and writes it back with the lock held, so two
-//! pulls or builds finishing together cannot lose each other's image. An
-//! index that does not parse (written by an older Piri, or damaged) is moved
-//! aside as `images.json.corrupt-*` and what can be read from it is kept.
+//! Image records are persisted in `<root>/images.db` (`redb`), eliminating
+//! repeated temp-file + `rename()` rewrites of `images.json`. Legacy
+//! `images.json` and `guest-store-id` files are migrated read-only and never
+//! modified, so rolling back keeps pre-upgrade images intact. A damaged legacy
+//! index is copied aside as `images.json.corrupt-*` with complete leading
+//! records salvaged; a damaged database is copied aside as
+//! `images.db.corrupt-*` and starts a fresh index while keeping all blobs and
+//! layers protected until the copy is removed.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// The most an image config may be: real ones are a few KB.
 pub const MAX_CONFIG: u64 = 16 << 20;
@@ -35,6 +38,21 @@ pub struct Layer {
     pub digest: String,
     pub size: u64,
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpacked_bytes: Option<u64>,
+    /// The repository a pull took the layer from (`docker.io/library/alpine`),
+    /// kept through `docker tag`: where its blob can be fetched again once
+    /// Piri has dropped it (#1424). None for a layer built or loaded here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl Layer {
+    pub fn new(digest: String, size: u64, media_type: String) -> Self {
+        Self { digest, size, media_type, diff_id: None, unpacked_bytes: None, source: None }
+    }
 }
 
 /// What a container needs from the image config to start.
@@ -138,6 +156,9 @@ impl Image {
 #[derive(Debug)]
 pub struct Store {
     root: PathBuf,
+    /// Embedded redb database (`images.db`) backing the image index and guest
+    /// store ID, opened lazily on first index access.
+    pub(crate) db: crate::imagedb::ImageDb,
     /// Loaded on first use, so opening a store reads nothing.
     stamps: SharedStamps,
     hashed: AtomicU64,
@@ -148,7 +169,15 @@ pub struct Store {
     tars_made: AtomicU64,
     /// Whether the native builder uses this store ([`Store::use_native_checks`]).
     native: std::sync::atomic::AtomicBool,
+    /// Optional per-store cap override (bytes) for `layer-tars/`; when `None`,
+    /// uses `KIRI_LAYER_TAR_CACHE_MB` or [`DEFAULT_LAYER_TAR_CAP_BYTES`].
+    layer_tar_cap: Mutex<Option<u64>>,
 }
+
+/// Default cap on cached unpacked layer tars in `layer-tars/` (1 GiB).
+pub const DEFAULT_LAYER_TAR_CAP_BYTES: u64 = 1 << 30;
+/// Environment variable overriding the `layer-tars/` cache cap in MiB.
+const LAYER_TAR_CAP_ENV: &str = "KIRI_LAYER_TAR_CACHE_MB";
 
 /// Where the unpacked tars of compressed layer blobs are kept
 /// ([`Store::layer_tar`]), one file per blob, named as the blob is.
@@ -156,6 +185,14 @@ const LAYER_TARS: &str = "layer-tars";
 /// Where zero-copy layer blobs written by `kiri-forge worker` are staged on
 /// the store's own filesystem before atomic rename into `blobs/sha256/`.
 const INGEST_DIR: &str = "ingest";
+
+/// Result of reconciling `images.db` against the guest's live `LayerInventory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub previous_store_id: Option<String>,
+    pub store_id_changed: bool,
+    pub removed: Vec<Image>,
+}
 
 type SharedStamps = std::sync::Arc<Mutex<Option<crate::stamps::Stamps>>>;
 
@@ -262,6 +299,19 @@ fn pinned(p: &Path) -> bool {
     PINNED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(p)
 }
 
+/// What holds blobs besides Docker's images, per store folder: the daemon's
+/// containerd namespaces (crates/kiri/src/daemon/gc.rs). Given the blobs a
+/// removal is about to delete, it answers the ones it holds; those stay, and
+/// its collector deletes them once nothing holds them.
+pub type Keeper = std::sync::Arc<dyn Fn(&[String]) -> std::collections::HashSet<String> + Send + Sync>;
+static KEEPERS: Mutex<std::collections::BTreeMap<PathBuf, Keeper>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Decides whether an image whose tag is being overwritten by [`Store::put_image`]
+/// is still referenced (for example by an existing container) and must be kept
+/// as an untagged (`sha256:...`) record instead of being evicted (#1589).
+pub type ImageRetainer = std::sync::Arc<dyn Fn(&Image) -> bool + Send + Sync>;
+static IMAGE_RETAINERS: Mutex<std::collections::BTreeMap<PathBuf, ImageRetainer>> = Mutex::new(std::collections::BTreeMap::new());
+
 /// Where the program writes error-level lines.
 pub type ErrorLog = fn(&str);
 static ERROR_LOG: OnceLock<ErrorLog> = OnceLock::new();
@@ -271,30 +321,16 @@ pub fn set_error_log(f: ErrorLog) {
     let _ = ERROR_LOG.set(f);
 }
 
-fn log_error(message: &str) {
+pub(crate) fn log_error(message: &str) {
     match ERROR_LOG.get() {
         Some(log) => log(message),
         None => eprintln!("kiri: {message}"),
     }
 }
 
-/// Held while the index is changed. The file goes first so the process-wide
-/// lock is the last one released.
-#[derive(Debug)]
-struct IndexLock {
-    _file: Option<File>,
-    _guard: MutexGuard<'static, ()>,
-}
-
-/// What `images.json` holds.
-enum Index {
-    Valid(Vec<Image>),
-    Corrupt(Vec<u8>, serde_json::Error),
-}
-
 /// The images that can still be read from a damaged index, see
 /// [`crate::jsonfile::salvage`].
-fn salvage(bytes: &[u8]) -> Vec<Image> {
+pub(crate) fn salvage(bytes: &[u8]) -> Vec<Image> {
     crate::jsonfile::salvage(bytes)
 }
 
@@ -302,7 +338,7 @@ fn salvage(bytes: &[u8]) -> Vec<Image> {
 /// record cut short after its name: what a person needs to know was lost.
 /// A record's `name` is its first field, so only a `"name"` right after a
 /// record's `{` (itself after `[` or `,`) counts, not a label called name.
-fn record_names(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn record_names(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
     let before = |end: usize| text[..end].trim_end().chars().next_back();
     let mut names = Vec::new();
@@ -320,7 +356,7 @@ fn record_names(bytes: &[u8]) -> Vec<String> {
 }
 
 /// The images a damaged index held that are not in `images`.
-fn missing(bytes: &[u8], images: &[Image]) -> Vec<String> {
+pub(crate) fn missing(bytes: &[u8], images: &[Image]) -> Vec<String> {
     let mut names = record_names(bytes);
     names.retain(|n| !images.iter().any(|i| &i.name == n));
     names.dedup();
@@ -372,6 +408,7 @@ impl Store {
     }
 
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Store> {
+        let _ = process_started();
         let root = root.into();
         let blobs = root.join("blobs/sha256");
         if !blobs.is_dir() {
@@ -385,13 +422,16 @@ impl Store {
         if !ingest.is_dir() {
             fs::create_dir_all(ingest)?;
         }
+        let db = crate::imagedb::ImageDb::new(root.clone());
         Ok(Store {
             root,
+            db,
             stamps: SharedStamps::default(),
             hashed: AtomicU64::new(0),
             tar_stamps: SharedStamps::default(),
             tars_made: AtomicU64::new(0),
             native: std::sync::atomic::AtomicBool::new(false),
+            layer_tar_cap: Mutex::new(None),
         })
     }
 
@@ -432,6 +472,114 @@ impl Store {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("image config {digest} is {len} bytes; the limit is {MAX_CONFIG}")));
         }
         std::fs::read(path)
+    }
+
+    /// A manifest or index, read whole for parsing; refused over
+    /// [`crate::oci::MAX_MANIFEST`].
+    pub fn read_manifest(&self, digest: &str) -> io::Result<Vec<u8>> {
+        let path = self.blob_path(digest)?;
+        let len = fs::metadata(&path)?.len();
+        if len > crate::oci::MAX_MANIFEST {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("manifest {digest} is {len} bytes; the limit is {}", crate::oci::MAX_MANIFEST)));
+        }
+        fs::read(path)
+    }
+
+    /// Stores `bytes` under their digest (a manifest, a config). Returns the digest.
+    pub fn put_blob(&self, bytes: &[u8]) -> io::Result<String> {
+        let digest = sha256_digest(bytes);
+        if self.has_blob(&digest, bytes.len() as u64) {
+            self.touch(&digest);
+            return Ok(digest);
+        }
+        let mut w = self.blob_writer(&digest)?;
+        w.write_all(bytes)?;
+        w.finish()?;
+        Ok(digest)
+    }
+
+    /// Marks a blob as just used, so a collection that starts while a pull
+    /// is still putting its image together does not take it (the collector
+    /// keeps unreferenced blobs newer than the oldest job in flight).
+    pub fn touch(&self, digest: &str) {
+        if let Ok(p) = self.blob_path(digest)
+            // Read-only: committed blobs are 0444, and setting the time
+            // needs only ownership.
+            && let Ok(f) = File::open(p)
+        {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
+    /// The size of a stored blob, if it is there.
+    pub fn blob_size(&self, digest: &str) -> Option<u64> {
+        fs::metadata(self.blob_path(digest).ok()?).ok().map(|m| m.len())
+    }
+
+    /// Every blob's digest, with its size and modification time.
+    pub fn blobs(&self) -> io::Result<Vec<(String, u64, std::time::SystemTime)>> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(self.root.join("blobs/sha256"))? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let digest = format!("sha256:{name}");
+            if digest_hex(&digest).is_err() {
+                continue;
+            }
+            let m = e.metadata()?;
+            if m.is_file() {
+                out.push((digest, m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes one blob unless something in this process holds it
+    /// ([`Store::pin`]), and what the store keeps about it. Only the daemon's
+    /// collector calls this, for blobs no image and no namespace names.
+    /// Whether it was deleted.
+    pub fn delete_blob(&self, digest: &str) -> bool {
+        if !self.remove_unpinned(digest) {
+            return false;
+        }
+        let deleted = [digest.to_owned()];
+        self.forget_diff_ids(&deleted);
+        crate::compress::forget_gzip_meta(&self.root, &deleted);
+        true
+    }
+
+    /// Registers what else holds this folder's blobs (see [`Keeper`]):
+    /// from then on a removal leaves the blobs it holds.
+    pub fn set_keeper(&self, keeper: Keeper) {
+        KEEPERS.lock().unwrap_or_else(|e| e.into_inner()).insert(self.root.clone(), keeper);
+    }
+
+    /// Registers a predicate that tells [`Store::put_image`] whether a
+    /// replaced image is still referenced (for example by a container) and
+    /// should be kept as an untagged `sha256:...` record (#1589).
+    pub fn set_image_retainer(&self, retainer: ImageRetainer) {
+        IMAGE_RETAINERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.root.clone(), retainer);
+    }
+
+    fn retain_replaced_image(&self, old: &Image) -> bool {
+        let retainer = IMAGE_RETAINERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.root)
+            .cloned();
+        retainer.is_some_and(|r| r(old))
+    }
+
+    /// The blobs of `digests` that the registered [`Keeper`] holds.
+    fn kept_elsewhere(&self, digests: &[String]) -> std::collections::HashSet<String> {
+        if digests.is_empty() {
+            return Default::default();
+        }
+        let keeper = KEEPERS.lock().unwrap_or_else(|e| e.into_inner()).get(&self.root).cloned();
+        keeper.map(|k| k(digests)).unwrap_or_default()
     }
 
     pub fn blob_path(&self, digest: &str) -> io::Result<PathBuf> {
@@ -493,8 +641,166 @@ impl Store {
         self.tars_made.load(Ordering::Relaxed)
     }
 
+    /// Overrides the `layer-tars/` cache cap in bytes for this [`Store`]
+    /// (`0` evicts all unpinned tars immediately). Useful in tests without
+    /// mutating process-wide environment variables.
+    pub fn set_layer_tar_cap_bytes(&self, cap_bytes: u64) {
+        *self.layer_tar_cap.lock().unwrap_or_else(|e| e.into_inner()) = Some(cap_bytes);
+    }
+
+    /// Effective `layer-tars/` cache cap in bytes: the per-store override if
+    /// set, else `KIRI_LAYER_TAR_CACHE_MB` (MiB), else
+    /// [`DEFAULT_LAYER_TAR_CAP_BYTES`] (1 GiB).
+    pub fn layer_tar_cap_bytes(&self) -> u64 {
+        if let Some(cap) = *self.layer_tar_cap.lock().unwrap_or_else(|e| e.into_inner()) {
+            return cap;
+        }
+        parse_layer_tar_cap_bytes(std::env::var(LAYER_TAR_CAP_ENV).ok().as_deref())
+    }
+
+    /// Total bytes occupied by cached tar files in `layer-tars/`.
+    pub fn layer_tars_total_bytes(&self) -> u64 {
+        let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) else { return 0 };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "stamps" || hex64_lower(&name).is_none() {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(entry.path())
+                && meta.is_file()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
     fn with_tar_stamps<T>(&self, f: impl FnOnce(&mut crate::stamps::Stamps) -> T) -> T {
         with_stamps_at(&self.tar_stamps, &self.root.join(LAYER_TARS).join("stamps"), f)
+    }
+
+    fn touch_layer_tar_and_stamp(&self, path: &Path, hex: &str, want: &str, expected: crate::stamps::Stat, already_stamped: bool) {
+        if touch_file_mtime(path).is_ok()
+            && let Ok(new_stat) = crate::stamps::Stat::of(path)
+            && new_stat.ino == expected.ino
+            && new_stat.size == expected.size
+        {
+            self.with_tar_stamps(|s| {
+                s.set(
+                    hex,
+                    crate::stamps::Stamp {
+                        stat: new_stat,
+                        diff_id: Some(want.to_owned()),
+                    },
+                )
+            });
+            return;
+        }
+        if !already_stamped {
+            self.with_tar_stamps(|s| {
+                s.set(
+                    hex,
+                    crate::stamps::Stamp {
+                        stat: expected,
+                        diff_id: Some(want.to_owned()),
+                    },
+                )
+            });
+        }
+    }
+
+    /// Evicts the least-recently-used unpinned unpacked tars from `layer-tars/`
+    /// until total unpinned bytes are `<= cap_bytes`, returning
+    /// `(evicted_count, freed_bytes)`.
+    ///
+    /// Holds [`BLOB_LOCK`] (respecting the `#1240` lock order: never acquires
+    /// `INDEX_LOCK`, and only touches `PINNED` and `tar_stamps` under
+    /// [`BLOB_LOCK`]), skips any entry currently held by a [`Pin`], sorts
+    /// remaining entries oldest-first by modification time, and removes each
+    /// selected tar together with its `tar_stamps` entry.
+    pub fn evict_layer_tars(&self, cap_bytes: u64) -> (usize, u64) {
+        struct Entry {
+            path: PathBuf,
+            stamp_key: String,
+            lower: String,
+            size: u64,
+            mtime: std::time::SystemTime,
+        }
+
+        let dir = self.root.join(LAYER_TARS);
+        let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return (0, 0);
+        };
+        let mut candidates = Vec::new();
+        let mut total_unpinned = 0u64;
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "stamps" {
+                continue;
+            }
+            let Some(lower) = hex64_lower(&name) else {
+                continue;
+            };
+            let path = entry.path();
+            let canonical = dir.join(&lower);
+            if pinned(&path) || (canonical != path && pinned(&canonical)) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total_unpinned = total_unpinned.saturating_add(size);
+            candidates.push(Entry {
+                path,
+                stamp_key: name,
+                lower,
+                size,
+                mtime,
+            });
+        }
+        if total_unpinned <= cap_bytes || candidates.is_empty() {
+            return (0, 0);
+        }
+        candidates.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.lower.cmp(&b.lower)));
+        let mut evicted = 0usize;
+        let mut freed = 0u64;
+        let mut removed_keys = Vec::new();
+        for c in candidates {
+            if total_unpinned <= cap_bytes {
+                break;
+            }
+            let gone = match fs::remove_file(&c.path) {
+                Ok(()) => {
+                    evicted += 1;
+                    freed = freed.saturating_add(c.size);
+                    true
+                }
+                Err(e) if absent(&e) => true,
+                Err(_) => false,
+            };
+            if gone {
+                total_unpinned = total_unpinned.saturating_sub(c.size);
+                if c.lower != c.stamp_key {
+                    removed_keys.push(c.lower);
+                }
+                removed_keys.push(c.stamp_key);
+            }
+        }
+        if !removed_keys.is_empty() {
+            self.with_tar_stamps(|s| {
+                for key in &removed_keys {
+                    s.remove(key);
+                }
+            });
+        }
+        (evicted, freed)
     }
 
     /// The uncompressed tar of the compressed layer blob `digest`, which
@@ -505,9 +811,11 @@ impl Store {
     /// blob, so no image ever names it and what is pushed or saved is the
     /// blob as pulled. A kept tar is trusted while its stat is the one
     /// stamped when it was checked (one stat), read whole and checked again
-    /// otherwise, and made again if it is not `diff_id`. It goes when its
-    /// blob does (an image removed, a blob found damaged), and the start-up
-    /// check removes any whose blob is gone.
+    /// otherwise, and made again if it is not `diff_id`. Hits refresh its
+    /// modification time so LRU eviction ([`Store::evict_layer_tars`]) keeps
+    /// active base layers warm; it also goes when its blob does (an image
+    /// removed, a blob found damaged), and the start-up check removes any
+    /// whose blob is gone.
     pub fn layer_tar(&self, digest: &str, diff_id: &str, unpack: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, Pin)> {
         let hex = digest_hex(digest)?.to_owned();
         let want = digest_hex(diff_id)?.to_owned();
@@ -522,13 +830,14 @@ impl Store {
         if let Ok(stat) = crate::stamps::Stat::of(&path) {
             let stamped = self.with_tar_stamps(|s| s.get(&hex).is_some_and(|st| st.stat == stat && st.diff_id.as_deref() == Some(want.as_str())));
             if stamped {
+                self.touch_layer_tar_and_stamp(&path, &hex, &want, stat, true);
                 return Ok((path, pin));
             }
             self.hashed.fetch_add(1, Ordering::Relaxed);
             let mut h = Sha256::new();
             io::copy(&mut File::open(&path)?, &mut HashWriter(&mut h))?;
             if hex_of(&h.finalize()) == want && crate::stamps::Stat::of(&path).ok().as_ref() == Some(&stat) {
-                self.with_tar_stamps(|s| s.set(&hex, crate::stamps::Stamp { stat, diff_id: Some(want.clone()) }));
+                self.touch_layer_tar_and_stamp(&path, &hex, &want, stat, false);
                 return Ok((path, pin));
             }
             log_error(&format!("the unpacked copy of layer {digest} was not {diff_id}; unpacking it again"));
@@ -557,23 +866,44 @@ impl Store {
             fs::rename(&tmp, &path)?;
         }
         self.tars_made.fetch_add(1, Ordering::Relaxed);
+        // Set mtime via the same monotonic CLOCK_REALTIME floor used on cache
+        // hits so newly unpacked tars never inherit a coarser kernel jiffy
+        // timestamp older than an earlier hit (e.g. Linux ext4 CONFIG_HZ=250).
+        let _ = touch_file_mtime(&path);
         if let Ok(stat) = crate::stamps::Stat::of(&path) {
             self.with_tar_stamps(|s| s.set(&hex, crate::stamps::Stamp { stat, diff_id: Some(want) }));
         }
         // Unpacked from the blob and hashed: what the blob unpacks to.
         self.diff_ids().record(digest, diff_id);
+        drop(_making);
+        let cap = self.layer_tar_cap_bytes();
+        if self.layer_tars_total_bytes() > cap {
+            self.evict_layer_tars(cap);
+        }
         Ok((path, pin))
     }
 
     /// Removes the unpacked tar of blob `digest`, if one is kept and
     /// nothing holds it. Callers hold [`BLOB_LOCK`].
     fn remove_layer_tar(&self, digest: &str) {
-        let Ok(path) = self.layer_tar_path(digest) else { return };
-        if !pinned(&path) && fs::remove_file(&path).is_ok()
-            && let Ok(h) = digest_hex(digest)
-        {
-            self.with_tar_stamps(|s| s.remove(h));
+        let _ = self.remove_layer_tar_sized(digest);
+    }
+
+    /// Removes the unpacked tar of blob `digest`, returning its freed size
+    /// (0 when absent, pinned, or removal fails). Callers hold [`BLOB_LOCK`].
+    fn remove_layer_tar_sized(&self, digest: &str) -> u64 {
+        let Ok(path) = self.layer_tar_path(digest) else { return 0 };
+        if pinned(&path) {
+            return 0;
         }
+        let size = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&path).is_ok() {
+            if let Ok(h) = digest_hex(digest) {
+                self.with_tar_stamps(|s| s.remove(&h.to_ascii_lowercase()));
+            }
+            return size;
+        }
+        0
     }
 
     fn stamp(&self, hex: &str, path: &Path, diff_id: Option<String>) {
@@ -628,13 +958,13 @@ impl Store {
 
     /// Drops every image that names one of `digests` as its config or a layer.
     fn drop_images_naming(&self, digests: &[String]) -> io::Result<Vec<String>> {
-        let _lock = self.lock_index()?;
-        let mut images = self.read_locked()?;
+        let lock = self.lock_index()?;
+        let mut images = self.read_locked(&lock)?;
         let names = |i: &Image| digests.iter().any(|d| &i.config_digest == d || i.layers.iter().any(|l| &l.digest == d));
         let dropped: Vec<String> = images.iter().filter(|i| names(i)).map(|i| i.name.clone()).collect();
         if !dropped.is_empty() {
             images.retain(|i| !names(i));
-            self.write_index(&images)?;
+            self.write_index(&lock, &images)?;
         }
         Ok(dropped)
     }
@@ -642,7 +972,16 @@ impl Store {
     /// Makes the renames of blobs written so far durable: one fsync of the
     /// blob folder, before a record names them.
     pub fn sync_blobs(&self) -> io::Result<()> {
-        File::open(self.root.join("blobs/sha256"))?.sync_all()
+        #[cfg(unix)]
+        {
+            File::open(self.root.join("blobs/sha256"))?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows rejects opening directories without `FILE_FLAG_BACKUP_SEMANTICS`
+            // and rejects `FlushFileBuffers` on directory handles with `ERROR_ACCESS_DENIED`.
+            Ok(())
+        }
     }
 
     /// The start-up check. It deletes a file in exactly three cases:
@@ -679,6 +1018,9 @@ impl Store {
                 }
             }
         }
+        if let Ok(lock) = self.lock_index() {
+            repairs.extend(self.db.cleanup_stale_inits(&lock));
+        }
         // An unpacked layer tar whose blob is gone (removed while a build
         // held the tar) goes too.
         if let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) {
@@ -694,7 +1036,9 @@ impl Store {
             }
         }
         let images = self.images()?;
-        let mut bad: Vec<String> = Vec::new();
+        let mut missing_configs = std::collections::HashSet::new();
+        let mut missing_ununpacked_layers = std::collections::HashSet::new();
+        let mut damaged: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for i in &images {
             for d in std::iter::once(i.config_digest.as_str()).chain(i.layers.iter().map(|l| l.digest.as_str())) {
@@ -702,11 +1046,24 @@ impl Store {
                     continue;
                 }
                 let (Ok(hex), Ok(path)) = (digest_hex(d), self.blob_path(d)) else { continue };
+                let is_config = images.iter().any(|img| img.config_digest == d);
+                let has_ununpacked_layer_ref = images.iter().any(|img| {
+                    img.layers
+                        .iter()
+                        .any(|l| l.digest == d && !l.diff_id.as_deref().is_some_and(crate::diffid::is_lowercase_sha256))
+                });
                 let stat = match crate::stamps::Stat::of(&path) {
                     Ok(stat) => stat,
                     Err(e) if absent(&e) => {
-                        repairs.push(format!("blob {d} is missing"));
-                        bad.push(d.to_owned());
+                        if is_config {
+                            missing_configs.insert(d.to_owned());
+                        }
+                        if has_ununpacked_layer_ref {
+                            missing_ununpacked_layers.insert(d.to_owned());
+                        }
+                        if is_config || has_ununpacked_layer_ref {
+                            repairs.push(format!("blob {d} is missing"));
+                        }
                         continue;
                     }
                     // Not readable now is not gone: the image is kept, and
@@ -716,6 +1073,11 @@ impl Store {
                         continue;
                     }
                 };
+                if is_config && stat.size > MAX_CONFIG {
+                    repairs.push(format!("config blob {d} is {} bytes; the limit is {MAX_CONFIG}", stat.size));
+                    missing_configs.insert(d.to_owned());
+                    continue;
+                }
                 let stamp = self.with_stamps(|s| s.get(hex).map(|st| st.stat.clone()));
                 match stamp {
                     // Unchanged since it was known whole, or never stamped:
@@ -744,13 +1106,28 @@ impl Store {
                         }
                         self.with_stamps(|s| s.remove(hex));
                         crate::compress::forget_gzip_meta(&self.root, &[d.to_owned()]);
-                        bad.push(d.to_owned());
+                        damaged.push(d.to_owned());
                     }
                 }
             }
         }
-        if !bad.is_empty() {
-            for n in self.drop_images_naming(&bad)? {
+        if !missing_configs.is_empty() || !missing_ununpacked_layers.is_empty() || !damaged.is_empty() {
+            let should_drop = |i: &Image| {
+                missing_configs.contains(&i.config_digest)
+                    || damaged.iter().any(|d| d == &i.config_digest || i.layers.iter().any(|l| &l.digest == d))
+                    || i.layers.iter().any(|l| {
+                        missing_ununpacked_layers.contains(&l.digest)
+                            && !l.diff_id.as_deref().is_some_and(crate::diffid::is_lowercase_sha256)
+                    })
+            };
+            let lock = self.lock_index()?;
+            let mut locked_images = self.read_locked(&lock)?;
+            let dropped: Vec<String> = locked_images.iter().filter(|i| should_drop(i)).map(|i| i.name.clone()).collect();
+            if !dropped.is_empty() {
+                locked_images.retain(|i| !should_drop(i));
+                self.write_index(&lock, &locked_images)?;
+            }
+            for n in dropped {
                 repairs.push(format!("dropped image {n}: a blob it names is missing or damaged; pull or build it again"));
             }
         }
@@ -823,24 +1200,30 @@ impl Store {
         trusted_hash: Option<(&str, u64)>,
         sync: bool,
     ) -> io::Result<(String, u64, Pin)> {
-        let file = File::open(temp_path)?;
+        let sync = sync || cfg!(feature = "fault-inject");
+        let file = if cfg!(windows) && sync {
+            File::options().read(true).write(true).open(temp_path)?
+        } else {
+            File::open(temp_path)?
+        };
         let (digest, size) = match trusted_hash {
             Some((d, sz)) if file.metadata()?.len() == sz && digest_hex(d).is_ok() => (d.to_owned(), sz),
             _ => hash_stream(io::BufReader::with_capacity(256 << 10, &file))?,
         };
         let hex = digest_hex(&digest)?.to_owned();
         let dest = self.root.join("blobs/sha256").join(&hex);
-        let sync = sync || cfg!(feature = "fault-inject");
         let pin = {
             let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let pin = Pin::take(dest.clone());
             if blob_ready(&dest, size) {
+                drop(file);
                 let _ = fs::remove_file(temp_path);
                 return Ok((digest, size, pin));
             }
             if sync {
                 file.sync_all()?;
             }
+            drop(file);
             crate::fault::point("blob-tmp");
             fs::rename(temp_path, &dest)?;
             pin
@@ -855,129 +1238,86 @@ impl Store {
         let _ = fs::remove_file(temp_path);
     }
 
-    /// The image index. One that does not parse is repaired first, see
-    /// [`Store::recover`], rather than failing every caller from then on.
+    /// The image index. One that does not parse is repaired first rather than
+    /// failing every caller from then on.
     pub fn images(&self) -> io::Result<Vec<Image>> {
-        match self.read_index()? {
-            Index::Valid(images) => Ok(images),
-            Index::Corrupt(..) => {
-                let _lock = self.lock_index()?;
-                self.read_locked()
+        match self.db.try_fast_read()? {
+            crate::imagedb::FastRead::Images(images) => Ok(images),
+            crate::imagedb::FastRead::NeedsLockedPath => {
+                let lock = self.lock_index_read()?;
+                self.db.read_with_read_lock(&lock)
             }
         }
     }
 
-    /// Reads the image index under the in-process index lock and passes it to
-    /// `f`, so `f` can pin blobs ([`Store::pin`], [`Store::hold_image`])
-    /// atomically before a concurrent [`Store::put_image`] or
-    /// [`Store::remove_image`] can replace the index and delete them.
+    /// Reads the image index under the index lock and passes it to `f`, so `f`
+    /// can pin blobs ([`Store::pin`], [`Store::hold_image`]) atomically before
+    /// a concurrent [`Store::put_image`] or [`Store::remove_image`] can replace
+    /// the index and delete them.
     /// `f` must not call methods that re-acquire the index lock.
     pub fn with_images<T>(&self, f: impl FnOnce(&[Image]) -> T) -> io::Result<T> {
-        let guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let images = match self.read_index()? {
-            Index::Valid(images) => images,
-            Index::Corrupt(..) => {
-                drop(guard);
-                let _lock = self.lock_index()?;
-                let images = self.read_locked()?;
-                return Ok(f(&images));
-            }
-        };
+        let lock = self.lock_index_read()?;
+        let images = self.db.read_with_read_lock(&lock)?;
         Ok(f(&images))
     }
 
-    fn read_index(&self) -> io::Result<Index> {
-        match fs::read(self.root.join("images.json")) {
-            Ok(bytes) => Ok(match serde_json::from_slice(&bytes) {
-                Ok(images) => Index::Valid(images),
-                Err(e) => Index::Corrupt(bytes, e),
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Index::Valid(Vec::new())),
-            Err(e) => Err(e),
-        }
+    /// Takes the index lock. Everything that mutates the index holds it from
+    /// reading the index through committing the update.
+    fn lock_index(&self) -> io::Result<crate::imagedb::CrossProcessLock> {
+        crate::imagedb::acquire_cross_process_lock(
+            &self.root,
+            &INDEX_LOCK,
+            #[cfg(test)]
+            self.db.sim(),
+        )
     }
 
-    /// Takes the index lock. Everything that rewrites the index holds it from
-    /// reading the index to renaming the new one into place.
-    fn lock_index(&self) -> io::Result<IndexLock> {
-        let guard = INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join("images.lock"))?;
-        let file = match file.lock() {
-            Ok(()) => Some(file),
-            // A filesystem without file locks still has the process-wide one.
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
-            Err(e) => return Err(e),
-        };
-        Ok(IndexLock {
-            _file: file,
-            _guard: guard,
-        })
+    fn lock_index_read(&self) -> io::Result<crate::imagedb::ReadLock> {
+        crate::imagedb::acquire_read_lock(
+            &self.root,
+            &INDEX_LOCK,
+            #[cfg(test)]
+            self.db.sim(),
+        )
     }
 
-    /// The index, read with the lock held, repairing it if it is damaged.
-    fn read_locked(&self) -> io::Result<Vec<Image>> {
-        match self.read_index()? {
-            Index::Valid(images) => Ok(images),
-            Index::Corrupt(bytes, error) => Ok(self.recover(&bytes, &error)),
-        }
+    /// The index, read with the lock held, migrating/merging legacy
+    /// `images.json` or recovering a damaged database if needed.
+    fn read_locked(&self, lock: &crate::imagedb::CrossProcessLock) -> io::Result<Vec<Image>> {
+        self.db.read_locked(lock)
     }
 
-    /// Moves a damaged index aside as `images.json.corrupt-<seconds>-<n>`,
-    /// writes back the images that can still be read from it and logs at
-    /// error level. Never fails: with the index unwritable the caller still
-    /// gets what could be read, and its own write reports the problem.
-    ///
-    /// Blobs are untouched, so an image lost with the index is pulled again
-    /// from the cached layers. The registry's manifests, and so the names and
-    /// layer lists, are not kept on the host: only the index itself can say
-    /// which image a blob belongs to.
-    fn recover(&self, bytes: &[u8], error: &serde_json::Error) -> Vec<Image> {
-        let moved = crate::jsonfile::move_aside(&self.root.join("images.json"));
-        let images = salvage(bytes);
-        let written = if images.is_empty() {
-            Ok(())
-        } else {
-            self.write_index(&images)
-        };
-        let kept = match &moved {
-            Ok(aside) => format!("moved to {}", aside.display()),
-            Err(e) => format!("not moved aside: {e}"),
-        };
-        let wrote = match &written {
-            Ok(()) => String::new(),
-            Err(e) => format!("; the repaired index was not written: {e}"),
-        };
-        let lost = missing(bytes, &images);
-        let lost = if lost.is_empty() {
-            String::new()
-        } else {
-            format!("; dropped from the list: {} (their layers are kept while the copy is)", lost.join(", "))
-        };
-        log_error(&format!(
-            "image index unreadable ({error}): {kept}, {} image(s) recovered{lost}{wrote}",
-            images.len()
-        ));
-        images
+    /// Whether the image index has any corrupt backup copy or unsaved damage
+    /// (checked while holding `CrossProcessLock` without re-entering `lock_index`).
+    fn has_index_damage_locked(&self) -> bool {
+        !matches!(self.db.corrupt_copies(), Ok(c) if c.is_empty()) || self.db.unsaved_damage().is_some()
     }
 
-    /// The `images.json.corrupt-*` copies kept beside the index, and the
-    /// images they name that it no longer lists; `None` with no copy. While
-    /// a copy is kept, the layers of the images it may still hold are not
-    /// someone else's to delete: the daemon keeps every unpacked layer and
-    /// says so in `docker info`. Removing the copies ends it.
+    /// The `images.db.corrupt-*` and `images.json.corrupt-*` copies kept beside
+    /// the index, and the images they name that it no longer lists; `None` with
+    /// no copy and no unsaved damage. While a copy is kept, the layers of the
+    /// images it may still hold are not someone else's to delete: the daemon
+    /// keeps every unpacked layer and says so in `docker info`. Removing the
+    /// copies ends it.
     pub fn index_damage(&self) -> io::Result<Option<IndexDamage>> {
-        // Read first: a damaged index is moved aside by this very read.
+        // Read first: a damaged index or legacy file is recovered/copied aside
+        // by this very read.
         let images = self.images()?;
-        let copies = crate::jsonfile::kept_copies(&self.root.join("images.json"))?;
+        let copies = self.db.corrupt_copies()?;
         if copies.is_empty() {
+            if let Some(unsaved) = self.db.unsaved_damage() {
+                return Err(io::Error::other(unsaved));
+            }
             return Ok(None);
         }
         let mut names = Vec::new();
         for c in &copies {
+            // Skip reading multi-MB binary redb backups into RAM; only JSON
+            // copies (legacy images.json backups and quarantined row exports)
+            // contain JSON record arrays.
+            if !crate::imagedb::is_json_corrupt_copy(c) {
+                continue;
+            }
             for n in missing(&fs::read(c).unwrap_or_default(), &images) {
                 if !names.contains(&n) {
                     names.push(n);
@@ -1009,12 +1349,39 @@ impl Store {
 
     /// Adds `image`, replacing any image with the same name. The blobs only
     /// the replaced image used go, as [`Store::remove_image`] deletes them:
-    /// nothing would name them any more (#864).
+    /// nothing would name them any more (#864). When the registered
+    /// [`ImageRetainer`] reports that a replaced image is still in use (for
+    /// example by a container) and no other record keeps its config and
+    /// layers, it is preserved as an untagged `sha256:...` record (#1589).
     pub fn put_image(&self, image: Image) -> io::Result<()> {
-        let _lock = self.lock_index()?;
-        let (replaced, mut images): (Vec<Image>, Vec<Image>) = self.read_locked()?.into_iter().partition(|i| i.name == image.name);
+        let same_layers = |a: &[Layer], b: &[Layer]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.digest == y.digest && x.size == y.size && x.media_type == y.media_type)
+        };
+        let lock = self.lock_index()?;
+        let (replaced, mut images): (Vec<Image>, Vec<Image>) = self.read_locked(&lock)?.into_iter().partition(|i| i.name == image.name);
         images.push(image);
-        self.write_index(&images)?;
+        for old in &replaced {
+            if old.config_digest.is_empty() {
+                continue;
+            }
+            let still_kept = images
+                .iter()
+                .any(|i| i.config_digest == old.config_digest && same_layers(&i.layers, &old.layers));
+            if !still_kept
+                && !images.iter().any(|i| i.name == old.config_digest)
+                && self.retain_replaced_image(old)
+            {
+                let mut untagged = old.clone();
+                untagged.name = untagged.config_digest.clone();
+                untagged.digest = untagged.config_digest.clone();
+                untagged.index_digest = None;
+                images.push(untagged);
+            }
+        }
+        self.write_index(&lock, &images)?;
         for old in &replaced {
             self.remove_unused_blobs(old, &images);
         }
@@ -1026,14 +1393,14 @@ impl Store {
     /// pin to it. Every tag of the image in that repository gets it, as there.
     /// Not if `name` became another image during the push.
     pub fn set_pushed(&self, name: &str, config_digest: &str, digest: &str) -> io::Result<()> {
-        let _lock = self.lock_index()?;
-        let mut images = self.read_locked()?;
+        let lock = self.lock_index()?;
+        let mut images = self.read_locked(&lock)?;
         let Some(repo) = images.iter().find(|i| i.name == name && i.config_digest == config_digest).map(|i| i.repo().to_owned()) else { return Ok(()) };
         for i in images.iter_mut().filter(|i| i.config_digest == config_digest && i.repo() == repo) {
             i.digest = digest.to_owned();
             i.index_digest = None;
         }
-        self.write_index(&images)
+        self.write_index(&lock, &images)
     }
 
     /// Keeps the blob `digest` from deletion while the pin lives. Pin first,
@@ -1074,26 +1441,32 @@ impl Store {
     }
 
     /// Removes the image and deletes blobs no remaining image uses and
-    /// nothing holds ([`Store::pin`]).
+    /// nothing holds ([`Store::pin`], a containerd namespace: [`Keeper`]).
     pub fn remove_image(&self, name: &str) -> io::Result<Option<Image>> {
-        let _lock = self.lock_index()?;
-        let mut images = self.read_locked()?;
+        let lock = self.lock_index()?;
+        let mut images = self.read_locked(&lock)?;
         let Some(pos) = images.iter().position(|i| i.name == name) else { return Ok(None) };
         let removed = images.remove(pos);
-        self.write_index(&images)?;
+        self.write_index(&lock, &images)?;
         self.remove_unused_blobs(&removed, &images);
         Ok(Some(removed))
     }
 
     /// Deletes the blobs of `gone` that no image in `images` uses and
     /// nothing holds ([`Store::pin`]). Called with the index lock held,
-    /// once `images` is written.
+    /// once `images` is written. Skips deletion while the image index is
+    /// damaged so lost or quarantined images do not lose shared layers.
     fn remove_unused_blobs(&self, gone: &Image, images: &[Image]) {
+        if self.has_index_damage_locked() {
+            return;
+        }
         let in_use = |d: &str| images.iter().any(|i| i.referenced_digests().any(|r| r == d));
+        let unused: Vec<String> = gone.referenced_digests().filter(|d| !in_use(d)).map(str::to_owned).collect();
+        let held = self.kept_elsewhere(&unused);
         let mut deleted = Vec::new();
-        for d in gone.referenced_digests() {
-            if !in_use(d) && self.remove_unpinned(d) {
-                deleted.push(d.to_owned());
+        for d in unused.into_iter().filter(|d| !held.contains(d)) {
+            if self.remove_unpinned(&d) {
+                deleted.push(d);
             }
         }
         self.forget_diff_ids(&deleted);
@@ -1104,9 +1477,12 @@ impl Store {
     /// as [`Store::remove_image`] deletes the blobs it frees: for a writer
     /// that put a blob in that nothing came to name.
     pub fn remove_if_unused(&self, digest: &str) -> io::Result<()> {
-        let _lock = self.lock_index()?;
-        let images = self.read_locked()?;
-        if !images.iter().any(|i| i.referenced_digests().any(|r| r == digest)) && self.remove_unpinned(digest) {
+        let lock = self.lock_index()?;
+        let images = self.read_locked(&lock)?;
+        if self.has_index_damage_locked() {
+            return Ok(());
+        }
+        if !images.iter().any(|i| i.referenced_digests().any(|r| r == digest)) && self.kept_elsewhere(&[digest.to_owned()]).is_empty() && self.remove_unpinned(digest) {
             let deleted = [digest.to_owned()];
             self.forget_diff_ids(&deleted);
             crate::compress::forget_gzip_meta(&self.root, &deleted);
@@ -1114,26 +1490,492 @@ impl Store {
         Ok(())
     }
 
+    /// Fast pre-check (without modifying a damaged index or spawning external
+    /// workers) for whether `blobs/sha256/`, `layer-tars/`, `tmp/`, or
+    /// `ingest/` holds any candidate orphan outside the image index and
+    /// `keep_digests`.
+    pub fn has_prune_candidates(&self, keep_digests: &[String]) -> io::Result<bool> {
+        let Some(images) = self.db.try_read_non_mutating()? else {
+            return Ok(false);
+        };
+        let keep = build_keep_hexes(&images, keep_digests);
+        if let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(lower) = hex64_lower(&name)
+                    && !keep.contains(&lower)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "stamps" {
+                    continue;
+                }
+                if let Some(lower) = hex64_lower(&name)
+                    && !keep.contains(&lower)
+                    && surely_absent(&self.root.join("blobs/sha256").join(&lower))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        for dir in [self.root.join("tmp"), self.root.join(INGEST_DIR)] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if leftover(&name, &entry.path()) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Deletes unreferenced blobs in `blobs/sha256/` (along with their layer
+    /// tars, diff_ids, gzip metadata, and stamps), orphaned layer tars, and
+    /// stale leftover temp files from exited writers. Returns
+    /// `(deleted_blobs_count, bytes_reclaimed)`.
+    ///
+    /// Preserves all digests referenced by `images.json`, `keep_digests`, and
+    /// active [`Pin`]s, and aborts safely (`Ok((0, 0))`) when `images.json` is
+    /// damaged.
+    pub fn prune_unreferenced_blobs(&self, keep_digests: &[String]) -> io::Result<(usize, u64)> {
+        self.prune_unreferenced_blobs_with(keep_digests, &|_| false)
+    }
+
+    /// As [`Store::prune_unreferenced_blobs`], also checking `still_needed(digest)`
+    /// under [`BLOB_LOCK`] before deleting any blob or orphaned layer tar so
+    /// concurrent container creates or step-cache handoffs cannot race.
+    pub fn prune_unreferenced_blobs_with(
+        &self,
+        keep_digests: &[String],
+        still_needed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> io::Result<(usize, u64)> {
+        let lock = self.lock_index()?;
+        let images = self.read_locked(&lock)?;
+        // Check corrupt backup copies and unsaved damage directly while holding
+        // `lock`: calling `self.index_damage()` here would re-enter `lock_index()`.
+        if self.has_index_damage_locked() {
+            return Ok((0, 0));
+        }
+        let keep = build_keep_hexes(&images, keep_digests);
+        let mut deleted = Vec::new();
+        let mut deleted_hexes = Vec::new();
+        let mut reclaimed = 0u64;
+        if let Ok(entries) = fs::read_dir(self.root.join("blobs/sha256")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(lower) = hex64_lower(&name) else { continue };
+                if keep.contains(&lower) {
+                    continue;
+                }
+                let digest = format!("sha256:{lower}");
+                if let Some(bytes) = self.remove_unpinned_entry_sized(&entry.path(), &digest, still_needed) {
+                    reclaimed = reclaimed.saturating_add(bytes);
+                    deleted.push(digest);
+                    deleted_hexes.push(lower);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.root.join(LAYER_TARS)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "stamps" {
+                    continue;
+                }
+                let Some(lower) = hex64_lower(&name) else { continue };
+                if keep.contains(&lower) || !surely_absent(&self.root.join("blobs/sha256").join(&lower)) {
+                    continue;
+                }
+                let digest = format!("sha256:{lower}");
+                let Some(canonical_tar) = self.layer_tar_path(&digest).ok() else { continue };
+                let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let path = entry.path();
+                if surely_absent(&self.root.join("blobs/sha256").join(&lower))
+                    && !pinned(&path)
+                    && (canonical_tar == path || !pinned(&canonical_tar))
+                    && !still_needed(&digest)
+                {
+                    let size = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&path).is_ok() {
+                        self.with_tar_stamps(|s| s.remove(&name));
+                        reclaimed = reclaimed.saturating_add(size);
+                    }
+                }
+            }
+        }
+        for dir in [self.root.join("tmp"), self.root.join(INGEST_DIR)] {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                if leftover(&name, &path) {
+                    let size = entry_bytes(&path);
+                    let gone = if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    if gone.is_ok() {
+                        reclaimed = reclaimed.saturating_add(size);
+                    }
+                }
+            }
+        }
+        if !deleted.is_empty() {
+            self.forget_diff_ids(&deleted);
+            crate::compress::forget_gzip_meta(&self.root, &deleted);
+            self.with_stamps(|s| {
+                for h in &deleted_hexes {
+                    s.remove(h);
+                }
+            });
+        }
+        Ok((deleted.len(), reclaimed))
+    }
+
     /// The hold check and the delete under the blob lock, which a writer's
     /// pin and rename take too ([`Ingest::finish_pinned`]): a blob written
     /// or found again by a writer between the two is never deleted.
     fn remove_unpinned(&self, digest: &str) -> bool {
-        let Ok(path) = self.blob_path(digest) else { return false };
-        let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if !pinned(&path) {
-            let removed = fs::remove_file(path).is_ok();
-            self.remove_layer_tar(digest);
-            return removed;
-        }
-        false
+        self.blob_path(digest)
+            .ok()
+            .and_then(|p| self.remove_unpinned_entry_sized(&p, digest, &|_| false))
+            .is_some()
     }
 
-    /// Replaces the index with `images`, see [`crate::jsonfile::replace`].
-    /// Callers hold the index lock.
-    fn write_index(&self, images: &[Image]) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(images).map_err(io::Error::other)?;
-        crate::jsonfile::replace_at(&self.root.join("images.json"), &bytes, crate::jsonfile::Durable::Now, "index")
+    fn remove_unpinned_entry_sized(
+        &self,
+        path: &Path,
+        digest: &str,
+        still_needed: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Option<u64> {
+        let canonical = self.blob_path(digest).ok()?;
+        let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if pinned(path) || (canonical != path && pinned(&canonical)) || still_needed(digest) {
+            return None;
+        }
+        let size = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(path).is_ok() {
+            let tar_size = self.remove_layer_tar_sized(digest);
+            return Some(size.saturating_add(tar_size));
+        }
+        let _ = self.remove_layer_tar_sized(digest);
+        None
     }
+
+    /// Returns the persisted 32-hex guest store ID from `images.db` (or legacy
+    /// `<root>/guest-store-id`), or `None` if absent or malformed.
+    pub fn guest_store_id(&self) -> io::Result<Option<String>> {
+        let lock = self.lock_index_read()?;
+        Ok(self.db.read_guest_store_id(&lock)?.0)
+    }
+
+    fn read_guest_store_id_raw(&self, lock: &crate::imagedb::CrossProcessLock) -> io::Result<(Option<String>, bool, bool)> {
+        self.db.read_guest_store_id_locked(lock)
+    }
+
+    /// Records verified `(digest, diff_id, unpacked_bytes)` updates onto every
+    /// matching layer in `images.json` under `INDEX_LOCK`.
+    pub fn mark_layers_unpacked(&self, updates: &[(String, String, u64)]) -> io::Result<()> {
+        self.mark_layers_unpacked_matching(updates).map(|_| ())
+    }
+
+    /// As [`Store::mark_layers_unpacked`], returning the normalized `sha256:...`
+    /// layer digests that matched an image layer in `images.json`.
+    pub fn mark_layers_unpacked_matching(&self, updates: &[(String, String, u64)]) -> io::Result<std::collections::HashSet<String>> {
+        let mut matched = std::collections::HashSet::new();
+        let mut by_digest: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::new();
+        for (digest, diff_id, unpacked_bytes) in updates {
+            let Ok(hex) = digest_hex(digest) else { continue };
+            if !crate::diffid::is_lowercase_sha256(diff_id) {
+                continue;
+            }
+            let norm = format!("sha256:{}", hex.to_ascii_lowercase());
+            by_digest.insert(norm, (diff_id.clone(), *unpacked_bytes));
+        }
+        if by_digest.is_empty() {
+            return Ok(matched);
+        }
+        let lock = self.lock_index()?;
+        let mut images = self.read_locked(&lock)?;
+        let mut changed = false;
+        for img in &mut images {
+            for l in &mut img.layers {
+                let Ok(hex) = digest_hex(&l.digest) else { continue };
+                let key = format!("sha256:{}", hex.to_ascii_lowercase());
+                if let Some((diff_id, bytes)) = by_digest.get(&key) {
+                    if l.diff_id.as_deref() != Some(diff_id.as_str()) {
+                        l.diff_id = Some(diff_id.clone());
+                        changed = true;
+                    }
+                    if (*bytes > 0 && l.unpacked_bytes != Some(*bytes)) || l.unpacked_bytes.is_none() {
+                        l.unpacked_bytes = Some(*bytes);
+                        changed = true;
+                    }
+                    matched.insert(key);
+                }
+            }
+        }
+        if changed {
+            self.write_index(&lock, &images)?;
+        }
+        Ok(matched)
+    }
+
+    fn images_has_refetchable_only(images: &[Image], digest: &str, require_seen: bool) -> bool {
+        let mut seen = false;
+        for img in images {
+            let fallback = img.repo_digest().and_then(|_| crate::Reference::parse(img.repo()).ok()).is_some();
+            for l in &img.layers {
+                if l.digest == digest {
+                    seen = true;
+                    if l.source.is_none() && !fallback {
+                        return false;
+                    }
+                }
+            }
+        }
+        if require_seen { seen } else { true }
+    }
+
+    /// Returns whether every image in `images.json` that references `digest`
+    /// has a registry pull source (and at least one image references it).
+    /// Locally loaded, built, committed, or imported layers have no registry
+    /// source and must keep their original host blobs so `docker save`
+    /// preserves `rootfs.diff_ids` and config digests (#1478).
+    pub fn is_blob_refetchable(&self, digest: &str) -> bool {
+        self.with_images(|images| {
+            !self.has_index_damage_locked() && Self::images_has_refetchable_only(images, digest, true)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Evicts `digest` only if every referencing image in the index can
+    /// re-fetch it from a registry (`is_blob_refetchable`) and the image index
+    /// has no recorded damage or corrupt backup copies. Holds `INDEX_LOCK`
+    /// across the index/damage check and `BLOB_LOCK` pin-check/unlink so a
+    /// concurrent local load cannot publish a shared layer and release its pin
+    /// in between.
+    pub fn evict_refetchable_blob(&self, digest: &str) -> u64 {
+        let Ok(lock) = self.lock_index() else { return 0 };
+        let Ok(images) = self.read_locked(&lock) else { return 0 };
+        if self.has_index_damage_locked()
+            || !Self::images_has_refetchable_only(&images, digest, true)
+        {
+            return 0;
+        }
+        self.evict_unpacked_blob(digest)
+    }
+
+    /// Evicts a layer unpacked during a registry pull (before the newly pulled
+    /// image is written to the index), unless an existing local image already
+    /// depends on `digest` without a registry source or the image index has
+    /// recorded damage / corrupt backup copies. Holds `INDEX_LOCK` across the
+    /// index/damage check and `BLOB_LOCK` unlink.
+    pub fn evict_pulled_blob(&self, digest: &str) -> u64 {
+        let Ok(lock) = self.lock_index() else { return 0 };
+        let Ok(images) = self.read_locked(&lock) else { return 0 };
+        if self.has_index_damage_locked()
+            || !Self::images_has_refetchable_only(&images, digest, false)
+        {
+            return 0;
+        }
+        self.evict_unpacked_blob(digest)
+    }
+
+    /// Evicts a layer's host compressed blob (`blobs/sha256/<hex>`) and any
+    /// cached `layer-tars/<hex>` under `BLOB_LOCK` once durably unpacked in the
+    /// guest. Never evicts a blob currently pinned in `PINNED`. Returns bytes
+    /// removed from host disk.
+    pub fn evict_unpacked_blob(&self, digest: &str) -> u64 {
+        let Ok(hex) = digest_hex(digest) else { return 0 };
+        let Ok(path) = self.blob_path(digest) else { return 0 };
+        let freed = {
+            let _one = BLOB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if pinned(&path) {
+                return 0;
+            }
+            let blob_bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let removed_blob = if fs::remove_file(&path).is_ok() {
+                blob_bytes
+            } else {
+                0
+            };
+            let removed_tar = self.remove_layer_tar_sized(digest);
+            removed_blob.saturating_add(removed_tar)
+        };
+        if freed > 0 {
+            self.with_stamps(|s| s.remove(&hex.to_ascii_lowercase()));
+            crate::compress::forget_gzip_meta(&self.root, &[digest.to_owned()]);
+        }
+        freed
+    }
+
+    /// Reconciles `images.json` against the guest's `store_id` and committed
+    /// `.done` `LayerInventory` entries `(hex, diff_id, unpacked_bytes)`.
+    /// Returns the IDs (`config_digest`) of images removed because an evicted
+    /// layer was absent from the guest store.
+    pub fn reconcile_guest_layers(&self, guest_store_id: &str, inventory: &[(String, String, u64)]) -> io::Result<Vec<String>> {
+        let report = self.reconcile_guest_layers_report(guest_store_id, inventory)?;
+        let mut ids = Vec::new();
+        for img in report.removed {
+            if !ids.contains(&img.config_digest) {
+                ids.push(img.config_digest);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Detailed variant of [`Store::reconcile_guest_layers`] returning both
+    /// `store_id_changed` status and the full removed `Image` records.
+    pub fn reconcile_guest_layers_report(&self, guest_store_id: &str, inventory: &[(String, String, u64)]) -> io::Result<ReconcileReport> {
+        let norm_id = normalize_store_id(guest_store_id)?;
+        let mut inv_map: std::collections::HashMap<String, (String, u64)> = std::collections::HashMap::with_capacity(inventory.len());
+        for (hex, diff_id, bytes) in inventory {
+            let h = hex.strip_prefix("sha256:").unwrap_or(hex.as_str()).to_ascii_lowercase();
+            if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                inv_map.insert(h, (diff_id.to_ascii_lowercase(), *bytes));
+            }
+        }
+
+        let lock = self.lock_index()?;
+        let images = self.read_locked(&lock)?;
+        let (previous_store_id, had_corrupt_id, from_db) = self.read_guest_store_id_raw(&lock)?;
+        let store_id_changed = had_corrupt_id || previous_store_id.as_deref().is_some_and(|p| p != norm_id);
+        let mut kept = Vec::with_capacity(images.len());
+        let mut removed = Vec::new();
+        let mut modified = false;
+
+        for mut img in images {
+            let config_missing = self.blob_path(&img.config_digest).is_ok_and(|p| surely_absent(&p));
+            if config_missing {
+                removed.push(img);
+                modified = true;
+                continue;
+            }
+            let mut config_diff_ids: Option<Vec<String>> = None;
+            let mut keep_image = true;
+            for (idx, l) in img.layers.iter_mut().enumerate() {
+                let Ok(hex) = digest_hex(&l.digest) else {
+                    keep_image = false;
+                    break;
+                };
+                let hex_lower = hex.to_ascii_lowercase();
+                let host_absent = self.blob_path(&l.digest).is_ok_and(|p| surely_absent(&p));
+                let inv_entry = inv_map.get(&hex_lower);
+
+                match inv_entry {
+                    Some((inv_diff, inv_bytes)) => {
+                        let conflict = inv_diff.is_empty() || l.diff_id.as_deref().is_some_and(|d| d != inv_diff);
+                        if conflict {
+                            if host_absent {
+                                keep_image = false;
+                                break;
+                            }
+                            if clear_unpacked_state(l) {
+                                modified = true;
+                            }
+                        } else if l.diff_id.is_some() {
+                            if (*inv_bytes > 0 && l.unpacked_bytes != Some(*inv_bytes)) || l.unpacked_bytes.is_none() {
+                                l.unpacked_bytes = Some(*inv_bytes);
+                                modified = true;
+                            }
+                        } else if host_absent {
+                            if !inv_diff.is_empty() {
+                                let ids = match &config_diff_ids {
+                                    Some(ids) => ids,
+                                    None => {
+                                        let parsed = self
+                                            .read_config(&img.config_digest)
+                                            .ok()
+                                            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                                            .and_then(|v| {
+                                                crate::diffid::parse_config_diff_ids(&v)
+                                                    .ok()
+                                                    .map(|ids| ids.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                                            })
+                                            .unwrap_or_default();
+                                        config_diff_ids = Some(parsed);
+                                        config_diff_ids.as_ref().expect("set above")
+                                    }
+                                };
+                                if ids.get(idx).map(String::as_str) == Some(inv_diff.as_str()) {
+                                    l.diff_id = Some(inv_diff.clone());
+                                    l.unpacked_bytes = Some(*inv_bytes);
+                                    modified = true;
+                                } else {
+                                    keep_image = false;
+                                    break;
+                                }
+                            } else {
+                                keep_image = false;
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        if host_absent {
+                            keep_image = false;
+                            break;
+                        }
+                        if clear_unpacked_state(l) {
+                            modified = true;
+                        }
+                    }
+                }
+            }
+            if keep_image {
+                kept.push(img);
+            } else {
+                removed.push(img);
+                modified = true;
+            }
+        }
+
+        let update_store_id = !from_db || previous_store_id.as_deref() != Some(&norm_id) || had_corrupt_id;
+        if modified {
+            self.db
+                .write_images_locked(&lock, &kept, update_store_id.then_some(norm_id.as_str()))?;
+            for old in &removed {
+                self.remove_unused_blobs(old, &kept);
+            }
+        } else if update_store_id {
+            self.db.write_guest_store_id_locked(&lock, &norm_id)?;
+        }
+        Ok(ReconcileReport { previous_store_id, store_id_changed, removed })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_simulated_lock_support(&self, sim: crate::imagedb::SimulatedLockSupport) {
+        self.db.set_simulated_lock_support(sim);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_access_mode(&self) -> crate::imagedb::AccessMode {
+        self.db.access_mode()
+    }
+
+    /// Persists `images` into `images.db`. Callers hold the index lock.
+    fn write_index(&self, lock: &crate::imagedb::CrossProcessLock, images: &[Image]) -> io::Result<()> {
+        self.db.write_images_locked(lock, images, None)
+    }
+}
+
+fn clear_unpacked_state(layer: &mut Layer) -> bool {
+    layer.diff_id.take().is_some() | layer.unpacked_bytes.take().is_some()
+}
+
+pub(crate) fn normalize_store_id(id: &str) -> io::Result<String> {
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid guest store_id {id:?}")));
+    }
+    Ok(id.to_ascii_lowercase())
 }
 
 /// Writes a blob to a temporary file, hashing as it goes, and only moves it
@@ -1332,16 +2174,173 @@ fn dropped_text(names: &[String]) -> String {
     if names.is_empty() { String::new() } else { format!("; dropped the images naming it: {}", names.join(", ")) }
 }
 
+fn hex64_lower(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    (lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit())).then_some(lower)
+}
+
+fn parse_layer_tar_cap_bytes(raw: Option<&str>) -> u64 {
+    raw.map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1 << 20))
+        .unwrap_or(DEFAULT_LAYER_TAR_CAP_BYTES)
+}
+
+static LAST_TAR_MTIME_NS: AtomicU64 = AtomicU64::new(0);
+
+fn next_layer_tar_mtime() -> std::time::SystemTime {
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    // Advance by at least 1 us so consecutive creations and hits within one
+    // clock/filesystem tick stay strictly ordered across ext4, APFS, and NTFS.
+    const MIN_STEP_NS: u64 = 1_000;
+    let mut prev = LAST_TAR_MTIME_NS.load(Ordering::Relaxed);
+    loop {
+        let next = now_ns.max(prev.saturating_add(MIN_STEP_NS));
+        match LAST_TAR_MTIME_NS.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return std::time::UNIX_EPOCH + std::time::Duration::from_nanos(next),
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
+fn touch_file_mtime(path: &Path) -> io::Result<()> {
+    let mtime = next_layer_tar_mtime();
+    match File::options().write(true).open(path) {
+        Ok(f) => f.set_modified(mtime),
+        Err(_) => File::open(path)?.set_modified(mtime),
+    }
+}
+
+fn build_keep_hexes(images: &[Image], keep_digests: &[String]) -> std::collections::HashSet<String> {
+    let mut keep: std::collections::HashSet<String> = images
+        .iter()
+        .flat_map(|i| i.referenced_digests())
+        .filter_map(|d| digest_hex(d).ok())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for d in keep_digests {
+        if let Ok(hex) = digest_hex(d) {
+            keep.insert(hex.to_ascii_lowercase());
+        }
+    }
+    keep
+}
+
+fn entry_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    let mut todo = vec![path.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => todo.push(p),
+                Ok(m) => total = total.saturating_add(m.len()),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+static PROCESS_STARTED: OnceLock<std::time::SystemTime> = OnceLock::new();
+/// Clock slack when comparing a same-PID temp file's mtime against this
+/// process's start time (covers coarse kernel timestamps such as Linux
+/// `CLOCK_REALTIME_COARSE` and 1s filesystem timestamp granularity).
+const PID_REUSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn process_started() -> std::time::SystemTime {
+    *PROCESS_STARTED.get_or_init(std::time::SystemTime::now)
+}
+
+/// Extracts the writing process's PID from a store temp filename:
+/// `ingest.<pid>.<n>[.<nanos>]`, `layertar.<hex64>.<pid>.<n>`,
+/// `<hex64>.<pid>.<n>`, `<file>.<pid>.<n>.tmp`, or `scan-<pid>-<hex>`.
+/// Validates the full known format before accepting PID 1 (when the daemon
+/// runs as PID 1 in a container/namespace, #1516); the fallback scan keeps
+/// `*n > 1` so an unrecognised or malformed filename with `1` is never
+/// mistaken for PID 1.
+fn leftover_pid(name: &str) -> Option<u32> {
+    let parse_known_pid = |s: &str| s.parse::<u32>().ok().filter(|n| *n >= 1 && s.len() < 11);
+    let parse_fallback_pid = |s: &str| s.parse::<u32>().ok().filter(|n| *n > 1 && s.len() < 11);
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_hex64 = |s: &str| s.len() == 64 && is_hex(s);
+
+    if let Some(rest) = name.strip_prefix("ingest.") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        if (parts.len() == 2 && is_digits(parts[1])) || (parts.len() == 3 && is_digits(parts[1]) && is_digits(parts[2])) {
+            if let Some(p) = parse_known_pid(parts[0]) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("layertar.") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() == 3 && is_hex64(parts[0]) && is_digits(parts[2]) {
+            if let Some(p) = parse_known_pid(parts[1]) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("scan-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() == 2 && is_hex(parts[1]) {
+            if let Some(p) = parse_known_pid(parts[0]) {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(stem) = name.strip_suffix(".tmp") {
+        // `jsonfile::replace_at` writes `<name>.<pid>.<seq>.tmp`.
+        let mut rev = stem.rsplitn(3, '.');
+        if let (Some(seq), Some(pid), Some(prefix)) = (rev.next(), rev.next(), rev.next())
+            && !prefix.is_empty()
+            && is_digits(seq)
+            && let Some(p) = parse_known_pid(pid)
+        {
+            return Some(p);
+        }
+    }
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() == 3 && is_hex64(parts[0]) && is_digits(parts[2]) {
+        if let Some(p) = parse_known_pid(parts[1]) {
+            return Some(p);
+        }
+    }
+    name.split(['.', '-']).find_map(parse_fallback_pid)
+}
+
 /// Whether a file in `tmp/` (or a `*.tmp` beside the index) is what a write
 /// that never finished left: its name carries the writing process's id
 /// (`<hex>.<pid>.<n>`, `ingest.<pid>.<n>`, `images.json.<pid>.<n>.tmp`,
-/// `scan-<pid>-<hex>`), and that process is gone. A name that carries no id
-/// is gone enough when a day old.
+/// `scan-<pid>-<hex>`), and that process is gone. When the recorded PID
+/// equals this process's own PID (such as PID 1 after a container restart),
+/// a file modified before this process started is treated as a leftover from
+/// an earlier incarnation. A name that carries no id is gone enough when a
+/// day old.
+pub fn is_leftover_tmp(name: &str, path: &Path) -> bool {
+    leftover(name, path)
+}
+
 fn leftover(name: &str, path: &Path) -> bool {
-    let pid = name.split(['.', '-']).find_map(|p| p.parse::<u32>().ok().filter(|n| *n > 1 && p.len() < 11));
-    let old = || fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86_400);
-    match pid {
-        Some(p) if p == std::process::id() => false,
+    leftover_for_pid(name, path, std::process::id(), process_started())
+}
+
+fn leftover_for_pid(name: &str, path: &Path, my_pid: u32, started: std::time::SystemTime) -> bool {
+    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let old = || mtime.and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86_400);
+    match leftover_pid(name) {
+        Some(p) if p == my_pid => {
+            let from_prior_run = mtime.is_some_and(|t| started.checked_sub(PID_REUSE_GRACE).is_some_and(|cutoff| t < cutoff));
+            from_prior_run || old()
+        }
         Some(p) => !crate::proc::alive(p),
         None => old(),
     }
@@ -1418,7 +2417,7 @@ mod tests {
             digest: "sha256:manifest".into(),
             index_digest: None,
             config_digest: format!("sha256:{}", "3".repeat(64)),
-            layers: vec![Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            layers: vec![Layer::new(layer.clone(), size, "application/vnd.oci.image.layer.v1.tar".into())],
             size,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -1454,7 +2453,7 @@ mod tests {
             digest: "sha256:manifest".into(),
             index_digest: None,
             config_digest: path.clone(),
-            layers: vec![Layer { digest: path, size: 12, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            layers: vec![Layer::new(path, 12, "application/vnd.oci.image.layer.v1.tar".into())],
             size: 12,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -1613,10 +2612,8 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path())
             .filter(|p| {
-                p.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("images.json.corrupt-")
+                let n = p.file_name().unwrap().to_string_lossy();
+                n.starts_with("images.json.corrupt-") || n.starts_with("images.db.corrupt-")
             })
             .collect()
     }
@@ -1625,27 +2622,29 @@ mod tests {
     fn a_shorter_rewrite_over_a_longer_index_is_recovered() {
         let root = scratch("interleaved");
         let _ = fs::remove_dir_all(&root);
-        let store = Store::open(&root).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let all: Vec<String> = (0..8).map(|i| format!("app{i}:latest")).collect();
-        for n in &all {
-            store.put_image(named(n)).unwrap();
-        }
-        // What two interleaved writers left: a shorter document written over
-        // the longer one in place, without truncating, so the old tail is still there.
+        let imgs: Vec<Image> = all.iter().map(|n| named(n)).collect();
+        // What two interleaved writers left on a legacy images.json: a shorter
+        // document written over the longer one in place, without truncating,
+        // so the old tail is still there.
         let path = root.join("images.json");
-        let long = fs::read(&path).unwrap();
-        let shorter = serde_json::to_vec_pretty(&store.images().unwrap()[..7]).unwrap();
+        let long = serde_json::to_vec_pretty(&imgs).unwrap();
+        let shorter = serde_json::to_vec_pretty(&imgs[..7]).unwrap();
         let mut torn = long.clone();
         torn[..shorter.len()].copy_from_slice(&shorter);
         assert!(torn.len() > shorter.len() && serde_json::from_slice::<Vec<Image>>(&torn).is_err());
         fs::write(&path, &torn).unwrap();
 
-        // The index reads again, with what its first document held, and the damaged file is kept.
+        let store = Store::open(&root).unwrap();
+        // The index migrates what its first document held into images.db, keeps
+        // a corrupt backup copy, and leaves legacy images.json untouched.
         assert_eq!(names(&store), all[..7]);
         let aside = corrupt_files(&root);
         assert_eq!(aside.len(), 1);
         assert_eq!(fs::read(&aside[0]).unwrap(), torn);
-        assert!(serde_json::from_slice::<Vec<Image>>(&fs::read(&path).unwrap()).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), torn, "legacy images.json must stay untouched");
+        assert!(root.join("images.db").is_file());
         // And it takes new images as before.
         store.put_image(named("after:1")).unwrap();
         assert_eq!(names(&store).len(), 8);
@@ -1657,14 +2656,13 @@ mod tests {
     fn a_truncated_index_keeps_its_complete_records() {
         let root = scratch("truncated");
         let _ = fs::remove_dir_all(&root);
-        let store = Store::open(&root).unwrap();
-        for n in ["a:1", "b:1", "c:1"] {
-            store.put_image(named(n)).unwrap();
-        }
+        fs::create_dir_all(&root).unwrap();
+        let imgs: Vec<Image> = ["a:1", "b:1", "c:1"].into_iter().map(named).collect();
+        let bytes = serde_json::to_vec_pretty(&imgs).unwrap();
         let path = root.join("images.json");
-        let bytes = fs::read(&path).unwrap();
-        assert_eq!(store.index_damage().unwrap(), None, "no copy, no damage");
         fs::write(&path, &bytes[..bytes.len() - 40]).unwrap();
+
+        let store = Store::open(&root).unwrap();
         // The image cut off is named while the copy is kept (#440), the
         // first time the index is read too, and is no longer missing once it
         // is back in the list.
@@ -1708,8 +2706,8 @@ mod tests {
         assert_eq!(corrupt_files(&root).len(), 1);
         store.put_image(named("alpine:3.20")).unwrap();
         assert_eq!(names(&store), ["alpine:3.20"]);
-        // A change that finds the damage first repairs it too.
-        fs::write(root.join("images.json"), b"[{").unwrap();
+        // A corrupted images.db is copied aside and repaired before writing too.
+        fs::write(root.join("images.db"), b"[{").unwrap();
         store.put_image(named("b:1")).unwrap();
         assert_eq!(names(&store), ["b:1"]);
         assert_eq!(corrupt_files(&root).len(), 2);
@@ -1741,16 +2739,17 @@ mod tests {
         for w in writers {
             w.join().unwrap();
         }
-        let bytes = fs::read(root.join("images.json")).unwrap();
-        let images: Vec<Image> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(bytes, serde_json::to_vec_pretty(&images).unwrap());
+        let store = Store::open(&root).unwrap();
+        let images = store.images().unwrap();
         // Per writer: 10 added; at i = 0, 3, 6, 9 one is removed (img:0, 2, 5, 8).
         assert_eq!(images.len(), 16 * (10 - 4));
+        assert!(root.join("images.db").is_file());
+        assert!(!root.join("images.json").exists(), "fresh store must not create images.json");
         assert!(corrupt_files(&root).is_empty());
         let stray: Vec<_> = fs::read_dir(&root)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".tmp"))
+            .filter(|n| n.ends_with(".tmp") || n.ends_with(".init"))
             .collect();
         assert!(stray.is_empty(), "{stray:?}");
         fs::remove_dir_all(&root).unwrap();
@@ -1819,7 +2818,7 @@ mod tests {
             w.write_all(bytes).unwrap();
             w.finish().unwrap()
         };
-        let layer = |(digest, size): &(String, u64)| Layer { digest: digest.clone(), size: *size, media_type: "application/vnd.oci.image.layer.v1.tar".into() };
+        let layer = |(digest, size): &(String, u64)| Layer::new(digest.clone(), *size, "application/vnd.oci.image.layer.v1.tar".into());
         let (shared, old_layer, new_layer) = (put(b"base layer"), put(b"layer of the first build"), put(b"layer of the second build"));
         let (old_cfg, new_cfg) = (put(b"{\"created\":\"first\"}"), put(b"{\"created\":\"second\"}"));
         let (old_man, old_idx) = (put(b"{\"schemaVersion\":2,\"first\":true}"), put(b"{\"schemaVersion\":2,\"manifests\":[]}"));
@@ -1864,6 +2863,60 @@ mod tests {
         assert!(!has(&held_cfg), "unpinned old config went");
         drop(pin);
         assert_eq!(store.images().unwrap().iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["app:latest", "app:v1", "held:1"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Issue #1589: when `put_image` replaces a tag whose old image is still
+    /// retained (for example by an existing container), the old image is kept
+    /// as an untagged `sha256:...` record with its config and layers intact,
+    /// while its old manifest/index blobs are freed and re-tagging the same
+    /// image later supersedes the untagged placeholder.
+    #[test]
+    fn put_image_preserves_retained_replaced_image_as_untagged() {
+        let root = scratch("retain-replaced-1589");
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let put = |bytes: &[u8]| {
+            let mut w = store.ingest().unwrap();
+            w.write_all(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let layer = |(digest, size): &(String, u64)| Layer::new(digest.clone(), *size, "application/vnd.oci.image.layer.v1.tar".into());
+        let (old_layer, new_layer) = (put(b"old-layer"), put(b"new-layer"));
+        let (old_cfg, new_cfg) = (put(b"{\"created\":\"old\"}"), put(b"{\"created\":\"new\"}"));
+        let (old_man, old_idx) = (put(b"{\"manifest\":\"old\"}"), put(b"{\"index\":\"old\"}"));
+        let img = |name: &str, cfg: &(String, u64), manifest: Option<&(String, u64)>, index: Option<&(String, u64)>, layers: &[&(String, u64)]| Image {
+            name: name.into(),
+            digest: manifest.map_or_else(|| cfg.0.clone(), |m| m.0.clone()),
+            index_digest: index.map(|i| i.0.clone()),
+            config_digest: cfg.0.clone(),
+            layers: layers.iter().map(|l| layer(l)).collect(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: RunConfig::default(),
+            mirror: None,
+        };
+        let has = |(digest, size): &(String, u64)| store.has_blob(digest, *size);
+
+        let retained_cfg = old_cfg.0.clone();
+        store.set_image_retainer(std::sync::Arc::new(move |i: &Image| i.config_digest == retained_cfg));
+
+        store.put_image(img("busybox:1.37", &old_cfg, Some(&old_man), Some(&old_idx), &[&old_layer])).unwrap();
+        store.put_image(img("busybox:1.37", &new_cfg, None, None, &[&new_layer])).unwrap();
+
+        let kept = store.find(&old_cfg.0).unwrap().expect("retained image must remain as untagged record");
+        assert_eq!(kept.name, old_cfg.0);
+        assert_eq!(kept.digest, old_cfg.0);
+        assert_eq!(kept.index_digest, None);
+        assert!(kept.repo_digest().is_none());
+        assert!(has(&old_cfg) && has(&old_layer), "retained config and layer must stay");
+        assert!(!has(&old_man) && !has(&old_idx), "dropped tag's manifest/index blobs should be freed");
+
+        let names: Vec<String> = store.images().unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["busybox:1.37".to_owned(), old_cfg.0]);
+
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1913,7 +2966,7 @@ mod tests {
             digest: cfg_digest.into(),
             index_digest: None,
             config_digest: cfg_digest.into(),
-            layers: vec![Layer { digest: layer_digest.into(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar".into() }],
+            layers: vec![Layer::new(layer_digest.into(), layer_size, "application/vnd.oci.image.layer.v1.tar".into())],
             size: layer_size,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -2034,7 +3087,7 @@ mod integ_tests {
             digest: format!("sha256:{}", "1".repeat(64)),
             index_digest: None,
             config_digest: config,
-            layers: layers.iter().map(|(d, s)| Layer { digest: d.clone(), size: *s, media_type: "application/vnd.oci.image.layer.v1.tar".into() }).collect(),
+            layers: layers.iter().map(|(d, s)| Layer::new(d.clone(), *s, "application/vnd.oci.image.layer.v1.tar".into())).collect(),
             size: 0,
             platform: "linux/amd64".into(),
             created: String::new(),
@@ -2259,6 +3312,7 @@ mod integ_tests {
     /// A blob whose stat fails for any reason but "not there" keeps its
     /// image and its unpacked tar: a link that loops is one such error
     /// that stops root too.
+    #[cfg(unix)]
     #[test]
     fn start_up_keeps_an_image_whose_blob_cannot_be_looked_at() {
         let (root, store) = fresh("statloop");
@@ -2279,6 +3333,7 @@ mod integ_tests {
 
     /// A blob folder the engine may not read (permissions) drops nothing.
     /// Root reads through any mode, so as root this cannot be shown.
+    #[cfg(unix)]
     #[test]
     fn start_up_keeps_images_when_the_blob_folder_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
@@ -2305,6 +3360,7 @@ mod integ_tests {
 
     /// A leftover of a process that is gone is found on every host, also
     /// where there is no /proc.
+    #[cfg(unix)]
     #[test]
     fn a_leftover_of_a_live_process_is_kept() {
         let (root, _store) = fresh("liveleft");
@@ -2365,9 +3421,494 @@ mod integ_tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn prune_unreferenced_blobs_sweeps_orphans_keeps_referenced_pinned_and_skips_damaged_index() {
+        let (root, store) = fresh("prune-blobs");
+        let kept = put_blob(&store, b"referenced-image-blob");
+        store.put_image(image(&store, "app:1", std::slice::from_ref(&kept))).unwrap();
+
+        let step_cached = put_blob(&store, b"step-cache-layer-blob");
+        let still_needed_blob = put_blob(&store, b"live-container-or-handoff-blob");
+        let pinned_live = put_blob(&store, b"in-flight-pinned-blob");
+        let _pin = store.pin(&pinned_live.0);
+
+        let orphan1 = put_blob(&store, b"orphaned-pull-blob-1");
+        let orphan2 = put_blob(&store, b"orphaned-pull-blob-2");
+        store.stamp(digest_hex(&orphan1.0).unwrap(), &store.blob_path(&orphan1.0).unwrap(), Some(orphan1.0.clone()));
+        // Cached unpacked tar of orphan1 is freed and counted in reclaimed bytes.
+        let (tar_path, tar_pin) = store
+            .layer_tar(&orphan1.0, &sha256_digest(b"unpacked-orphan1"), &mut |w| w.write_all(b"unpacked-orphan1"))
+            .unwrap();
+        let tar_sz = fs::metadata(&tar_path).unwrap().len();
+        drop(tar_pin);
+
+        // Dead-PID leftover temp files are swept while live-PID temp files stay untouched.
+        let dead_tmp = root.join("tmp").join("ingest.999999999.0");
+        fs::write(&dead_tmp, b"aborted-ingest").unwrap();
+        let mut live_ingest = store.ingest().unwrap();
+        live_ingest.write_all(b"active-ingest").unwrap();
+
+        let (count, reclaimed) = store
+            .prune_unreferenced_blobs_with(std::slice::from_ref(&step_cached.0), &|d| d == still_needed_blob.0)
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(reclaimed, orphan1.1 + orphan2.1 + tar_sz + 14);
+        assert!(!dead_tmp.exists(), "dead-PID tmp file swept");
+        assert!(store.has_blob(&kept.0, kept.1));
+        assert!(store.has_blob(&step_cached.0, step_cached.1));
+        assert!(store.has_blob(&still_needed_blob.0, still_needed_blob.1));
+        assert!(store.has_blob(&pinned_live.0, pinned_live.1));
+        assert!(!store.has_blob(&orphan1.0, orphan1.1));
+        assert!(!store.has_blob(&orphan2.0, orphan2.1));
+        assert!(!tar_path.exists());
+        assert!(store.known_diff_id(&orphan1.0).is_none());
+        let (live_blob, live_blob_sz) = live_ingest.finish().unwrap();
+
+        // Orphaned unpacked layer tar whose blob is already gone gets swept too.
+        let orphan_tar_only = sha256_digest(b"tar-only-layer");
+        let (orphan_tar_path, orphan_tar_pin) = store
+            .layer_tar(&orphan_tar_only, &sha256_digest(b"tar-only-payload"), &mut |w| w.write_all(b"tar-only-payload"))
+            .unwrap();
+        let orphan_tar_sz = fs::metadata(&orphan_tar_path).unwrap().len();
+        drop(orphan_tar_pin);
+        assert!(orphan_tar_path.exists());
+
+        // Dropping pins, image, and step-cache hold sweeps all four remaining blobs + orphan tar.
+        drop(_pin);
+        store.remove_image("app:1").unwrap();
+        let (count2, reclaimed2) = store.prune_unreferenced_blobs(&[]).unwrap();
+        assert_eq!(count2, 4);
+        assert_eq!(
+            reclaimed2,
+            step_cached.1 + pinned_live.1 + still_needed_blob.1 + live_blob_sz + orphan_tar_sz
+        );
+        assert!(!store.has_blob(&live_blob, live_blob_sz));
+        assert_eq!(fs::read_dir(root.join("blobs/sha256")).unwrap().count(), 0);
+        assert!(!orphan_tar_path.exists());
+        assert!(!store.has_prune_candidates(&[]).unwrap());
+
+        // Corrupt images.json recovers without deadlocking on INDEX_LOCK and skips deletion.
+        let survivor = put_blob(&store, b"keep-while-damaged");
+        fs::write(root.join("images.json"), b"{not valid json").unwrap();
+        assert_eq!(store.prune_unreferenced_blobs(&[]).unwrap(), (0, 0));
+        assert!(store.has_blob(&survivor.0, survivor.1));
+        assert!(!store.has_prune_candidates(&[]).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn leftover_keeps_live_temp_files_when_daemon_is_pid_1() {
+        let (root, _store) = fresh("leftover-pid1");
+        let started_now = std::time::SystemTime::now();
+        let hex64 = "a".repeat(64);
+        let pid1_live = [
+            "ingest.1.0".to_owned(),
+            "ingest.1.1".to_owned(),
+            "ingest.1.42".to_owned(),
+            "ingest.1.42.01234567".to_owned(),
+            format!("layertar.{hex64}.1.42"),
+            format!("{hex64}.1.42"),
+            "images.json.1.42.tmp".to_owned(),
+            "scan-1-abcdef".to_owned(),
+        ];
+        for name in &pid1_live {
+            let path = root.join("tmp").join(name);
+            fs::write(&path, b"in-flight").unwrap();
+            assert_eq!(leftover_pid(name), Some(1), "expected PID 1 for {name}");
+            assert!(
+                !leftover_for_pid(name, &path, 1, started_now),
+                "PID 1 daemon must never treat its own temp file {name} as leftover (#1516)"
+            );
+            // A file left behind by an earlier crashed PID 1 daemon (mtime older
+            // than this incarnation's start time) MUST still be swept.
+            let later_start = started_now + std::time::Duration::from_secs(60);
+            assert!(
+                leftover_for_pid(name, &path, 1, later_start),
+                "prior PID 1 daemon's leftover {name} must be swept after restart"
+            );
+        }
+        // Fallback and malformed names must not treat `1` as PID 1.
+        assert_eq!(leftover_pid("custom.1.blob"), None);
+        assert_eq!(leftover_pid("custom-1-blob"), None);
+        assert_eq!(leftover_pid("ingest.1"), None);
+        assert_eq!(leftover_pid("custom.1.blob.tmp"), None);
+        assert_eq!(leftover_pid(&format!("{hex64}.1")), None);
+        assert_eq!(leftover_pid("scan-1-nothex!"), None);
+
+        let dead = root.join("tmp").join("ingest.999999999.2");
+        fs::write(&dead, b"aborted").unwrap();
+        assert_eq!(leftover_pid("ingest.999999999.2"), Some(999_999_999));
+        assert!(leftover_for_pid("ingest.999999999.2", &dead, 1, started_now), "dead PID temp file must still be swept");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layer_tar_lru_eviction_keeps_newest_and_pinned_and_regenerates_evicted() {
+        let (root, store) = fresh("layer-tar-lru");
+        let p1 = vec![b'1'; 16_384];
+        let p2 = vec![b'2'; 16_384];
+        let p3 = vec![b'3'; 16_384];
+        let d1 = sha256_digest(&p1);
+        let d2 = sha256_digest(&p2);
+        let d3 = sha256_digest(&p3);
+        let b1 = put_blob(&store, b"compressed-1");
+        let b2 = put_blob(&store, b"compressed-2");
+        let b3 = put_blob(&store, b"compressed-3");
+
+        let make = |blob: &(String, u64), payload: &[u8], diff: &str| {
+            let bytes = payload.to_vec();
+            store.layer_tar(&blob.0, diff, &mut |w| w.write_all(&bytes)).unwrap()
+        };
+
+        let (path1, pin1) = make(&b1, &p1, &d1);
+        let sz1 = fs::metadata(&path1).unwrap().len();
+        drop(pin1);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let (path2, pin2) = make(&b2, &p2, &d2);
+        let sz2 = fs::metadata(&path2).unwrap().len();
+        drop(pin2);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let (path3, pin3) = make(&b3, &p3, &d3);
+        assert!(fs::metadata(&path3).unwrap().len() > 0);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        // Cache hit on b1 refreshes its mtime and tar_stamps entry without re-hashing or re-unpacking.
+        let (_, hit_pin) = make(&b1, &p1, &d1);
+        drop(hit_pin);
+        let (_, hit_pin2) = make(&b1, &p1, &d1);
+        drop(hit_pin2);
+        assert_eq!(store.layer_tars_made(), 3);
+        assert_eq!(store.blobs_hashed(), 0, "mtime refresh must keep tar_stamps valid");
+        let m1 = fs::metadata(&path1).unwrap().modified().unwrap();
+        let m2 = fs::metadata(&path2).unwrap().modified().unwrap();
+        assert!(m1 > m2, "cache hit must advance b1 mtime past b2");
+
+        // Stray non-tar files in layer-tars/ (stamps and temp files) must stay untouched.
+        let stamp_tmp = root.join(LAYER_TARS).join("stamps.999.0.tmp");
+        fs::write(&stamp_tmp, b"tmp").unwrap();
+
+        // Cap fits 1 unpinned tar (sz1): b2 (oldest unpinned) is evicted; b1 (warmed) and b3 (pinned) stay.
+        let (evicted, freed) = store.evict_layer_tars(sz1);
+        assert_eq!((evicted, freed), (1, sz2));
+        assert!(!path2.exists(), "oldest unpinned tar must be evicted");
+        assert_eq!(store.layer_tar_size(&b2.0), 0);
+        assert!(path1.exists(), "recently hit unpinned tar must stay warm");
+        assert!(path3.exists(), "pinned tar must never be evicted");
+        assert!(stamp_tmp.exists());
+
+        // Evicted tar b2 is transparently regenerated with exact diff_id verification on next request.
+        let bad_diff = sha256_digest(b"wrong-diff-id");
+        assert!(
+            store
+                .layer_tar(&b2.0, &bad_diff, &mut |w| w.write_all(&p2))
+                .is_err()
+        );
+        assert!(!path2.exists());
+
+        let (regen_path, regen_pin) = make(&b2, &p2, &d2);
+        assert_eq!(regen_path, path2);
+        assert_eq!(fs::read(&regen_path).unwrap(), p2);
+        assert_eq!(store.layer_tars_made(), 4);
+
+        // Creating a new tar past the per-store cap auto-evicts the oldest unpinned tar (b3,
+        // created before b1 was warmed and before b2 was regenerated) while keeping pinned b4.
+        drop(pin3);
+        drop(regen_pin);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let p4 = vec![b'4'; 16_384];
+        let d4 = sha256_digest(&p4);
+        let b4 = put_blob(&store, b"compressed-4");
+        store.set_layer_tar_cap_bytes(sz1 + sz2);
+        let (path4, pin4) = make(&b4, &p4, &d4);
+        assert!(path4.exists());
+        assert!(!path3.exists(), "b3 (oldest unpinned) must be auto-evicted once total exceeds cap");
+        assert!(path1.exists() && path2.exists(), "warmed b1 and regenerated b2 stay within cap");
+        drop(pin4);
+
+        assert_eq!(DEFAULT_LAYER_TAR_CAP_BYTES, 1 << 30);
+        assert_eq!(parse_layer_tar_cap_bytes(None), DEFAULT_LAYER_TAR_CAP_BYTES);
+        assert_eq!(parse_layer_tar_cap_bytes(Some("0")), 0);
+        assert_eq!(parse_layer_tar_cap_bytes(Some(" 256 ")), 256 << 20);
+        assert_eq!(parse_layer_tar_cap_bytes(Some("not-a-number")), DEFAULT_LAYER_TAR_CAP_BYTES);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layer_tar_cap_zero_evicts_all_unpinned_while_sparing_pinned() {
+        let (root, store) = fresh("layer-tar-zero");
+        let p1 = vec![b'a'; 8192];
+        let p2 = vec![b'b'; 8192];
+        let p3 = vec![b'c'; 8192];
+        let (d1, d2, d3) = (sha256_digest(&p1), sha256_digest(&p2), sha256_digest(&p3));
+        let b1 = put_blob(&store, b"blob-a");
+        let b2 = put_blob(&store, b"blob-b");
+        let b3 = put_blob(&store, b"blob-c");
+
+        let (path1, pin1) = store.layer_tar(&b1.0, &d1, &mut |w| w.write_all(&p1)).unwrap();
+        let (path2, pin2) = store.layer_tar(&b2.0, &d2, &mut |w| w.write_all(&p2)).unwrap();
+        let (path3, pin3) = store.layer_tar(&b3.0, &d3, &mut |w| w.write_all(&p3)).unwrap();
+        let sz1 = fs::metadata(&path1).unwrap().len();
+        let sz2 = fs::metadata(&path2).unwrap().len();
+        let sz3 = fs::metadata(&path3).unwrap().len();
+        drop(pin2);
+        drop(pin3);
+
+        // With pin1 held, cap_bytes = 0 evicts only b2 and b3 while sparing b1.
+        let (evicted, freed) = store.evict_layer_tars(0);
+        assert_eq!((evicted, freed), (2, sz2 + sz3));
+        assert!(path1.exists(), "pinned tar must survive cap_bytes = 0");
+        assert!(!path2.exists() && !path3.exists());
+        assert_eq!(store.layer_tar_size(&b1.0), sz1);
+        assert_eq!(store.layer_tars_total_bytes(), sz1);
+
+        // Once pin1 is dropped, cap_bytes = 0 evicts the last tar as well.
+        drop(pin1);
+        assert_eq!(store.evict_layer_tars(0), (1, sz1));
+        assert!(!path1.exists());
+        assert_eq!(store.layer_tars_total_bytes(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_layer_tar_and_eviction_never_drops_pinned_tars() {
+        let (root, store) = fresh("layer-tar-race");
+        let payload = vec![b'r'; 16_384];
+        let diff = sha256_digest(&payload);
+        let blob = put_blob(&store, b"race-blob");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let _ = store.evict_layer_tars(0);
+                }
+            });
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..40 {
+                        let (path, pin) = store.layer_tar(&blob.0, &diff, &mut |w| w.write_all(&payload)).unwrap();
+                        assert_eq!(fs::read(&path).expect("pinned layer tar vanished"), payload);
+                        drop(pin);
+                    }
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            stop.store(true, Ordering::Release);
+        });
+        assert!(store.evict_layer_tars(0).0 <= 1);
+        assert_eq!(store.layer_tars_total_bytes(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layer_tar_zero_sleep_evicts_hit_before_newly_created_on_coarse_tick() {
+        let (root, store) = fresh("layer-tar-zero-sleep");
+        let payload_len = 8192;
+        for round in 0..20u8 {
+            let p1 = vec![round.wrapping_mul(2).wrapping_add(1); payload_len];
+            let p2 = vec![round.wrapping_mul(2).wrapping_add(2); payload_len];
+            let d1 = sha256_digest(&p1);
+            let d2 = sha256_digest(&p2);
+            let b1 = put_blob(&store, format!("blob-1-{round}").as_bytes());
+            let b2 = put_blob(&store, format!("blob-2-{round}").as_bytes());
+
+            // Create b1, hit b1 (cache hit updates mtime), then immediately create b2 with zero sleep.
+            let (path1, pin1) = store.layer_tar(&b1.0, &d1, &mut |w| w.write_all(&p1)).unwrap();
+            let sz1 = fs::metadata(&path1).unwrap().len();
+            let (_, hit_pin1) = store.layer_tar(&b1.0, &d1, &mut |w| w.write_all(&p1)).unwrap();
+            drop((pin1, hit_pin1));
+
+            let (path2, pin2) = store.layer_tar(&b2.0, &d2, &mut |w| w.write_all(&p2)).unwrap();
+            let sz2 = fs::metadata(&path2).unwrap().len();
+            drop(pin2);
+
+            let m1 = fs::metadata(&path1).unwrap().modified().unwrap();
+            let m2 = fs::metadata(&path2).unwrap().modified().unwrap();
+            assert!(
+                m2 > m1,
+                "round {round}: newly created b2 must have newer mtime than prior hit b1 ({m2:?} <= {m1:?})"
+            );
+
+            // Cap fits one tar: older hit b1 must be evicted while newly created b2 stays.
+            assert_eq!(store.evict_layer_tars(sz2), (1, sz1), "round {round}");
+            assert!(!path1.exists(), "round {round}: older hit b1 must be evicted");
+            assert!(path2.exists(), "round {round}: newly created b2 must stay");
+
+            assert_eq!(store.evict_layer_tars(0), (1, sz2));
+        }
+        assert_eq!(store.blobs_hashed(), 0, "all stamps remain valid across monotonic touch updates");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn single_copy_check_eviction_and_reconciliation_invariants() {
+        let (root, store) = fresh("single-copy");
+        let l_evicted = put_blob(&store, b"layer-evicted-bytes");
+        let l_asleep = put_blob(&store, b"layer-asleep-bytes");
+        let l_missing = put_blob(&store, b"layer-missing-bytes");
+        let d_evicted = sha256_digest(b"tar-evicted");
+        let d_asleep = sha256_digest(b"tar-asleep");
+        let d_missing = sha256_digest(b"tar-missing");
+
+        // 1. Put images whose configs stay on disk.
+        let make_img = |name: &str, l: &(String, u64), diff_id: &str| {
+            let mut img = image(&store, name, std::slice::from_ref(l));
+            let cfg_bytes = format!(r#"{{"rootfs":{{"type":"layers","diff_ids":["{diff_id}"]}}}}"#).into_bytes();
+            let cfg = put_blob(&store, &cfg_bytes);
+            img.config_digest = cfg.0.clone();
+            img.digest = cfg.0;
+            img
+        };
+        let img_evicted = make_img("evicted:1", &l_evicted, &d_evicted);
+        let img_asleep = make_img("asleep:1", &l_asleep, &d_asleep);
+        let img_missing = make_img("missing:1", &l_missing, &d_missing);
+        let d_nocfg = sha256_digest(b"tar-nocfg");
+        let cfg_dropped_img = make_img("no-cfg:1", &l_asleep, &d_nocfg);
+        for im in [&img_evicted, &img_asleep, &img_missing, &cfg_dropped_img] {
+            store.put_image(im.clone()).unwrap();
+        }
+
+        // Mark only `l_evicted` unpacked, then try evicting while pinned vs unpinned.
+        store
+            .mark_layers_unpacked(&[(l_evicted.0.clone(), d_evicted.clone(), 4096)])
+            .unwrap();
+        let (tar_path, tar_pin) = store
+            .layer_tar(&l_evicted.0, &d_evicted, &mut |w| w.write_all(b"tar-evicted"))
+            .unwrap();
+        let blob_pin = store.pin(&l_evicted.0);
+        assert_eq!(store.evict_unpacked_blob(&l_evicted.0), 0, "pinned blob must be spared");
+        assert!(store.blob_path(&l_evicted.0).unwrap().is_file());
+        assert!(tar_path.is_file());
+        drop(blob_pin);
+        drop(tar_pin);
+
+        let freed = store.evict_unpacked_blob(&l_evicted.0);
+        assert!(freed >= l_evicted.1);
+        assert!(!store.blob_path(&l_evicted.0).unwrap().exists());
+        assert!(!tar_path.exists());
+
+        // Delete `l_missing` (diff_id is None) and `cfg_dropped_img`'s config blob.
+        fs::remove_file(store.blob_path(&l_missing.0).unwrap()).unwrap();
+        fs::remove_file(store.blob_path(&cfg_dropped_img.config_digest).unwrap()).unwrap();
+
+        // Store::check() keeps `evicted:1` (`diff_id.is_some()`), keeps `asleep:1`
+        // (host blob present), and drops `missing:1` and `no-cfg:1`.
+        store.check().unwrap();
+        let mut left = names(&store);
+        left.sort();
+        assert_eq!(left, ["asleep:1", "evicted:1"]);
+
+        // Reconcile on matching store_id when guest inventory still has `l_evicted`: keeps both.
+        let store_id_1 = "0123456789abcdef0123456789abcdef";
+        let inv_evicted = vec![(digest_hex(&l_evicted.0).unwrap().to_owned(), d_evicted.clone(), 8192)];
+        assert!(store.reconcile_guest_layers(store_id_1, &inv_evicted).unwrap().is_empty());
+        assert_eq!(store.guest_store_id().unwrap().as_deref(), Some(store_id_1));
+        let updated_evicted = store.find("evicted:1").unwrap().unwrap();
+        assert_eq!(updated_evicted.layers[0].unpacked_bytes, Some(8192));
+
+        // Simulate data.img swap/wipe (different store_id + empty inventory):
+        // drops `evicted:1` (unrecoverable) while retaining `asleep:1` (blob still in blobs/sha256/),
+        // and clears any stale `diff_id` / `unpacked_bytes` if `asleep:1` had them marked before wipe.
+        store
+            .mark_layers_unpacked(&[(l_asleep.0.clone(), d_asleep.clone(), 2048)])
+            .unwrap();
+        let store_id_2 = "fedcba9876543210fedcba9876543210";
+        let report = store.reconcile_guest_layers_report(store_id_2, &[]).unwrap();
+        assert!(report.store_id_changed);
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.removed[0].name, "evicted:1");
+        assert_eq!(store.guest_store_id().unwrap().as_deref(), Some(store_id_2));
+        let survivor = store.find("asleep:1").unwrap().unwrap();
+        assert!(store.has_blob(&l_asleep.0, l_asleep.1));
+        assert_eq!(survivor.layers[0].diff_id, None, "stale diff_id cleared when store-id changed");
+        assert_eq!(survivor.layers[0].unpacked_bytes, None);
+
+        // Empty `inv_diff` with `l.diff_id.is_some()` clears stale state when host
+        // blob is present and drops the image when the host blob is absent.
+        store
+            .mark_layers_unpacked(&[(l_asleep.0.clone(), d_asleep.clone(), 2048)])
+            .unwrap();
+        let inv_empty_asleep = vec![(digest_hex(&l_asleep.0).unwrap().to_owned(), String::new(), 2048)];
+        let rep_empty_host_ok = store.reconcile_guest_layers_report(store_id_2, &inv_empty_asleep).unwrap();
+        assert!(rep_empty_host_ok.removed.is_empty());
+        let cleared = store.find("asleep:1").unwrap().unwrap();
+        assert_eq!(cleared.layers[0].diff_id, None);
+        assert_eq!(cleared.layers[0].unpacked_bytes, None);
+
+        store
+            .mark_layers_unpacked(&[(l_asleep.0.clone(), d_asleep.clone(), 2048)])
+            .unwrap();
+        fs::remove_file(store.blob_path(&l_asleep.0).unwrap()).unwrap();
+        let rep_empty_host_gone = store.reconcile_guest_layers_report(store_id_2, &inv_empty_asleep).unwrap();
+        assert_eq!(rep_empty_host_gone.removed.len(), 1);
+        assert_eq!(rep_empty_host_gone.removed[0].name, "asleep:1");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_local_load_prevents_shared_blob_eviction() {
+        use std::sync::{Arc, Barrier};
+
+        for iter in 0..32 {
+            let (root, store) = fresh(&format!("concurrent-shared-local-{iter}"));
+            let store = Arc::new(store);
+            let shared_blob = put_blob(&store, b"shared layer bytes for pull and local load");
+
+            // Record a pulled image that references the shared blob with a registry source.
+            let mut pulled = image(&store, "registry.example/app:1", &[shared_blob.clone()]);
+            pulled.digest = sha256_digest(b"manifest-digest-pulled");
+            pulled.layers[0].source = Some("registry.example/app".into());
+            store.put_image(pulled).unwrap();
+
+            // Local load holds a pin until after its image is published to images.json.
+            let local_pin = store.pin(&shared_blob.0);
+            let mut local = image(&store, "local-loaded:1", &[shared_blob.clone()]);
+            local.digest = local.config_digest.clone();
+            local.layers[0].source = None;
+
+            let barrier = Arc::new(Barrier::new(3));
+            let s_evict1 = Arc::clone(&store);
+            let b_evict1 = Arc::clone(&barrier);
+            let d1 = shared_blob.0.clone();
+            let t_evict1 = std::thread::spawn(move || {
+                b_evict1.wait();
+                for _ in 0..16 {
+                    s_evict1.evict_refetchable_blob(&d1);
+                }
+            });
+
+            let s_evict2 = Arc::clone(&store);
+            let b_evict2 = Arc::clone(&barrier);
+            let d2 = shared_blob.0.clone();
+            let t_evict2 = std::thread::spawn(move || {
+                b_evict2.wait();
+                for _ in 0..16 {
+                    s_evict2.evict_pulled_blob(&d2);
+                }
+            });
+
+            barrier.wait();
+            store.put_image(local).unwrap();
+            drop(local_pin);
+
+            t_evict1.join().unwrap();
+            t_evict2.join().unwrap();
+
+            assert!(
+                store.blob_path(&shared_blob.0).unwrap().exists(),
+                "iter {iter}: shared blob was evicted despite concurrent local image publish"
+            );
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// The kill tests run the write in a child process (this test binary
     /// again, one test selected) that dies at the kill point.
-    #[cfg(feature = "fault-inject")]
+    #[cfg(all(feature = "fault-inject", unix))]
     mod kill_points {
         use super::*;
         use std::process::Command;

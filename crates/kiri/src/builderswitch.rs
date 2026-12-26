@@ -85,9 +85,9 @@ pub fn parse(args: &[String]) -> Option<Cmd> {
 
 pub const HELP: &str = "\
 usage: piri builder [status]
-       kiri builder use forge|buildkit
-       kiri builder check
-       kiri builder update [-y|--yes]
+       piri builder use forge|buildkit
+       piri builder check
+       piri builder update [-y|--yes]
 
 Which builder kiri build uses: Forge, Piri's own build engine, or BuildKit.
 
@@ -113,8 +113,8 @@ kiri builder use NAME (a buildx builder).
 
 pub const FORGE_HELP: &str = "\
 usage: piri forge [build] [OPTIONS] CONTEXT
-       kiri forge check | update [-y|--yes]
-       kiri forge images | rmi | du | prune | version
+       piri forge check | update [-y|--yes]
+       piri forge images | rmi | du | prune | version
 
 Build images with Forge (Piri's standalone build engine, kiri-forge), or manage
 standalone Forge releases and cache:

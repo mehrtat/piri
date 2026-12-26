@@ -136,6 +136,13 @@ pub fn check(parts: &[Part]) -> Result<Checked, String> {
 /// that the target has baseline headroom (1 GB) rather than the current
 /// store's allocated size.
 pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
+    check_parts(parts, copy, true)
+}
+
+/// Validates move destinations; when `probe_source` is false (timed-out
+/// unavailable recovery, #1369), never touches `from` on the filesystem so a
+/// blocked drive cannot hang validation or switching.
+fn check_parts(parts: &[Part], copy: bool, probe_source: bool) -> Result<Checked, String> {
     let mut replaces = false;
     // Per filesystem: a folder on it, and the bytes moving there.
     let mut needs: Vec<(u64, PathBuf, u64)> = Vec::new();
@@ -144,8 +151,22 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
         if !to.is_absolute() || to.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!("{} isn't a full path: choose a folder", to.display()));
         }
+        if !probe_source {
+            for q in parts {
+                if q.from == *to {
+                    return Err(format!("Piri's data is already in {}", to.display()));
+                }
+                if to.starts_with(&q.from) {
+                    return Err(format!("{} is inside Piri's data folder {}: choose a folder outside it", to.display(), q.from.display()));
+                }
+                if q.from.starts_with(to) {
+                    return Err(format!("Piri's data folder {} is inside {}: choose another folder", q.from.display(), to.display()));
+                }
+            }
+        }
+        let dest = real(to);
         for q in parts {
-            let (from, dest) = (real(&q.from), real(to));
+            let from = if probe_source { real(&q.from) } else { q.from.clone() };
             if from == dest {
                 return Err(format!("Piri's data is already in {}", to.display()));
             }
@@ -177,7 +198,7 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
             return Err(format!("{} is on a {name} drive, which can't hold Piri's data (no sparse files, owners or links): choose a folder on another drive", to.display()));
         }
         treecopy::probe_writable(near).map_err(|e| format!("Piri can't write in {}: {e}", near.display()))?;
-        let bytes = if copy { treecopy::allocated(&p.from, &p.skip) } else { 0 };
+        let bytes = if copy && probe_source { treecopy::allocated(&p.from, &p.skip) } else { 0 };
         let dev = treecopy::device(near).map_err(|e| format!("{}: {e}", near.display()))?;
         match needs.iter_mut().find(|(d, _, _)| *d == dev) {
             Some(n) => n.2 += bytes,
@@ -381,11 +402,14 @@ struct Moving {
 static MOVE: Mutex<Moving> = Mutex::new(Moving { to: None, phase: "", done: 0, total: 0, error: None });
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static USED_CACHE: Mutex<Option<(PathBuf, Instant, u64)>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static LAST_IN_USE: Mutex<Option<u64>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static LAST_CAPACITY: Mutex<Option<u64>> = Mutex::new(None);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static RECLAIMING: AtomicBool = AtomicBool::new(false);
 
 /// Persisted non-trimmable VM disk allocation (`<root>/vm/disk-overhead`),
@@ -541,7 +565,6 @@ pub fn refuse_while_moving(w: &mut UnixStream) -> io::Result<()> {
     http::error(w, 503, MOVING_TEXT)
 }
 
-#[cfg(target_os = "macos")]
 fn invalidate_used_cache() {
     *USED_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -560,6 +583,34 @@ fn used(root: &Path) -> u64 {
     let n = treecopy::allocated(root, &["agent"]) + agent_dir(root, &default).map_or(0, |a| treecopy::allocated(&a, &[]));
     *cached = Some((root.to_owned(), Instant::now(), n));
     n
+}
+
+/// `GET /kiri/storage` when startup timed out waiting on a potentially blocked
+/// data folder (#1369): returns the unavailable payload with zero filesystem
+/// I/O so Settings -> Storage never hangs on the same kernel-blocked volume.
+fn status_timed_out(root: &Path) -> Value {
+    let default = kiri_image::Store::os_default_root().ok();
+    let env = std::env::var_os("KIRI_DATA_DIR").is_some();
+    let custom = !env && default.as_deref().is_some_and(|d| d != root);
+    let active = moving();
+    let m = moving_state();
+    json!({
+        "path": root,
+        "default": default,
+        "custom": custom,
+        "env": env,
+        "state": "unavailable",
+        "used": null,
+        "free": null,
+        "fs": null,
+        "disk_host": null,
+        "disk_in_use": null,
+        "disk_limit": null,
+        "reclaimable": null,
+        "moving": m.to.as_ref().filter(|_| active).map(|to| json!({"to": to, "phase": m.phase, "done": m.done, "total": m.total})),
+        "error": m.error,
+        "old": null,
+    })
 }
 
 /// `GET /kiri/storage`: for the data folder `root`, or for the chosen
@@ -647,24 +698,39 @@ pub fn report(engine: &Engine) -> Value {
     status_with(root, false, disk)
 }
 
-/// `POST /kiri/storage/reclaim`: trims unused blocks in the VM data disk and
-/// reports host `data.img` allocated bytes before and after.
-#[cfg(target_os = "macos")]
-pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
-    if RECLAIMING.swap(true, Ordering::SeqCst) {
-        return Err(Error::Conflict("Disk reclaim is already running".into()));
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const AUTO_RECLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct ReclaimGuard;
+
+#[cfg(any(target_os = "macos", test))]
+impl ReclaimGuard {
+    fn try_acquire() -> Option<Self> {
+        (!RECLAIMING.swap(true, Ordering::SeqCst)).then_some(Self)
     }
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            RECLAIMING.store(false, Ordering::SeqCst);
-        }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        RECLAIMING.store(false, Ordering::SeqCst);
     }
-    let _guard = Guard;
-    let t0 = Instant::now();
-    let root = engine.store.root();
-    let before = data_img_allocated(root).unwrap_or(0);
-    let (trimmed, raw_in_use, capacity) = engine.trim_disk().map_err(Error::Io)?;
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn record_trim_result(
+    root: &Path,
+    before: u64,
+    trimmed: u64,
+    raw_in_use: u64,
+    capacity: u64,
+    t0: Instant,
+    auto: bool,
+) -> (u64, u64, u64, u64) {
     // Flush pending VirtioBlock DISCARD hole-punches through XNU/APFS before
     // sampling `st_blocks` so `after` reflects every reclaimed block immediately.
     if let Ok(f) = std::fs::File::open(root.join("vm/data.img")) {
@@ -679,8 +745,9 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     invalidate_used_cache();
     let reclaimed = before.saturating_sub(after);
     let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let msg = if auto { "auto-reclaimed idle VM disk space" } else { "reclaimed VM disk space" };
     crate::diag::info!(
-        "reclaimed VM disk space",
+        msg,
         before = before,
         after = after,
         reclaimed = reclaimed,
@@ -690,6 +757,70 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
         overhead = overhead,
         elapsed_ms = elapsed_ms
     );
+    (after, reclaimed, in_use, elapsed_ms)
+}
+
+/// Runs an online `FITRIM` pass before the VM goes to idle sleep when guest
+/// deletions dirtied `data.img`. Uses `awake_link()` and a bounded RPC timeout
+/// without calling `hold_awake()` or `touch()`, and re-sets `disk_dirty` on
+/// error, cancel, or busy so a later idle cycle retries.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn auto_reclaim_on_idle(engine: &Engine) {
+    if !engine.is_disk_dirty() || moving() || engine.idle_reclaim_blocked() || !engine.has_awake_vm() {
+        return;
+    }
+    if !engine.take_disk_dirty() {
+        return;
+    }
+    let Some(_guard) = ReclaimGuard::try_acquire() else {
+        engine.mark_disk_dirty();
+        return;
+    };
+    if moving() || engine.idle_reclaim_blocked() {
+        engine.mark_disk_dirty();
+        return;
+    }
+    let t0 = Instant::now();
+    let root = engine.store.root();
+    let before = data_img_allocated(root).unwrap_or(0);
+    match engine.try_trim_disk_awake(AUTO_RECLAIM_RPC_TIMEOUT) {
+        Some(Ok((trimmed, raw_in_use, capacity))) => {
+            record_trim_result(root, before, trimmed, raw_in_use, capacity, t0, true);
+        }
+        Some(Err(e)) => {
+            engine.mark_disk_dirty();
+            crate::diag::warn!("idle VM disk reclaim failed; will retry on next idle", error = e);
+        }
+        None => {
+            engine.mark_disk_dirty();
+        }
+    }
+}
+
+/// `POST /kiri/storage/reclaim`: trims unused blocks in the VM data disk and
+/// reports host `data.img` allocated bytes before and after.
+#[cfg(target_os = "macos")]
+pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
+    let Some(_guard) = ReclaimGuard::try_acquire() else {
+        return Err(Error::Conflict("Disk reclaim is already running".into()));
+    };
+    let t0 = Instant::now();
+    engine.prune_layers();
+    let _ = engine.prune_blobs();
+    let root = engine.store.root();
+    let before = data_img_allocated(root).unwrap_or(0);
+    let was_dirty = engine.take_disk_dirty();
+    let (trimmed, raw_in_use, capacity) = match engine.trim_disk() {
+        Ok(v) => v,
+        Err(e) => {
+            if was_dirty {
+                engine.mark_disk_dirty();
+            }
+            return Err(Error::Io(e));
+        }
+    };
+    let (after, reclaimed, in_use, elapsed_ms) = record_trim_result(root, before, trimmed, raw_in_use, capacity, t0, false);
     Ok(json!({
         "before": before,
         "after": after,
@@ -700,18 +831,31 @@ pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     }))
 }
 
-/// `POST /kiri/storage/reclaim` on native Linux: no VM disk image to trim.
+/// `POST /kiri/storage/reclaim` on non-macOS hosts: prunes unreferenced host
+/// blobs and unpacked layers first, then returns native Linux or WSL guidance.
 #[cfg(not(target_os = "macos"))]
-pub fn reclaim(_engine: &Engine) -> Result<Value, Error> {
+pub fn reclaim(engine: &Engine) -> Result<Value, Error> {
     #[cfg(target_os = "linux")]
     let wsl = super::rofs::is_wsl();
     #[cfg(not(target_os = "linux"))]
     let wsl = false;
-    native_reclaim(wsl)
+    reclaim_non_macos_with(engine, wsl)
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
 const WSL_RECLAIM_CONFLICT: &str = "To reclaim disk space on Windows, open Piri and choose Settings -> Storage -> Compact disk.";
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn reclaim_non_macos_with(engine: &Engine, wsl: bool) -> Result<Value, Error> {
+    engine.prune_layers();
+    let (_, blob_reclaimed) = engine.prune_blobs();
+    if blob_reclaimed > 0 {
+        invalidate_used_cache();
+    }
+    let mut out = native_reclaim(wsl)?;
+    out["reclaimed"] = json!(blob_reclaimed);
+    Ok(out)
+}
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn native_reclaim(wsl: bool) -> Result<Value, Error> {
@@ -980,10 +1124,29 @@ fn remove_old_folder(old: &Path, root: &Path) -> Result<(), String> {
 /// lets the user point to another folder (a drive mounted elsewhere, or
 /// a fresh folder). Everything else says why it can't.
 pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
+    serve_unavailable_with(stream, missing, false, restart_soon)
+}
+
+/// Like [`serve_unavailable`], for a data folder that timed out during start-up
+/// (#1369): avoids touching the blocked filesystem in `GET /kiri/storage`, and
+/// lets `POST /kiri/storage/retry` restart directly without checking for a
+/// custom-move marker (default and `KIRI_DATA_DIR` stores have no marker).
+pub fn serve_timed_out(stream: UnixStream, missing: &Path) -> io::Result<()> {
+    serve_unavailable_with(stream, missing, true, restart_soon)
+}
+
+fn serve_unavailable_with(stream: UnixStream, missing: &Path, timed_out: bool, on_restart: fn()) -> io::Result<()> {
     use std::io::Write as _;
     let mut w = stream.try_clone()?;
     let mut r = BufReader::new(stream);
-    let unavailable = chosen::Unavailable(missing.to_owned()).to_string();
+    let unavailable = if timed_out {
+        format!(
+            "Piri's data folder at {} did not respond in time (external drive asleep, disconnected, or waiting for macOS volume access)",
+            missing.display()
+        )
+    } else {
+        chosen::Unavailable(missing.to_owned()).to_string()
+    };
     loop {
         let req = match http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false) {
             Ok(Some(req)) => req,
@@ -1000,23 +1163,26 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
         match (req.method.as_str(), req.path.as_str()) {
             ("GET" | "HEAD", "/_ping") => http::respond(&mut w, 200, "text/plain; charset=utf-8", if req.method == "HEAD" { b"" } else { b"OK" })?,
             ("GET", "/version") => http::json(&mut w, 200, &super::api::version().to_string())?,
-            ("GET", "/kiri/storage") => http::json(&mut w, 200, &status(missing, true).to_string())?,
-            ("POST", "/kiri/storage/check") => match check_unavailable(&req, missing) {
+            ("GET", "/kiri/storage") => {
+                let body = if timed_out { status_timed_out(missing) } else { status(missing, true) };
+                http::json(&mut w, 200, &body.to_string())?;
+            }
+            ("POST", "/kiri/storage/check") => match check_unavailable(&req, missing, timed_out) {
                 Ok(v) => http::json(&mut w, 200, &v.to_string())?,
                 Err(e) => http::error(&mut w, 400, &e)?,
             },
-            ("POST", "/kiri/storage") => match switch_unavailable(&req, missing) {
+            ("POST", "/kiri/storage") => match switch_unavailable(&req, missing, timed_out) {
                 Ok(v) => {
                     http::json(&mut w, 202, &v.to_string())?;
                     let _ = w.flush();
-                    restart_soon();
+                    on_restart();
                 }
                 Err(e) => http::error(&mut w, 400, &e)?,
             },
-            ("POST", "/kiri/storage/retry") if chosen::has_marker(missing) => {
+            ("POST", "/kiri/storage/retry") if timed_out || chosen::has_marker(missing) => {
                 http::empty(&mut w, 204)?;
                 let _ = w.flush();
-                restart_soon();
+                on_restart();
             }
             ("POST", "/kiri/storage/retry") => http::error(&mut w, 409, &unavailable)?,
             ("POST", "/kiri/storage/reset") => {
@@ -1024,7 +1190,7 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
                 crate::diag::info!("storage choice forgotten: the engine starts on the default folder", was = missing.display());
                 http::empty(&mut w, 204)?;
                 let _ = w.flush();
-                restart_soon();
+                on_restart();
             }
             _ => http::error(&mut w, 503, &unavailable)?,
         }
@@ -1045,35 +1211,51 @@ fn restart_soon() {
     });
 }
 
-fn check_unavailable(req: &Request, missing: &Path) -> Result<Value, String> {
+fn check_unavailable(req: &Request, missing: &Path, timed_out: bool) -> Result<Value, String> {
     let (path, _) = requested(req).map_err(|e| format!("{e:?}"))?;
     let (target, parts) = plan(missing, path.as_deref()).map_err(|e| match e {
         Error::BadRequest(s) | Error::Conflict(s) => s,
         other => format!("{other:?}"),
     })?;
-    let c = check_with(&parts, false)?;
+    let c = if timed_out {
+        // Bound destination validation too: a symlink alias pointing into the
+        // blocked volume could still hang `real(to)` / `existing_ancestor` (#1369).
+        super::wait_bounded(super::STORE_OPEN_TIMEOUT, move || Ok(check_parts(&parts, false, false)))
+            .map_err(|e| format!("{} did not answer ({e}): choose another folder", target.display()))??
+    } else {
+        check_parts(&parts, false, true)?
+    };
     Ok(json!({"path": target, "needed": 0, "free": c.free, "replaces": c.replaces}))
 }
 
-fn switch_unavailable(req: &Request, missing: &Path) -> Result<Value, String> {
+fn switch_unavailable(req: &Request, missing: &Path, timed_out: bool) -> Result<Value, String> {
     let (path, _) = requested(req).map_err(|e| format!("{e:?}"))?;
     let (target, parts) = plan(missing, path.as_deref()).map_err(|e| match e {
         Error::BadRequest(s) | Error::Conflict(s) => s,
         other => format!("{other:?}"),
     })?;
-    check_with(&parts, false)?;
-    for p in &parts {
-        std::fs::create_dir_all(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
-        if !chosen::has_marker(&p.to) {
-            chosen::write_marker(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
+    let target_display = target.display().to_string();
+    let run = move || -> Result<Value, String> {
+        check_parts(&parts, false, !timed_out)?;
+        for p in &parts {
+            std::fs::create_dir_all(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
+            if !chosen::has_marker(&p.to) {
+                chosen::write_marker(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
+            }
         }
-    }
-    if kiri_image::Store::os_default_root().is_ok_and(|d| d == target) {
-        chosen::clear().map_err(|e| e.to_string())?;
+        if kiri_image::Store::os_default_root().is_ok_and(|d| d == target) {
+            chosen::clear().map_err(|e| e.to_string())?;
+        } else {
+            chosen::write(&Choice { path: target.clone(), previous: None }).map_err(|e| e.to_string())?;
+        }
+        Ok(status(&target, false))
+    };
+    if timed_out {
+        super::wait_bounded(super::STORE_OPEN_TIMEOUT, move || Ok(run()))
+            .map_err(|e| format!("{target_display} did not answer ({e}): choose another folder"))?
     } else {
-        chosen::write(&Choice { path: target.clone(), previous: None }).map_err(|e| e.to_string())?;
+        run()
     }
-    Ok(status(&target, false))
 }
 
 #[cfg(test)]
@@ -1335,6 +1517,78 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_unavailable_serves_status_without_fs_probe_and_allows_retry_without_marker() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::AtomicUsize;
+
+        static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+        fn count_restart() {
+            RESTARTS.fetch_add(1, Ordering::SeqCst);
+        }
+        RESTARTS.store(0, Ordering::SeqCst);
+
+        // Path with no `.kiri-storage` marker (e.g. unmarked default store symlinked
+        // to an external APFS volume waiting on macOS TCC, #1369).
+        let missing = PathBuf::from("/nonexistent-kiri-timed-out-volume/Kiri");
+
+        // 1. GET /kiri/storage returns unavailable with null disk fields and no fs access.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"GET /kiri/storage HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        let body = text.split("\r\n\r\n").nth(1).unwrap();
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v["state"], "unavailable");
+        assert_eq!(v["path"], "/nonexistent-kiri-timed-out-volume/Kiri");
+        assert!(v["used"].is_null() && v["free"].is_null() && v["fs"].is_null());
+
+        // 2. POST /kiri/storage/check validates a fresh folder without probing `missing`
+        //    and rejects paths inside `missing` lexically before touching the filesystem.
+        let fresh_dir = scratch("timed-out-check").join("target");
+        let check_body = json!({"path": fresh_dir, "fresh": true}).to_string();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let req = format!(
+            "POST /kiri/storage/check HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            check_body.len(),
+            check_body
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut check_text = String::new();
+        client.read_to_string(&mut check_text).unwrap();
+        assert!(check_text.starts_with("HTTP/1.1 200"), "{check_text}");
+        let _ = std::fs::remove_dir_all(fresh_dir.parent().unwrap());
+
+        let nested_body = json!({"path": missing.join("sub"), "fresh": true}).to_string();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let req = format!(
+            "POST /kiri/storage/check HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            nested_body.len(),
+            nested_body
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut nested_text = String::new();
+        client.read_to_string(&mut nested_text).unwrap();
+        assert!(nested_text.starts_with("HTTP/1.1 400"), "{nested_text}");
+
+        // 3. POST /kiri/storage/retry succeeds (204) and triggers restart even without marker.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"POST /kiri/storage/retry HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        serve_unavailable_with(server, &missing, true, count_restart).unwrap();
+        let mut retry_text = String::new();
+        client.read_to_string(&mut retry_text).unwrap();
+        assert!(retry_text.starts_with("HTTP/1.1 204"), "{retry_text}");
+        assert_eq!(RESTARTS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn reclaimable_threshold_and_data_img_allocated_bytes() {
         assert_eq!(reclaimable_bytes(None, Some(100)), None);
         assert_eq!(reclaimable_bytes(Some(100), None), None);
@@ -1515,5 +1769,178 @@ mod reclaim_regression_1139 {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_prunes_orphaned_blobs_on_both_wsl_and_native_linux() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-reclaim-blobs-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = super::super::engine::boot_without_vm(&dir);
+        let put = |data: &[u8]| {
+            let mut w = engine.store.ingest().unwrap();
+            w.write_all(data).unwrap();
+            w.finish().unwrap()
+        };
+        let (kept_layer, kept_size) = put(b"kept-image-layer");
+        let cfg = serde_json::json!({
+            "os": "linux",
+            "architecture": "amd64",
+            "rootfs": {"type": "layers", "diff_ids": [kept_layer]},
+        });
+        let (cfg_digest, cfg_size) = put(&serde_json::to_vec(&cfg).unwrap());
+        let img = kiri_image::archive::from_config(
+            "kept:1".into(),
+            &cfg_digest,
+            &cfg,
+            vec![kiri_image::Layer::new(
+                kept_layer.clone(),
+                kept_size,
+                "application/vnd.oci.image.layer.v1.tar".into(),
+            )],
+        );
+        engine.store.put_image(img).unwrap();
+
+        // WSL: reclaim still returns 409 WSL_RECLAIM_CONFLICT while sweeping orphan blobs first.
+        let (wsl_orphan, wsl_orphan_size) = put(b"wsl-orphan-blob");
+        let err = reclaim_non_macos_with(&engine, true).unwrap_err();
+        assert!(matches!(err, Error::Conflict(ref msg) if msg == WSL_RECLAIM_CONFLICT));
+        assert!(!engine.store.has_blob(&wsl_orphan, wsl_orphan_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+        assert!(engine.store.has_blob(&cfg_digest, cfg_size));
+
+        // Native Linux: reclaim sweeps orphan blobs and reports freed bytes in `reclaimed`.
+        let (lin_orphan, lin_orphan_size) = put(b"linux-orphan-blob");
+        let res = reclaim_non_macos_with(&engine, false).unwrap();
+        assert_eq!(res["native"], true);
+        assert_eq!(res["reclaimed"], lin_orphan_size);
+        assert!(!engine.store.has_blob(&lin_orphan, lin_orphan_size));
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        // Reclaim also evicts cached layer tars over cap via Engine::prune_blobs while keeping blobs.
+        let (tar_path, tar_pin) = engine
+            .store
+            .layer_tar(&kept_layer, &kept_layer, &mut |w| w.write_all(b"kept-image-layer"))
+            .unwrap();
+        let tar_size = std::fs::metadata(&tar_path).unwrap().len();
+        drop(tar_pin);
+        engine.store.set_layer_tar_cap_bytes(0);
+        let res_evict = reclaim_non_macos_with(&engine, false).unwrap();
+        assert_eq!(res_evict["reclaimed"], tar_size);
+        assert!(!tar_path.exists());
+        assert!(engine.store.has_blob(&kept_layer, kept_size));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod auto_reclaim_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static RECLAIM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn auto_reclaim_on_idle_respects_busy_errors_and_never_resets_idle_clock() {
+        let _serial = RECLAIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *LAST_IN_USE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_CAPACITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        invalidate_used_cache();
+        RECLAIMING.store(false, Ordering::SeqCst);
+
+        let root = std::env::temp_dir().join(format!(
+            "kiri-auto-reclaim-{}-{}",
+            std::process::id(),
+            super::super::engine::random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("vm")).unwrap();
+        std::fs::write(root.join("vm/data.img"), vec![0u8; 4096]).unwrap();
+
+        let engine = super::super::engine::boot_without_vm(&root);
+        engine.set_unstopped_for_test();
+
+        // 1. Sleeping VM (no awake link / no fixture): skips without clearing disk_dirty.
+        engine.mark_disk_dirty();
+        auto_reclaim_on_idle(&engine);
+        assert!(engine.is_disk_dirty(), "sleeping VM must preserve disk_dirty for next wake/idle");
+
+        // Configure test trim fixture on the engine.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let seen_timeout = Arc::new(Mutex::new(None));
+        let c_ref = Arc::clone(&calls);
+        let f_ref = Arc::clone(&fail_next);
+        let t_ref = Arc::clone(&seen_timeout);
+        engine.set_trim_disk_fixture_for_test(Box::new(move |_, timeout| {
+            c_ref.fetch_add(1, Ordering::SeqCst);
+            *t_ref.lock().unwrap() = Some(timeout);
+            if f_ref.load(Ordering::SeqCst) {
+                Err(io::Error::other("simulated trim failure"))
+            } else {
+                Ok((2048, 1024, 65536))
+            }
+        }));
+
+        // 2. Clean disk_dirty == false: does nothing.
+        assert!(engine.take_disk_dirty());
+        auto_reclaim_on_idle(&engine);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 3. Busy engine (hold_awake held): skips and keeps disk_dirty == true.
+        engine.mark_disk_dirty();
+        {
+            let _hold = engine.hold_awake();
+            auto_reclaim_on_idle(&engine);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(engine.is_disk_dirty());
+        }
+
+        // 4. Shared RECLAIMING guard held: skips and re-sets disk_dirty == true.
+        let idle_ts = engine.set_idle_activity_for_test(120);
+        {
+            let _manual = ReclaimGuard::try_acquire().unwrap();
+            auto_reclaim_on_idle(&engine);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(engine.is_disk_dirty());
+        }
+
+        // 5. TrimDisk error: re-sets disk_dirty == true so a later idle cycle retries.
+        fail_next.store(true, Ordering::SeqCst);
+        auto_reclaim_on_idle(&engine);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(engine.is_disk_dirty());
+        assert_eq!(engine.last_activity_for_test(), idle_ts, "failed trim must not touch idle clock");
+
+        // 6. Seed USED_CACHE and verify successful auto_reclaim_on_idle clears it,
+        //    updates LAST_IN_USE/LAST_CAPACITY/disk-overhead, clears disk_dirty,
+        //    and NEVER resets last_activity.
+        let _ = used(&root);
+        assert!(USED_CACHE.lock().unwrap().is_some());
+        fail_next.store(false, Ordering::SeqCst);
+        auto_reclaim_on_idle(&engine);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen_timeout.lock().unwrap(), Some(AUTO_RECLAIM_RPC_TIMEOUT));
+        assert!(!engine.is_disk_dirty());
+        assert_eq!(
+            engine.last_activity_for_test(),
+            idle_ts,
+            "auto_reclaim_on_idle must never call touch() or reset the 60s idle clock"
+        );
+        assert_eq!(*LAST_IN_USE.lock().unwrap(), Some(1024));
+        assert_eq!(*LAST_CAPACITY.lock().unwrap(), Some(65536));
+        assert!(read_disk_overhead(&root).is_some());
+        assert!(USED_CACHE.lock().unwrap().is_none());
+        assert!(!RECLAIMING.load(Ordering::SeqCst));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

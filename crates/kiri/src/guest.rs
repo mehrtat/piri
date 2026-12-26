@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kiri_proto::{HEADER, Hello, LayerBegin, Msg, Stream};
+use kiri_proto::{HEADER, LayerBegin, Msg, Stream};
 use kiri_vmm::{Config, Event, Vm};
 
 pub mod disk;
@@ -17,19 +17,90 @@ pub mod disk;
 /// The virtiofs tag the guest mounts the Mac's folders under: `/mnt/mac`.
 pub const MAC_TAG: &str = "kiri-mac";
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static BOOT_SHARES_RECORDED: AtomicBool = AtomicBool::new(false);
+static BOOT_SHARED_OPT: AtomicBool = AtomicBool::new(false);
+static BOOT_SHARED_USR_LOCAL: AtomicBool = AtomicBool::new(false);
+
 /// The Mac's folders the guest is given: the ones a bind mount may name.
 ///
 /// `/tmp` and `/var/folders` are not listed because they are links into
 /// `/private`, which the daemon resolves a bind source to before the guest
-/// sees it; `/` is not listed because sharing it would put the whole disk
-/// behind `/mnt/mac`, where any container that reaches the share — a bind of
-/// `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs kiri-mac` —
-/// would have it.
+/// sees it; `/opt` and `/usr/local` are included when present on the Mac
+/// (`/usr/local` under the single-component name `usr-local` so `/usr` itself
+/// is never shared); `/` is never listed because sharing it would put the
+/// whole disk behind `/mnt/mac`, where any container that reaches the share
+/// (a bind of `/mnt/mac`, or `--cap-add SYS_ADMIN` and `mount -t virtiofs
+/// kiri-mac`) would have it.
 pub fn mac_share_dirs() -> Vec<kiri_vmm::ShareDir> {
-    ["Users", "Volumes", "private"]
+    let dirs = mac_share_dirs_for(|p| p.is_dir());
+    BOOT_SHARED_OPT.store(dirs.iter().any(|d| d.name == "opt"), Ordering::Relaxed);
+    BOOT_SHARED_USR_LOCAL.store(dirs.iter().any(|d| d.name == "usr-local"), Ordering::Relaxed);
+    BOOT_SHARES_RECORDED.store(true, Ordering::Relaxed);
+    dirs
+}
+
+/// Returns the optional Mac share root (`/opt` or `/usr/local`) if the VM has
+/// already booted without it (for example, the folder was created after Piri
+/// started) so callers can ask the user to restart Piri.
+pub fn mac_optional_share_missing_at_boot(host_real: &str) -> Option<&'static str> {
+    mac_optional_share_missing(
+        host_real,
+        BOOT_SHARES_RECORDED.load(Ordering::Relaxed),
+        BOOT_SHARED_OPT.load(Ordering::Relaxed),
+        BOOT_SHARED_USR_LOCAL.load(Ordering::Relaxed),
+    )
+}
+
+fn mac_optional_share_missing(host_real: &str, recorded: bool, opt: bool, usr_local: bool) -> Option<&'static str> {
+    if !recorded {
+        return None;
+    }
+    if !opt && (host_real == "/opt" || host_real.starts_with("/opt/")) {
+        return Some("/opt");
+    }
+    if !usr_local && (host_real == "/usr/local" || host_real.starts_with("/usr/local/")) {
+        return Some("/usr/local");
+    }
+    None
+}
+
+fn mac_share_dirs_for(exists: impl Fn(&std::path::Path) -> bool) -> Vec<kiri_vmm::ShareDir> {
+    let mut out: Vec<kiri_vmm::ShareDir> = ["Users", "Volumes", "private"]
         .iter()
         .map(|name| kiri_vmm::ShareDir { name: (*name).to_owned(), dir: PathBuf::from("/").join(name) })
-        .collect()
+        .collect();
+    for (name, dir) in [("opt", "/opt"), ("usr-local", "/usr/local")] {
+        let p = std::path::Path::new(dir);
+        if exists(p) {
+            out.push(kiri_vmm::ShareDir { name: name.to_owned(), dir: p.to_path_buf() });
+        }
+    }
+    out
+}
+
+/// Translates a resolved Mac host path (already under `MAC_SHARES`) into the
+/// path the guest sees under `/mnt/mac`.
+pub fn mac_guest_path(host_real: &str) -> String {
+    if let Some(rest) = host_real.strip_prefix("/usr/local")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("/mnt/mac/usr-local{rest}");
+    }
+    format!("/mnt/mac{host_real}")
+}
+
+/// Translates a guest `/mnt/mac/...` bind source back to the Mac's host path
+/// (the inverse of [`mac_guest_path`]).
+pub fn mac_host_path(guest_path: &str) -> Option<String> {
+    let rest = guest_path.strip_prefix("/mnt/mac").filter(|p| p.starts_with('/'))?;
+    if let Some(tail) = rest.strip_prefix("/usr-local")
+        && (tail.is_empty() || tail.starts_with('/'))
+    {
+        return Some(format!("/usr/local{tail}"));
+    }
+    Some(rest.to_owned())
 }
 
 /// The share the guest is given: the Mac's folders under [`MAC_TAG`].
@@ -76,9 +147,26 @@ pub struct BootOptions {
     /// Whether to attach `VZNATNetworkDeviceAttachment` (`InternetSharing`) on
     /// macOS (`None` reads `KIRI_SHARED_NAT` / `vm.json`'s `shared_nat`).
     pub shared_nat: Option<bool>,
+    /// Whether the macOS VM's network card goes behind Piri's userspace NAT
+    /// instead, without InternetSharing (`None` reads `KIRI_USERSPACE_NAT` /
+    /// `vm.json`'s `userspace_nat`) (#1467).
+    pub userspace_nat: Option<bool>,
     /// The swap file the guest keeps on the data disk, in MiB; 0 removes
     /// it, and `None` leaves it as it is.
     pub swap_mib: Option<u64>,
+    /// Enable nested virtualization (`/dev/kvm` in the guest) on Apple Silicon
+    /// M3+ / macOS 15+ (`None` defaults to `false`; callers resolve
+    /// `KIRI_NESTED_VIRTUALIZATION` / `vm.json` before constructing `BootOptions`).
+    pub nested_virtualization: Option<bool>,
+    /// Optional macOS VMM backend chosen by the caller (`"hvf"` or `"vz"`).
+    /// When `None` (`kiri boot`, `kiri bench`, `kiri run`), `Guest::boot` loads
+    /// `"vmm"` from `vm.json`; the daemon passes its locked-in choice so a
+    /// concurrent `kiri vm set --vmm` mid-boot cannot flip the backend.
+    pub vmm: Option<&'static str>,
+    /// Whether the macOS Hypervisor.framework VM asks macOS to run its vCPU and
+    /// device I/O threads on the performance cores (`None` reads
+    /// `KIRI_FAST_CORES` / `vm.json`'s `fast_cores`, default `true`) (#1609).
+    pub fast_cores: Option<bool>,
 }
 
 fn console_output(opts: &BootOptions) -> io::Result<Option<OwnedFd>> {
@@ -124,6 +212,17 @@ pub struct RunResult {
     pub guest_run: Duration,
 }
 
+/// Owned snapshot of the guest agent's startup `Hello` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GuestHello {
+    pub protocol: u16,
+    pub init_start_ns: u64,
+    pub ready_ns: u64,
+    pub mem_total_kib: u64,
+    pub mem_available_kib: u64,
+    pub store_id: String,
+}
+
 #[derive(Debug)]
 pub struct Guest {
     vm: Vm,
@@ -133,7 +232,7 @@ pub struct Guest {
     out: Vec<u8>,
     rtts: Vec<Duration>,
     seq: u64,
-    pub hello: Hello,
+    pub hello: GuestHello,
     pub timings: BootTimings,
 }
 
@@ -146,6 +245,13 @@ impl Guest {
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         if translated() {
             return Err(io::Error::other("this is Piri for Intel Macs, and this Mac has Apple silicon: install Piri for Apple silicon from runkiri.com"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let vmm_pref = opts.vmm.or_else(crate::daemon::engine::vm_vmm_config);
+            let nested = opts.nested_virtualization.unwrap_or(false)
+                && kiri_vmm::nested_virtualization_supported_for(vmm_pref);
+            kiri_vmm::set_vmm_state(vmm_pref, nested);
         }
         if !Vm::is_supported() {
             return Err(io::Error::other(if cfg!(target_os = "linux") {
@@ -160,13 +266,29 @@ impl Guest {
             memory_mib: 0,
             kernel: PathBuf::new(),
             initrd: agent_binary(),
-            cmdline: crate::daemon::mirror::port().map(|p| format!("kiri.mirror_port={p}")).unwrap_or_default(),
+            initrd_fd: pinned_agent_fd().ok(),
+            // On a node, kiri-init's only view of node mode (design D, N5).
+            cmdline: {
+                let mut parts = Vec::new();
+                if let Some(p) = crate::daemon::mirror::port() {
+                    parts.push(format!("kiri.mirror_port={p}"));
+                }
+                if crate::node::node_mode() {
+                    parts.push("--node".into());
+                }
+                parts.join(" ")
+            },
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { linux_agent_data()? } else { None },
             share: None,
             rosetta_tag: None,
             nat_mac: None,
+            nat_userspace: false,
+            host_loopback: false,
+            router_port: None,
+            dns_resolver: None,
+            nested_virtualization: false,
         };
         #[cfg(target_os = "macos")]
         let cfg = Self::vm_config(opts)?;
@@ -180,13 +302,25 @@ impl Guest {
         })
     }
 
-    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    /// The guest kernel's command line.
     #[cfg(target_os = "macos")]
-    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
-        let dir = guest_dir();
+    fn kernel_cmdline(opts: &BootOptions) -> String {
+        Self::kernel_cmdline_for(opts, cfg!(target_arch = "x86_64"))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn kernel_cmdline_for(opts: &BootOptions, x86_64: bool) -> String {
         // swiotlb=noforce: the VM's virtio devices address all of memory, so
         // the kernel's 64 MB bounce buffer would sit there unused.
         let mut cmdline = String::from("console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce");
+        // tsc=reliable: Linux skips its clocksource watchdog for the TSC
+        // under hypervisors it knows (VMware, Hyper-V), but not under Apple's.
+        // On a busy Intel Mac a stalled vCPU then looks like TSC drift, and the
+        // guest switches to the emulated HPET and stays there, with a VM exit on
+        // every clock read. The Mac's TSC is invariant (constant_tsc, nonstop_tsc).
+        if x86_64 {
+            cmdline.push_str(" tsc=reliable");
+        }
         if !opts.console && opts.console_log.is_none() {
             cmdline.push_str(" quiet loglevel=0");
         } else if !opts.console {
@@ -197,7 +331,20 @@ impl Guest {
         if let Some(mib) = opts.swap_mib.filter(|_| opts.data_disk) {
             cmdline.push_str(&format!(" kiri.swap={mib}"));
         }
-        let shared_nat = opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat);
+        cmdline
+    }
+
+    /// The VM: kernel, initramfs, data disk, NAT, the Mac's files, Rosetta.
+    #[cfg(target_os = "macos")]
+    fn vm_config(opts: &BootOptions) -> io::Result<Config> {
+        let dir = guest_dir();
+        let cmdline = Self::kernel_cmdline(opts);
+        let (shared_nat, userspace_nat) = crate::daemon::engine::effective_nat_modes(
+            opts.shared_nat.unwrap_or_else(crate::daemon::engine::shared_nat),
+            opts.userspace_nat.unwrap_or_else(crate::daemon::engine::userspace_nat),
+            kiri_vmm::hvf_active(),
+        );
+        let nested_virtualization = opts.nested_virtualization.unwrap_or(false);
         let cfg = Config {
             cpus: opts.cpus.unwrap_or(2),
             memory_mib: opts.memory_mib.unwrap_or(1024),
@@ -207,10 +354,16 @@ impl Guest {
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { Some(data_disk(&dir, opts.disk_gb)?) } else { None },
-            nat_mac: if opts.data_disk && shared_nat { Some(mac_address()?) } else { None },
+            nat_mac: if opts.data_disk && (shared_nat || userspace_nat) { Some(mac_address()?) } else { None },
+            nat_userspace: userspace_nat,
+            host_loopback: crate::daemon::ports::host_loopback(),
+            router_port: Some(crate::daemon::domains::routes),
+            dns_resolver: Some(kiri_vmm::DnsResolver(std::sync::Arc::new(crate::daemon::dns::resolve_wire_query))),
             // The Mac's folders a bind mount may name: /mnt/mac in the guest.
             share: opts.data_disk.then(mac_share),
-            rosetta_tag: opts.data_disk.then(|| "rosetta".to_owned()),
+            rosetta_tag: (opts.data_disk && !kiri_vmm::hvf_active()).then(|| "rosetta".to_owned()),
+            nested_virtualization,
+            fast_cores: opts.fast_cores.unwrap_or_else(crate::daemon::engine::fast_cores),
         };
         if !cfg.kernel.is_file() {
             return Err(missing_kernel(&cfg.kernel, std::env::current_exe().ok().as_deref()));
@@ -220,14 +373,21 @@ impl Guest {
 
     fn start(cfg: Config) -> io::Result<Guest> {
         let t0 = Instant::now();
-        let vm = Vm::start(cfg)?;
+        let mut vm = Vm::start(cfg)?;
         let vm_started = t0.elapsed();
-        let conn = match vm.next_event(Duration::from_secs(10)) {
+        // Start the 10 s connect + Hello + SetTime deadline after Vm::start
+        // completes so VZ's storage-lock retry budget does not eat into boot.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let conn = match vm.next_event(deadline.saturating_duration_since(Instant::now())) {
             Some(Event::GuestConnected(fd)) => File::from(fd),
             Some(Event::Stopped(why)) => {
+                let _ = vm.retire(Duration::from_secs(2), Duration::from_secs(2));
                 return Err(io::Error::other(format!("{STOPPED_EARLY}: {why:?}")));
             }
-            None => return Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s")),
+            None => {
+                let _ = vm.retire(Duration::from_secs(2), Duration::from_secs(2));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "guest did not connect within 10 s"));
+            }
         };
         let mut guest = Guest {
             vm,
@@ -236,7 +396,7 @@ impl Guest {
             out: Vec::with_capacity(64),
             rtts: Vec::new(),
             seq: 0,
-            hello: Hello { protocol: 0, init_start_ns: 0, ready_ns: 0, mem_total_kib: 0, mem_available_kib: 0 },
+            hello: GuestHello::default(),
             timings: BootTimings {
                 vm_started,
                 agent_ready: Duration::ZERO,
@@ -244,20 +404,28 @@ impl Guest {
                 init: Duration::ZERO,
             },
         };
-        guest.hello = match guest.read()? {
-            Msg::Hello(h) => h,
-            other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
-        };
-        // The agent comes from the same install, so another version means the
-        // files changed under a running Piri: stop rather than misread it.
-        kiri_proto::check_protocol(guest.hello.protocol).map_err(|e| io::Error::other(e.to_string()))?;
-        guest.timings.agent_ready = t0.elapsed();
-        // The guest has no real-time clock source of its own.
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        guest.send(Msg::SetTime(now.as_nanos() as u64))?;
-        guest.timings.kernel = Duration::from_nanos(guest.hello.init_start_ns);
-        guest.timings.init = Duration::from_nanos(guest.hello.ready_ns - guest.hello.init_start_ns);
+        if let Err(e) = guest.finish_handshake(t0, deadline) {
+            let _ = guest.vm.retire(Duration::from_secs(2), Duration::from_secs(2));
+            return Err(e);
+        }
         Ok(guest)
+    }
+
+    /// Completes the initial `Hello` + `SetTime` handshake within `deadline`
+    /// so a connected-but-stalled guest agent cannot wedge daemon boot/shutdown.
+    fn finish_handshake(&mut self, t0: Instant, deadline: Instant) -> io::Result<()> {
+        let res = read_hello_and_set_time(&mut self.conn, &mut self.frame, &mut self.out, deadline);
+        // Clear handshake timeouts before handing `conn` to `VmLink` or `Guest::ping`.
+        // Propagate clear failures so the permanent agent reader never stays stuck
+        // with a short handshake SO_RCVTIMEO/SO_SNDTIMEO.
+        let clear_res = set_conn_timeouts(&self.conn, None);
+        let hello = res?;
+        clear_res?;
+        self.hello = hello;
+        self.timings.agent_ready = t0.elapsed();
+        self.timings.kernel = Duration::from_nanos(self.hello.init_start_ns);
+        self.timings.init = Duration::from_nanos(self.hello.ready_ns.saturating_sub(self.hello.init_start_ns));
+        Ok(())
     }
 
     /// Measures `n` sequential round trips over the agent connection.
@@ -378,10 +546,10 @@ impl Guest {
         }
     }
 
-    /// Hands over the VM and the agent connection, for callers that drive the
-    /// connection from several threads (the daemon).
-    pub fn into_parts(self) -> (Vm, File) {
-        (self.vm, self.conn)
+    /// Hands over the VM, the agent connection, and the validated `Hello`
+    /// metadata, for callers that drive the connection from several threads.
+    pub fn into_parts(self) -> (Vm, File, GuestHello) {
+        (self.vm, self.conn, self.hello)
     }
 
     fn send(&mut self, msg: Msg<'_>) -> io::Result<()> {
@@ -401,8 +569,124 @@ impl Guest {
     }
 }
 
+/// Sets `SO_RCVTIMEO` and `SO_SNDTIMEO` on the guest agent socket (`None`
+/// clears both back to blocking).
+fn set_conn_timeouts(conn: &File, timeout: Option<Duration>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let tv = match timeout {
+        Some(d) => {
+            let d = d.max(Duration::from_millis(1));
+            libc::timeval {
+                tv_sec: d.as_secs() as libc::time_t,
+                tv_usec: d.subsec_micros() as libc::suseconds_t,
+            }
+        }
+        None => libc::timeval { tv_sec: 0, tv_usec: 0 },
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        let rc = unsafe {
+            libc::setsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const tv).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_deadline(conn: &mut File, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "guest Hello handshake timed out"));
+        }
+        set_conn_timeouts(conn, Some(rem))?;
+        match conn.read(buf) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "guest closed connection during Hello")),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "guest Hello handshake timed out"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_deadline(conn: &mut File, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "guest SetTime handshake timed out"));
+        }
+        set_conn_timeouts(conn, Some(rem))?;
+        match conn.write(buf) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "guest closed connection during SetTime")),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "guest SetTime handshake timed out"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_hello_and_set_time(
+    conn: &mut File,
+    frame: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<GuestHello> {
+    frame.resize(4, 0);
+    read_exact_deadline(conn, &mut frame[..4], deadline)?;
+    let len = kiri_proto::frame_len(frame[..4].try_into().unwrap())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    frame.resize(len.max(HEADER), 0);
+    read_exact_deadline(conn, &mut frame[4..], deadline)?;
+    let msg = kiri_proto::decode(frame)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    let mut hello = match msg {
+        Msg::Hello(h) => GuestHello {
+            protocol: h.protocol,
+            init_start_ns: h.init_start_ns,
+            ready_ns: h.ready_ns,
+            mem_total_kib: h.mem_total_kib,
+            mem_available_kib: h.mem_available_kib,
+            store_id: h.store_id.to_owned(),
+        },
+        other => return Err(io::Error::other(format!("expected Hello, got {other:?}"))),
+    };
+    // The agent comes from the same install, so another version means the
+    // files changed under a running Piri: stop rather than misread it.
+    kiri_proto::check_protocol(hello.protocol).map_err(|e| io::Error::other(e.to_string()))?;
+    hello.store_id = validate_store_id(&hello.store_id)?;
+    // The guest has no real-time clock source of its own.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    out.clear();
+    Msg::SetTime(now.as_nanos() as u64).encode(out);
+    write_all_deadline(conn, out, deadline)?;
+    Ok(hello)
+}
+
 fn unexpected(wanted: &str, got: &Msg<'_>) -> io::Error {
     io::Error::other(format!("expected {wanted}, got {got:?}"))
+}
+
+/// Validates a 32-hex `store_id` from `Hello.store_id` and normalises it to lowercase.
+pub(crate) fn validate_store_id(store_id: &str) -> io::Result<String> {
+    if store_id.len() != 32 || !store_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid guest store_id {store_id:?}")));
+    }
+    Ok(store_id.to_ascii_lowercase())
 }
 
 /// The agent's data folder on a Linux host when Settings → Storage moved it
@@ -457,7 +741,7 @@ fn resolve_agent_binary(
 
 /// The agent on a Linux host: `KIRI_AGENT`, else `kiri-init` beside `kiri`.
 #[cfg(target_os = "linux")]
-fn agent_binary() -> PathBuf {
+pub(crate) fn agent_binary() -> PathBuf {
     resolve_agent_binary(
         std::env::var_os("KIRI_AGENT").as_deref(),
         std::env::current_exe().ok().as_deref(),
@@ -467,6 +751,76 @@ fn agent_binary() -> PathBuf {
             std::path::Path::new("/usr/bin/kiri-init"),
         ],
     )
+}
+
+/// Opens `path` with `O_PATH | O_CLOEXEC` and verifies via `fstat` that it is
+/// a regular file owned by our effective uid (root in production) and not
+/// writable by group or others (design.md K1, Piece 3k-4).
+#[cfg(target_os = "linux")]
+pub fn open_checked_agent_fd(path: &std::path::Path) -> io::Result<OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "agent path contains NUL"))?;
+    // SAFETY: `cpath` is a valid NUL-terminated path.
+    let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh open descriptor owned by us.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: zeroed `stat` is valid for `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` works on `O_PATH` descriptors on Linux 3.6+.
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let want_uid = unsafe { libc::geteuid() };
+    if st.st_uid != want_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: owned by uid {}, expected {want_uid}", path.display(), st.st_uid),
+        ));
+    }
+    if st.st_mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: mode {:o} is writable by group or others", path.display(), st.st_mode & 0o777),
+        ));
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+static PINNED_AGENT: std::sync::OnceLock<OwnedFd> = std::sync::OnceLock::new();
+
+/// Pins the `kiri-init` binary by `O_PATH` once at daemon start so subsequent
+/// agent restarts keep launching the daemon's own inode even after an upgrade
+/// replaces the binary on disk.
+#[cfg(target_os = "linux")]
+pub fn pin_agent_binary() -> io::Result<()> {
+    if PINNED_AGENT.get().is_some() {
+        return Ok(());
+    }
+    let fd = open_checked_agent_fd(&agent_binary())?;
+    let _ = PINNED_AGENT.set(fd);
+    Ok(())
+}
+
+/// Returns a cloned `O_PATH` descriptor to the pinned `kiri-init` binary.
+#[cfg(target_os = "linux")]
+pub fn pinned_agent_fd() -> io::Result<OwnedFd> {
+    pin_agent_binary()?;
+    PINNED_AGENT
+        .get()
+        .ok_or_else(|| io::Error::other("pinned kiri-init descriptor unavailable"))?
+        .try_clone()
 }
 
 #[cfg(target_os = "macos")]
@@ -585,23 +939,77 @@ pub fn guest_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// Only an Intel guest gets tsc=reliable: an arm64 kernel does not know
+    /// the word and would hand it to init.
+    #[test]
+    fn an_intel_guest_trusts_the_tsc() {
+        let intel = Guest::kernel_cmdline_for(&BootOptions::default(), true);
+        assert!(intel.split(' ').any(|word| word == "tsc=reliable"), "{intel}");
+        assert!(intel.starts_with("console=hvc0 rdinit=/init "), "{intel}");
+
+        let arm64 = Guest::kernel_cmdline_for(&BootOptions::default(), false);
+        assert!(!arm64.split(' ').any(|word| word == "tsc=reliable"), "{arm64}");
+        assert!(arm64.starts_with("console=hvc0 rdinit=/init "), "{arm64}");
+
+        #[cfg(target_os = "macos")]
+        {
+            let host = Guest::kernel_cmdline(&BootOptions::default());
+            assert_eq!(host.split(' ').any(|word| word == "tsc=reliable"), cfg!(target_arch = "x86_64"), "{host}");
+        }
+    }
+
     /// What the guest is given is the Mac's folders, never the disk they sit
     /// on: a container that reaches the share gets only these.
     #[test]
     fn the_share_is_the_macs_folders_not_the_disk() {
-        let dirs = mac_share_dirs();
-        let names: Vec<&str> = dirs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["Users", "Volumes", "private"]);
-        for d in &dirs {
-            assert_eq!(d.dir, PathBuf::from("/").join(&d.name));
+        let base_only = mac_share_dirs_for(|_| false);
+        let base_names: Vec<&str> = base_only.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(base_names, ["Users", "Volumes", "private"]);
+
+        let all = mac_share_dirs_for(|_| true);
+        let all_names: Vec<&str> = all.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(all_names, ["Users", "Volumes", "private", "opt", "usr-local"]);
+        assert_eq!(all[3].dir, PathBuf::from("/opt"));
+        assert_eq!(all[4].dir, PathBuf::from("/usr/local"));
+
+        for d in &all {
             assert_ne!(d.dir, PathBuf::from("/"), "the disk itself is never shared");
+            assert_ne!(d.dir, PathBuf::from("/usr"), "/usr itself is never shared");
             assert!(!d.name.contains('/'), "a share name is one path component");
             assert!(d.name != "." && d.name != "..");
         }
         assert_eq!(MAC_TAG, "kiri-mac");
         let share = mac_share();
         assert_eq!(share.tag, MAC_TAG);
-        assert_eq!(share.dirs.len(), 3);
+        assert_eq!(share.dirs.len(), mac_share_dirs().len());
+
+        // Round-trip translation for standard paths, /opt, and /usr/local.
+        assert_eq!(mac_guest_path("/Users/me/src"), "/mnt/mac/Users/me/src");
+        assert_eq!(mac_guest_path("/opt/my-code"), "/mnt/mac/opt/my-code");
+        assert_eq!(mac_guest_path("/usr/local"), "/mnt/mac/usr-local");
+        assert_eq!(mac_guest_path("/usr/local/share/app"), "/mnt/mac/usr-local/share/app");
+        assert_eq!(mac_host_path("/mnt/mac/Users/me/src").as_deref(), Some("/Users/me/src"));
+        assert_eq!(mac_host_path("/mnt/mac/opt/my-code").as_deref(), Some("/opt/my-code"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local").as_deref(), Some("/usr/local"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local/share/app").as_deref(), Some("/usr/local/share/app"));
+        assert_eq!(mac_host_path("/mnt/mac/usr-local2/x").as_deref(), Some("/usr-local2/x"));
+        assert_eq!(mac_host_path("/var/lib/kiri/volumes/v/_data"), None);
+
+        // Poison / prefix-confusion inputs never collapse onto /usr/local.
+        assert_eq!(mac_guest_path("/usr/local_evil/x"), "/mnt/mac/usr/local_evil/x");
+        assert_eq!(mac_guest_path("/usr/local2/x"), "/mnt/mac/usr/local2/x");
+        assert_eq!(mac_host_path("/mnt/mac/usr-local_evil/x").as_deref(), Some("/usr-local_evil/x"));
+        assert_eq!(mac_host_path("/mnt/mac"), None);
+        assert_eq!(mac_host_path("/mnt/mac_other/opt"), None);
+        assert_eq!(mac_host_path(""), None);
+
+        // Post-boot optional share detection.
+        assert_eq!(mac_optional_share_missing("/opt/app", false, false, false), None);
+        assert_eq!(mac_optional_share_missing("/opt/app", true, false, true), Some("/opt"));
+        assert_eq!(mac_optional_share_missing("/opt/app", true, true, false), None);
+        assert_eq!(mac_optional_share_missing("/usr/local/share", true, true, false), Some("/usr/local"));
+        assert_eq!(mac_optional_share_missing("/usr/local/share", true, false, true), None);
+        assert_eq!(mac_optional_share_missing("/Users/me", true, false, false), None);
     }
 
     // A console log that can't be written (a full disk, a read-only file)
@@ -650,5 +1058,71 @@ mod tests {
         assert_eq!(super::resolve_agent_binary(None, Some(&linked_kiri), &[&nixos_sw, &usr_bin]), nixos_sw);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_checked_agent_fd_pins_inode_across_replace_and_refuses_writable() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("kiri-opath-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bin = root.join("kiri-init");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_ino = std::fs::metadata(&bin).unwrap().ino();
+
+        // Pin via O_PATH, then replace the on-disk path by atomic rename (`mv`).
+        let fd = super::open_checked_agent_fd(&bin).unwrap();
+        let next = root.join("kiri-init.new");
+        std::fs::write(&next, b"#!/bin/sh\n# upgraded\n").unwrap();
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&next, &bin).unwrap();
+        let new_ino = std::fs::metadata(&bin).unwrap().ino();
+        assert_ne!(orig_ino, new_ino);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0);
+        assert_eq!(st.st_ino, orig_ino, "pinned O_PATH fd must keep referring to the old inode");
+
+        // Group-writable binary must be refused.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(super::open_checked_agent_fd(&bin).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hello_handshake_times_out_on_silent_or_partial_peer() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        let make_pair = || -> (File, File) {
+            let mut fds = [-1i32; 2];
+            assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+            unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+        };
+
+        // 1. Silent peer: must fail with TimedOut within the deadline.
+        let (mut host, _silent_peer) = make_pair();
+        let mut frame = Vec::new();
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let err = super::read_hello_and_set_time(&mut host, &mut frame, &mut out, start + Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2), "silent Hello peer blocked too long");
+
+        // 2. Partial 2-byte header peer: must also time out cleanly.
+        let (mut host2, mut partial_peer) = make_pair();
+        partial_peer.write_all(&[0u8, 1u8]).unwrap();
+        let start2 = Instant::now();
+        let err2 = super::read_hello_and_set_time(&mut host2, &mut frame, &mut out, start2 + Duration::from_millis(80))
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::TimedOut);
+        assert!(start2.elapsed() < Duration::from_secs(2), "partial Hello peer blocked too long");
     }
 }

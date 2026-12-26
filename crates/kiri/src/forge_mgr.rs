@@ -8,7 +8,8 @@ use std::io::{self, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(any(target_os = "macos", test))]
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ pub struct ForgeBinary {
     pub path: PathBuf,
     pub version: String,
     pub protocol: u32,
+    pub supports_verified_inodes: bool,
 }
 
 /// Release feed document at `latest-forge-<os>-<arch>.json`.
@@ -88,7 +90,7 @@ static CACHED_UPDATE: Mutex<Option<CachedUpdate>> = Mutex::new(None);
 struct ManagedWorker {
     socket: PathBuf,
     version: String,
-    child: Child,
+    child: crate::fdclean::CleanChild,
 }
 
 static WORKER: Mutex<Option<ManagedWorker>> = Mutex::new(None);
@@ -294,13 +296,11 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
     if is_kiri_multicall(path) {
         return None;
     }
-    let mut cmd = Command::new(path);
-    cmd.args(["version", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::fdclean::close_extra_fds(&mut cmd);
-    let out = cmd.output().ok()?;
+    let out = crate::fdclean::output_stdout(
+        path.as_os_str(),
+        &[std::ffi::OsStr::new("version"), std::ffi::OsStr::new("--json")],
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -316,10 +316,12 @@ fn probe_binary_uncached(path: &Path) -> Option<ForgeBinary> {
     if version.is_empty() {
         return None;
     }
+    let supports_verified_inodes = v["verified_inodes"].as_bool().unwrap_or(false);
     Some(ForgeBinary {
         path: path.to_path_buf(),
         version,
         protocol,
+        supports_verified_inodes,
     })
 }
 
@@ -447,21 +449,35 @@ pub fn worker_running(state_dir: &Path) -> bool {
 /// Connects to the persistent `kiri-forge worker` for `state_dir`, spawning it
 /// on demand or hot-swapping an older worker if the active binary changed.
 pub fn connect_worker(state_dir: &Path) -> Result<UnixStream, ConnectError> {
+    connect_worker_with_caps(state_dir).map(|(sock, _)| sock)
+}
+
+/// Like [`connect_worker`], also returning whether the connected worker
+/// supports strict `verified_inodes` enforcement (`"verified_inodes": true`).
+pub fn connect_worker_with_caps(state_dir: &Path) -> Result<(UnixStream, bool), ConnectError> {
     let bin = best_binary().ok_or(ConnectError::NotInstalled)?;
-    connect_worker_with(&bin, state_dir).map_err(ConnectError::Io)
+    connect_worker_with_inner(&bin, state_dir).map_err(ConnectError::Io)
 }
 
 fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixStream> {
+    connect_worker_with_inner(bin, state_dir).map(|(sock, _)| sock)
+}
+
+fn connect_worker_with_inner(bin: &ForgeBinary, state_dir: &Path) -> io::Result<(UnixStream, bool)> {
     let sock_path = socket_path(state_dir)?;
     let build_state = state_dir.join("build");
+    let worker_matches = |pong: &Value| {
+        pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
+            && pong["version"].as_str() == Some(bin.version.as_str())
+            && pong["verified_inodes"].as_bool().unwrap_or(false) == bin.supports_verified_inodes
+    };
 
     // Fast path without holding the spawn lock when the current worker already matches.
     if let Ok(sock) = UnixStream::connect(&sock_path)
         && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
-        && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-        && pong["version"].as_str() == Some(bin.version.as_str())
+        && worker_matches(&pong)
     {
-        return Ok(sock);
+        return Ok((sock, bin.supports_verified_inodes));
     }
 
     let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,10 +486,8 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     if let Ok(sock) = UnixStream::connect(&sock_path)
         && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
     {
-        if pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-            && pong["version"].as_str() == Some(bin.version.as_str())
-        {
-            return Ok(sock);
+        if worker_matches(&pong) {
+            return Ok((sock, bin.supports_verified_inodes));
         }
         crate::diag::info!(
             "hot-swapping kiri-forge worker",
@@ -494,33 +508,30 @@ fn connect_worker_with(bin: &ForgeBinary, state_dir: &Path) -> io::Result<UnixSt
     }
     fs::create_dir_all(&build_state)?;
 
-    let mut cmd = Command::new(&bin.path);
-    cmd.arg("worker")
-        .arg("--socket")
-        .arg(&sock_path)
-        .arg("--state")
-        .arg(&build_state)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::fdclean::close_extra_fds(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("spawn {}: {e}", bin.path.display())))?;
+    let mut child = crate::fdclean::spawn_detached(
+        bin.path.as_os_str(),
+        &[
+            std::ffi::OsStr::new("worker"),
+            std::ffi::OsStr::new("--socket"),
+            sock_path.as_os_str(),
+            std::ffi::OsStr::new("--state"),
+            build_state.as_os_str(),
+        ],
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("spawn {}: {e}", bin.path.display())))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(sock) = UnixStream::connect(&sock_path)
             && let Ok(pong) = ping_stream(&sock, Some(Duration::from_secs(2)))
-            && pong["protocol"].as_u64() == Some(u64::from(PROTOCOL_VERSION))
-            && pong["version"].as_str() == Some(bin.version.as_str())
+            && worker_matches(&pong)
         {
             *guard = Some(ManagedWorker {
                 socket: sock_path,
                 version: bin.version.clone(),
                 child,
             });
-            return Ok(sock);
+            return Ok((sock, bin.supports_verified_inodes));
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(io::Error::other(format!(
@@ -550,7 +561,7 @@ fn wait_socket_gone_or_replaced(sock_path: &Path, limit: Duration) {
     }
 }
 
-fn reap_child_bounded(child: &mut Child, wait_limit: Duration) {
+fn reap_child_bounded(child: &mut crate::fdclean::CleanChild, wait_limit: Duration) {
     let start = Instant::now();
     while start.elapsed() < wait_limit {
         if let Ok(Some(_)) = child.try_wait() {
@@ -715,7 +726,7 @@ fn http_agent_for(url: &str) -> ureq::Agent {
     if let Some(p) = crate::daemon::proxy::ureq_for_url(url) {
         cfg = cfg.proxy(p);
     }
-    cfg.build().into()
+    kiri_image::agent_from_config(cfg.build())
 }
 
 fn is_loopback_http(url: &str) -> bool {
@@ -819,19 +830,20 @@ pub fn fetch_latest_release() -> io::Result<ForgeRelease> {
     let override_url = env_nonempty("KIRI_FORGE_UPDATE_URL");
     let feed_url = override_url.as_deref().unwrap_or(DEFAULT_FEED);
     validate_feed_or_download_url(feed_url, override_url.as_deref())?;
-    let body = http_agent_for(feed_url)
+    let mut resp = http_agent_for(feed_url)
         .get(feed_url)
         .call()
         .map_err(|e| match e {
             // No feed at that address means no release was ever published there.
             ureq::Error::StatusCode(404) => io::Error::new(io::ErrorKind::NotFound, "no Forge release is published"),
-            e => io::Error::other(e),
-        })?
+            e => crate::update::format_ureq_call_error(feed_url, e),
+        })?;
+    let body = resp
         .body_mut()
         .with_config()
         .limit(64 << 10)
         .read_to_vec()
-        .map_err(io::Error::other)?;
+        .map_err(|e| crate::update::format_ureq_body_error(feed_url, e))?;
     let mut rel: ForgeRelease = serde_json::from_slice(&body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{feed_url}: {e}")))?;
     rel.version = rel.version.trim().trim_start_matches('v').to_owned();
@@ -1543,15 +1555,16 @@ fn fetch_bounded_https(url: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
             format!("refusing non-HTTPS release checksum URL: {url}"),
         ));
     }
-    let bytes = http_agent_for(url)
+    let mut resp = http_agent_for(url)
         .get(url)
         .call()
-        .map_err(io::Error::other)?
+        .map_err(|e| crate::update::format_ureq_call_error(url, e))?;
+    let bytes = resp
         .body_mut()
         .with_config()
         .limit((max_bytes as u64) + 1)
         .read_to_vec()
-        .map_err(io::Error::other)?;
+        .map_err(|e| crate::update::format_ureq_body_error(url, e))?;
     if bytes.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1593,7 +1606,10 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
     let _cleanup = StagingCleanup(staging.clone());
 
     let archive_path = staging.join("download.bin");
-    let mut resp = http_agent_for(&rel.url).get(&rel.url).call().map_err(io::Error::other)?;
+    let mut resp = http_agent_for(&rel.url)
+        .get(&rel.url)
+        .call()
+        .map_err(|e| crate::update::format_ureq_call_error(&rel.url, e))?;
     let mut reader = resp.body_mut().with_config().limit(MAX_FORGE_DOWNLOAD + 1).reader();
     let mut out = fs::OpenOptions::new()
         .write(true)
@@ -1604,7 +1620,9 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
     let mut buf = vec![0u8; 256 << 10];
     let mut total = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| crate::update_err::format_io_error(&rel.url, e, false))?;
         if n == 0 {
             break;
         }
@@ -1707,6 +1725,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
             path: final_bin.clone(),
             version: probed.version.clone(),
             protocol: probed.protocol,
+            supports_verified_inodes: probed.supports_verified_inodes,
         };
         let _ = connect_worker_with(&installed_meta, &state);
     }
@@ -1715,6 +1734,7 @@ pub fn install_release(rel: &ForgeRelease) -> io::Result<ForgeBinary> {
         path: final_bin,
         version: probed.version,
         protocol: probed.protocol,
+        supports_verified_inodes: probed.supports_verified_inodes,
     })
 }
 
@@ -2578,5 +2598,61 @@ while running:
 
         shutdown_worker_in(&state_dir);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fetch_latest_release_formats_blocked_tls_handshake_and_preserves_http_500() {
+        let _g = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_url = std::env::var_os("KIRI_FORGE_UPDATE_URL");
+        let prev_allow = std::env::var_os("KIRI_FORGE_ALLOW_LOOPBACK_HTTP");
+
+        // 1. Corrupted TLS handshake (0xff bytes injected before ServerHello).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(&[0xffu8; 256]);
+                let _ = stream.flush();
+            }
+        });
+        unsafe {
+            std::env::set_var("KIRI_FORGE_UPDATE_URL", format!("https://{addr}/latest-forge.json"));
+        }
+        let err = fetch_latest_release().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Couldn't reach 127.0.0.1: the connection was interrupted before a secure session started. A firewall, VPN or web filter may be blocking it."
+        );
+
+        // 2. HTTP 500 stays a distinct HTTP status error.
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = http_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.flush();
+            }
+        });
+        unsafe {
+            std::env::set_var("KIRI_FORGE_UPDATE_URL", format!("http://{http_addr}/latest-forge.json"));
+            std::env::set_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP", "1");
+        }
+        let http_err = fetch_latest_release().unwrap_err();
+        assert!(http_err.to_string().contains("500"), "expected HTTP 500, got {http_err}");
+
+        unsafe {
+            match prev_url {
+                Some(v) => std::env::set_var("KIRI_FORGE_UPDATE_URL", v),
+                None => std::env::remove_var("KIRI_FORGE_UPDATE_URL"),
+            }
+            match prev_allow {
+                Some(v) => std::env::set_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP", v),
+                None => std::env::remove_var("KIRI_FORGE_ALLOW_LOOPBACK_HTTP"),
+            }
+        }
     }
 }

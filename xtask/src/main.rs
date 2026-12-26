@@ -25,6 +25,8 @@
 //!            target/kiri-windows-aarch64 and Kiri-<version>-arm64.msi
 //!   docker-win-arm64  only the arm64 docker.exe, built from docker/cli's
 //!            source (Docker publishes none), checked against its pin
+//!   protos   regenerate crates/kiri-api-proto/src/gen from the vendored
+//!            containerd and CRI protos (pure Rust, no protoc)
 //!   all      guest + host
 //!
 //! `--arch x86_64` (or `intel`) makes guest, kernel, host, app, app-lite,
@@ -123,6 +125,16 @@ impl Arch {
         if self.native() { base.join(p).join("kiri") } else { base.join(self.host_target()).join(p).join("kiri") }
     }
 
+    fn socket_helper_bin(self, root: &Path, profile: Profile) -> PathBuf {
+        let base = target_dir(root);
+        let p = profile.dir();
+        if self.native() {
+            base.join(p).join("kiri-docker-socket")
+        } else {
+            base.join(self.host_target()).join(p).join("kiri-docker-socket")
+        }
+    }
+
     fn native(self) -> bool {
         (self == Arch::X86_64) == cfg!(target_arch = "x86_64")
     }
@@ -161,6 +173,7 @@ fn main() -> ExitCode {
         "guest" => guest(&root, arch),
         "kernel" => kernel(&root, arch),
         "disk" => disk(&root),
+        "protos" => protos(&root),
         "host" => host(&root, arch, Profile::Release),
         "linux" => linux(&root, Profile::Release),
         // The same Linux build with the fast profile, for testing a change.
@@ -194,7 +207,7 @@ fn main() -> ExitCode {
         "pack" => release(&root, &root.join(arch.app_dir(false)), arch),
         "all" => guest(&root, arch).and_then(|()| host(&root, arch, Profile::Release)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|protos|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
             return ExitCode::FAILURE;
         }
     };
@@ -472,22 +485,39 @@ fn check_ext4_template_superblock(sb: &[u8; 1024], path: &Path) -> io::Result<()
     Ok(())
 }
 
+const MACOS_MIN_VERSION: &str = "12.3";
+
 fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
     let mut build = Command::new(env!("CARGO"));
     build.current_dir(root).arg("build").args(profile.cargo_args()).args(["-p", "kiri"]);
+    if cfg!(target_os = "macos") {
+        // Match the minimum supported macOS version for C/C++ build scripts (cc, ring) as well as rustc.
+        build.env("MACOSX_DEPLOYMENT_TARGET", MACOS_MIN_VERSION);
+    }
     if !arch.native() {
         build.args(["--target", arch.host_target()]);
     }
     run(&mut build)?;
     let bin = arch.host_bin(root, profile);
+    let socket_helper = arch.socket_helper_bin(root, profile);
     if cfg!(target_os = "macos") {
         // Virtualization.framework refuses to start a VM without this entitlement.
         run(Command::new("codesign").args(["--force", "--sign", "-", "--entitlements"])
             .arg(root.join("crates/kiri/kiri.entitlements"))
             .arg(&bin))?;
+        run(Command::new("codesign")
+            .args(["--force", "--sign", "-", "--identifier", "dev.kiri.docker-socket"])
+            .arg(&socket_helper))?;
     }
     println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
     Ok(())
+}
+
+/// The containerd and CRI code in crates/kiri-api-proto/src/gen, from its
+/// protos. The generator is a workspace of its own, so ordinary builds never
+/// compile protox or prost-build; the generated files are checked in.
+fn protos(root: &Path) -> io::Result<()> {
+    run(Command::new(env!("CARGO")).args(["run", "--quiet", "--locked", "--manifest-path"]).arg(root.join("crates/kiri-api-proto/codegen/Cargo.toml")))
 }
 
 /// The Linux host build: native, in a Rust container, so C dependencies
@@ -923,7 +953,7 @@ fn fetch(cache: &Path, name: &str, url: &str) -> io::Result<PathBuf> {
         // Per process: two checkouts filling the shared cache at once each
         // write their own part, and the rename is atomic.
         let tmp = cache.join(format!("{name}.{}.part", std::process::id()));
-        run(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&tmp).arg(url))?;
+        run(Command::new("curl").args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o"]).arg(&tmp).arg(url))?;
         fs::rename(&tmp, &path)?;
     }
     Ok(path)
@@ -1025,13 +1055,15 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
     let _ = fs::remove_dir_all(&app);
     let contents = app.join("Contents");
     let (macos, res) = (contents.join("MacOS"), contents.join("Resources"));
-    for d in [&macos, &res.join("guest")] {
+    for d in [&macos, &res.join("guest"), &res.join("bin")] {
         fs::create_dir_all(d)?;
     }
     if !lite {
         fs::create_dir_all(res.join("bin/cli-plugins"))?;
     }
     fs::copy(arch.host_bin(root, profile), macos.join("kiri"))?;
+    fs::copy(arch.socket_helper_bin(root, profile), res.join("bin/kiri-docker-socket"))?;
+    run(Command::new("chmod").arg("755").arg(res.join("bin/kiri-docker-socket")))?;
     // In Resources, not loose in Contents: codesign refuses a file there
     // ("code object is not signed at all ... In subcomponent: Contents/LICENSE").
     fs::copy(root.join("LICENSE"), res.join("LICENSE"))?;
@@ -1116,7 +1148,7 @@ fn app(root: &Path, arch: Arch, lite: bool, profile: Profile) -> io::Result<Path
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{plain}</string>
   <key>CFBundleVersion</key><string>{plain}</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Kiri lets containers reach devices and services on your network, and serves the ports they publish.</string>
@@ -1189,6 +1221,12 @@ fn app_dev(root: &Path, built: &Path, feature: Option<&str>) -> io::Result<()> {
 
     let identity = signing_identity();
     let entitlements = root.join("crates/kiri/kiri.entitlements");
+    let socket_helper = contents.join("Resources/bin/kiri-docker-socket");
+    if socket_helper.is_file() {
+        run(Command::new("codesign")
+            .args(["--force", "--sign", &identity, "--identifier", "dev.kiri.docker-socket"])
+            .arg(&socket_helper))?;
+    }
     for target in [exe, app.clone()] {
         run(Command::new("codesign").args(["--force", "--sign", &identity, "--entitlements"]).arg(&entitlements).arg(target))?;
     }
@@ -1252,6 +1290,11 @@ fn sign_app(root: &Path, app: &Path, arch: Arch, lite: bool, profile: Profile) -
     }
     if res.join("bin/kiri-forge").is_file() {
         run(sign(&identity, None).arg(res.join("bin/kiri-forge")))?;
+    }
+    if res.join("bin/kiri-docker-socket").is_file() {
+        run(sign(&identity, None)
+            .args(["--identifier", "dev.kiri.docker-socket"])
+            .arg(res.join("bin/kiri-docker-socket")))?;
     }
     run(sign(&identity, Some(&root.join("crates/kiri/kiri.entitlements"))).arg(macos.join("kiri")))?;
     run(sign(&identity, Some(&root.join("crates/kiri/kiri.entitlements"))).arg(app))?;
@@ -1559,17 +1602,17 @@ mod tests {
     #[test]
     fn pinned_forge_urls_and_checksums_cover_all_targets() {
         let cases = [
-            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "4adf4d9d83c18d215920472f382714bd8b70d7d98c65431609eb92343ce8f89d"),
-            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "a86c30b349ca3e3be6fed2bcbf4f95a0cc464cf5372b0772a74e4b9858a85925"),
-            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "93c9314e678a431f8c911bfcdd9fd6ad143089292e3d2357b6136debb472bfa9"),
-            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "b8da0457c4dc5a3d794327e71e8974d0600aa0e225f66ed68c28dc590dbf7ae7"),
+            ("darwin-arm64", cli_pins::FORGE_DARWIN_ARM64, "7f47453dc3544b4c196b80593ac5d3f06c535317b4cd9f3c8350543373684989"),
+            ("darwin-x86_64", cli_pins::FORGE_DARWIN_X86_64, "a7f806c122d6bcb21792c7dfe909d5565369d09d282f4346b438ec9e229dbd53"),
+            ("linux-aarch64", cli_pins::FORGE_LINUX_AARCH64, "e7c4f36d61306305f35ec69d730461c57cbf2c12aa01c077c79af4c606166961"),
+            ("linux-x86_64", cli_pins::FORGE_LINUX_X86_64, "d04a71d509112e3a895ac457f072b9d32dcbcede8f0378c0c855fa122740c5f6"),
         ];
         for (pair, (ver, sum), want_sum) in cases {
-            assert_eq!(ver, "0.1.1");
+            assert_eq!(ver, "0.1.5");
             assert_eq!(sum, want_sum);
             assert_eq!(
                 cli_pins::forge_url(ver, pair),
-                format!("https://download.runkiri.com/forge/0.1.1/kiri-forge-0.1.1-{pair}.tar.gz")
+                format!("https://download.runkiri.com/forge/0.1.5/kiri-forge-0.1.5-{pair}.tar.gz")
             );
         }
     }
@@ -1657,5 +1700,25 @@ mod tests {
         sb[0x5c..0x60].copy_from_slice(&0x0010u32.to_le_bytes());
         sb[0x3a..0x3c].copy_from_slice(&0x0003u16.to_le_bytes());
         assert!(check_ext4_template_superblock(&sb, p).is_err());
+    }
+
+    #[test]
+    fn macos_bundle_targets_monterey_on_both_architectures() {
+        assert_eq!(MACOS_MIN_VERSION, "12.3");
+        let cargo_cfg = include_str!("../../.cargo/config.toml");
+        for target in ["[target.x86_64-apple-darwin]", "[target.aarch64-apple-darwin]"] {
+            let section = cargo_cfg
+                .split(target)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {target} in .cargo/config.toml"));
+            let body = section.split("\n[").next().unwrap_or(section);
+            assert!(
+                body.contains(&format!("-mmacosx-version-min={MACOS_MIN_VERSION}")),
+                "{target} must pass -mmacosx-version-min={MACOS_MIN_VERSION}: {body}"
+            );
+        }
+        let non_test_src = include_str!("main.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(non_test_src.contains("<key>LSMinimumSystemVersion</key><string>{MACOS_MIN_VERSION}</string>"));
+        assert!(non_test_src.contains("build.env(\"MACOSX_DEPLOYMENT_TARGET\", MACOS_MIN_VERSION)"));
     }
 }

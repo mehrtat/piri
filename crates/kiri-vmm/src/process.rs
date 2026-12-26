@@ -4,8 +4,9 @@
 //! `h<port>.sock`. Everything above this module is unchanged.
 
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver};
@@ -14,14 +15,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The same fields as on macOS, so callers build one `Config`. On Linux,
-/// `initrd` names the agent binary (`kiri-init`); kernel, disk, shares,
-/// memory and network fields do not apply: the host provides them.
+/// `initrd` names the agent binary (`kiri-init`) and `cmdline` holds its
+/// arguments; kernel, disk, shares, memory and network fields do not apply:
+/// the host provides them.
 #[derive(Debug)]
 pub struct Config {
     pub cpus: usize,
     pub memory_mib: u64,
     pub kernel: PathBuf,
     pub initrd: PathBuf,
+    /// Optional `O_PATH` descriptor pinned to the agent binary at daemon start
+    /// (design.md K1, Piece 3k-4): executed via `/proc/self/fd/<n>` so an
+    /// upgrade replacing the on-disk file still launches the daemon's own inode.
+    pub initrd_fd: Option<OwnedFd>,
     pub cmdline: String,
     pub console: Option<OwnedFd>,
     pub agent_port: u32,
@@ -29,6 +35,11 @@ pub struct Config {
     pub share: Option<crate::Share>,
     pub rosetta_tag: Option<String>,
     pub nat_mac: Option<String>,
+    pub nat_userspace: bool,
+    pub host_loopback: bool,
+    pub router_port: Option<fn(u16) -> bool>,
+    pub dns_resolver: Option<crate::DnsResolver>,
+    pub nested_virtualization: bool,
 }
 
 #[derive(Debug)]
@@ -39,6 +50,55 @@ pub enum Event {
     Stopped(Option<String>),
 }
 
+/// Lock-free (from `Vm`) handle that reports why the agent stopped, probing
+/// `child.try_wait()` immediately when `kiri-vm-reader` observes EOF before
+/// the background `watch` thread's next tick (#1444).
+#[derive(Clone)]
+pub struct StopReason {
+    reason: Arc<Mutex<Option<String>>>,
+    child: Arc<Mutex<Child>>,
+}
+
+impl std::fmt::Debug for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopReason").field("reason", &self.reason.lock().ok().and_then(|g| g.clone())).finish()
+    }
+}
+
+impl StopReason {
+    pub fn get(&self) -> Option<String> {
+        if let Some(why) = self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(why);
+        }
+        // `exit_files()` closes the control socket slightly before `exit_notify()`
+        // makes the zombie reapable by `waitpid(WNOHANG)`; retry briefly.
+        for i in 0..10 {
+            if let Ok(mut ch) = self.child.try_lock() {
+                match ch.try_wait() {
+                    Ok(Some(s)) => {
+                        let why = if s.success() {
+                            "the agent exited cleanly (status 0)".to_owned()
+                        } else {
+                            format!("the agent exited: {s}")
+                        };
+                        let mut slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(why.clone());
+                        }
+                        return slot.clone();
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Some(e.to_string()),
+                }
+            }
+            if i < 9 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.reason.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 #[derive(Debug)]
 pub struct Vm {
     dir: PathBuf,
@@ -47,6 +107,7 @@ pub struct Vm {
     closing: Arc<AtomicBool>,
     retired: bool,
     stopped: Arc<Mutex<OnStop>>,
+    stop_reason: Arc<Mutex<Option<String>>>,
 }
 
 /// See `Vm::on_stop`.
@@ -76,22 +137,79 @@ pub struct VsockStream {
 /// What `Vm::listen` calls for each connection the agent makes.
 pub type Handler = Box<dyn Fn(VsockStream) + Send + Sync>;
 
+/// Atomically records macOS `"vmm"` and nested-virtualization state (no-op on Linux).
+pub fn set_vmm_state(_vmm: Option<&str>, _nested: bool) {}
+
+/// Records the macOS `"vmm"` setting from `vm.json` (no-op on Linux).
+pub fn set_vmm_config(_vmm: Option<&str>) {}
+
+/// Records whether macOS nested virtualization is enabled (no-op on Linux).
+pub fn set_vmm_nested_config(_nested: bool) {}
+
+/// True when this host can run Piri's native macOS Hypervisor.framework backend.
+pub fn hvf_supported() -> bool {
+    false
+}
+
+/// True when Piri's native macOS Hypervisor.framework backend is active.
+pub fn hvf_active() -> bool {
+    false
+}
+
+/// Active backend name surfaced in `/info` and `kiri diag`.
+pub fn vmm_backend() -> &'static str {
+    "linux"
+}
+
 /// Rosetta is a macOS feature.
 pub fn rosetta_installed() -> bool {
     false
 }
 
+/// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
+pub fn nested_virtualization_supported_for(_vmm: Option<&str>) -> bool {
+    nested_virtualization_supported()
+}
+
+/// On Linux/WSL2, containers use the host kernel's `/dev/kvm` directly.
+pub fn nested_virtualization_supported() -> bool {
+    Path::new("/dev/kvm").exists()
+}
+
+/// Explanation when `/dev/kvm` is absent on a Linux/WSL2 host.
+pub fn nested_virtualization_unsupported_reason_for(_vmm: Option<&str>) -> &'static str {
+    nested_virtualization_unsupported_reason()
+}
+
+/// Explanation when `/dev/kvm` is absent on a Linux/WSL2 host.
+pub fn nested_virtualization_unsupported_reason() -> &'static str {
+    "/dev/kvm is not available on this host"
+}
+
 /// Watches the agent process: says when it exits, then runs the hook given
 /// to `Vm::on_stop`.
-fn watch(waiter: Arc<Mutex<Child>>, tx: mpsc::Sender<Event>, on_stop: Arc<Mutex<OnStop>>) -> io::Result<()> {
+fn watch(
+    waiter: Arc<Mutex<Child>>,
+    tx: mpsc::Sender<Event>,
+    on_stop: Arc<Mutex<OnStop>>,
+    stop_reason: Arc<Mutex<Option<String>>>,
+) -> io::Result<()> {
     std::thread::Builder::new().name("kiri-agent-wait".into()).spawn(move || loop {
         std::thread::sleep(Duration::from_millis(100));
         let status = waiter.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
-        let event = match status {
-            Ok(Some(s)) => Event::Stopped((!s.success()).then(|| format!("the agent exited: {s}"))),
+        let (reason, event) = match status {
+            Ok(Some(s)) => {
+                let why = if s.success() {
+                    "the agent exited cleanly (status 0)".to_owned()
+                } else {
+                    format!("the agent exited: {s}")
+                };
+                (why, Event::Stopped((!s.success()).then(|| format!("the agent exited: {s}"))))
+            }
             Ok(None) => continue,
-            Err(e) => Event::Stopped(Some(e.to_string())),
+            Err(e) => (e.to_string(), Event::Stopped(Some(e.to_string()))),
         };
+        *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
         let _ = tx.send(event);
         let hook = {
             let mut g = on_stop.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,8 +257,27 @@ impl Vm {
                 let _ = tx.send(Event::GuestConnected(OwnedFd::from(s)));
             }
         })?;
-        let mut cmd = Command::new(&cfg.initrd);
-        cmd.env("KIRI_AGENT_DIR", &dir).env_remove("KIRI_SOCKET");
+        let mut cmd = if let Some(ref fd) = cfg.initrd_fd {
+            let raw = fd.as_raw_fd();
+            let mut c = Command::new(format!("/proc/self/fd/{raw}"));
+            c.arg0("kiri-init");
+            // SAFETY: only async-signal-safe `fcntl(F_SETFD, 0)` in child so
+            // `/proc/self/fd/<raw>` stays open across `execve` resolution.
+            unsafe {
+                c.pre_exec(move || {
+                    if libc::fcntl(raw, libc::F_SETFD, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            c
+        } else {
+            Command::new(&cfg.initrd)
+        };
+        cmd.args(cfg.cmdline.split_whitespace().filter(|w| !w.starts_with("kiri.mirror_port=")))
+            .env("KIRI_AGENT_DIR", &dir)
+            .env_remove("KIRI_SOCKET");
         if let Some(data) = &cfg.disk {
             cmd.env("KIRI_AGENT_DATA", data);
         } else {
@@ -152,9 +289,11 @@ impl Vm {
             cmd.stdout(std::process::Stdio::null());
         }
         let child = Arc::new(Mutex::new(cmd.spawn().map_err(|e| io::Error::new(e.kind(), format!("starting {}: {e}", cfg.initrd.display())))?));
+        drop(cfg.initrd_fd);
         let stopped = Arc::new(Mutex::new(OnStop::default()));
-        watch(child.clone(), sender, stopped.clone())?;
-        Ok(Vm { dir, child, events, closing: Arc::new(AtomicBool::new(false)), retired: false, stopped })
+        let stop_reason = Arc::new(Mutex::new(None));
+        watch(child.clone(), sender, stopped.clone(), stop_reason.clone())?;
+        Ok(Vm { dir, child, events, closing: Arc::new(AtomicBool::new(false)), retired: false, stopped, stop_reason })
     }
 
     /// The folder of the agent's sockets, private to root, where it also
@@ -165,6 +304,12 @@ impl Vm {
 
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
         self.events.recv_timeout(timeout).ok()
+    }
+
+    /// Shared handle reporting the agent's exit status when it exits, so
+    /// the daemon can log why it stopped without locking the `Vm`.
+    pub fn stop_reason_handle(&self) -> StopReason {
+        StopReason { reason: self.stop_reason.clone(), child: self.child.clone() }
     }
 
     /// Runs `hook` once the agent process has exited (at once if it has).
@@ -300,7 +445,15 @@ mod tests {
             let dir = self.0.join(name);
             std::fs::create_dir(&dir).unwrap();
             let (_, events) = mpsc::channel();
-            Vm { dir, child: Arc::new(Mutex::new(child)), events, closing: Arc::new(AtomicBool::new(false)), retired: false, stopped: Default::default() }
+            Vm {
+                dir,
+                child: Arc::new(Mutex::new(child)),
+                events,
+                closing: Arc::new(AtomicBool::new(false)),
+                retired: false,
+                stopped: Default::default(),
+                stop_reason: Arc::new(Mutex::new(None)),
+            }
         }
     }
     impl Drop for Fixture {
@@ -365,7 +518,8 @@ mod tests {
         let child = Arc::new(Mutex::new(Command::new("/bin/sleep").arg("0.3").spawn().unwrap()));
         let (tx, events) = mpsc::channel();
         let on_stop = Arc::new(Mutex::new(OnStop::default()));
-        watch(child.clone(), tx, on_stop.clone()).unwrap();
+        let stop_reason = Arc::new(Mutex::new(None));
+        watch(child.clone(), tx, on_stop.clone(), stop_reason.clone()).unwrap();
         let (ran, seen) = mpsc::channel();
         let vm_like = |hook: Box<dyn FnOnce() + Send>| {
             let mut g = on_stop.lock().unwrap();

@@ -11,7 +11,8 @@
 //! window quits `kiri ui` as before. Either way the engine is a system
 //! service and keeps running.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io;
 use std::sync::mpsc;
@@ -22,9 +23,10 @@ use gtk::prelude::*;
 use javascriptcore::ValueExt;
 use webkit2gtk::{
     NavigationPolicyDecision, NavigationPolicyDecisionExt, PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequestExt, UserContentInjectedFrames, UserContentManager, UserContentManagerExt, UserScript,
-    UserScriptInjectionTime, WebView, WebViewExt,
+    UserScriptInjectionTime, WebProcessTerminationReason, WebView, WebViewExt,
 };
 
+use super::linux_activation::{self, Claim, Launch, Owner};
 use super::{Cmd, PAGE, engine, prefs};
 
 thread_local! {
@@ -32,16 +34,26 @@ thread_local! {
     static WEBVIEW: RefCell<Option<WebView>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<gtk::Window>> = const { RefCell::new(None) };
     /// The host just started loading the page: the one navigation let through.
-    static HOST_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HOST_LOAD: Cell<bool> = const { Cell::new(false) };
     /// Where a page made again (after the window let go of its own) sends
     /// its messages.
     static PAGE_TX: RefCell<Option<mpsc::Sender<Cmd>>> = const { RefCell::new(None) };
     /// Scripts for a page made again, kept until it says `ready`: the tray
     /// menu's container items show the window and send at once.
-    static QUEUED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static QUEUED: RefCell<Option<VecDeque<String>>> = const { RefCell::new(None) };
+    /// Rate-limits automatic reloads after `web-process-terminated`.
+    static RELOAD_GUARD: RefCell<super::ReloadGuard> = const { RefCell::new(super::ReloadGuard::new()) };
+    /// Set if the crash-loop guard paused reload so reopening the window tries again.
+    static NEEDS_RELOAD: Cell<bool> = const { Cell::new(false) };
     /// Set once the local HTML view finishes loading or posts its first bridge
     /// message; left false when `WebKitWebProcess` stalls in fontconfig (#1078).
-    static INITIAL_LOAD_DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INITIAL_LOAD_DONE: Cell<bool> = const { Cell::new(false) };
+    /// This process holds the session's window name (#1323).
+    static OWNER: RefCell<Option<Owner>> = const { RefCell::new(None) };
+    /// The current page has said `ready`, so a launch's view lands at once.
+    static PAGE_READY: Cell<bool> = const { Cell::new(false) };
+    /// A later launch's options, kept for the page's next `ready`.
+    static PENDING: RefCell<Option<Launch>> = const { RefCell::new(None) };
 }
 
 /// Before the page's own scripts: which system this is.
@@ -52,9 +64,17 @@ pub(super) const ICON_PNG: &[u8] = include_bytes!("../../../../brand/icon/png/pi
 /// `autostart` starts the engine as soon as the page has loaded; `view` picks
 /// the sidebar section to open on.
 pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
+    sync_appimage_desktop_entry();
     // The desktop file's name, before GTK starts: on Wayland it's the window's
     // app id, which is how the dock finds Piri's launcher and icon.
     glib::set_prgname(Some("kiri"));
+    glib::set_application_name(crate::flavor::APP.get());
+    // One window per session: a later launch hands its options (and Wayland/X11
+    // activation token) to the first and exits, before making a second window
+    // or tray icon (#1323).
+    if matches!(claim_window(&Launch::from_env(autostart, view.clone()))?, ClaimOutcome::Forwarded) {
+        return Ok(());
+    }
     crate::mcp::autostart();
     gtk::init().map_err(|e| io::Error::other(format!("no display to open the window on ({e})")))?;
     let (tx, rx) = mpsc::channel();
@@ -66,6 +86,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_title(crate::flavor::APP.get());
     if let Some(icon) = icon() {
+        gtk::Window::set_default_icon(&icon);
         window.set_icon(Some(&icon));
     }
     // 1280x800, never more than nine tenths of the screen, as on the Mac and Windows.
@@ -109,14 +130,111 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     Ok(())
 }
 
+enum ClaimOutcome {
+    Primary,
+    NoBus,
+    Forwarded,
+}
+
+/// Claims the session window name or forwards this launch to an existing owner.
+/// Returns `NoBus` when the session bus is unavailable so callers can keep a
+/// standalone window open instead of exiting without a replacement.
+fn claim_window(launch: &Launch) -> io::Result<ClaimOutcome> {
+    let conn = match gtk::gio::bus_get_sync(gtk::gio::BusType::Session, None::<&gtk::gio::Cancellable>) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::diag::warn!("session bus not reached; window not kept to one", error = e.to_string());
+            return Ok(ClaimOutcome::NoBus);
+        }
+    };
+    match linux_activation::claim(&conn, &linux_activation::bus_name(), launch, on_launch) {
+        Ok(Claim::Primary(owner)) => {
+            OWNER.with(|o| *o.borrow_mut() = Some(owner));
+            Ok(ClaimOutcome::Primary)
+        }
+        Ok(Claim::Forwarded) => Ok(ClaimOutcome::Forwarded),
+        Ok(Claim::Unanswered(e)) => Err(io::Error::other(format!("the open Piri window did not answer ({e})"))),
+        Err(e) => {
+            crate::diag::warn!("window name not claimed; opening alone", error = e.to_string());
+            Ok(ClaimOutcome::NoBus)
+        }
+    }
+}
+
+/// Another launch, on GTK's main thread: show this window and do as it asked.
+fn on_launch(launch: Launch) {
+    show_with_startup_id(launch.startup_id.clone());
+    if PAGE_READY.with(Cell::get) {
+        apply_launch(launch);
+    } else {
+        PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            let (prev_autostart, prev_view, prev_startup_id) = match p.take() {
+                Some(l) => (l.autostart, l.view, l.startup_id),
+                None => (false, None, None),
+            };
+            let autostart = launch.autostart || prev_autostart;
+            let view = launch.view.or(prev_view);
+            let startup_id = launch.startup_id.or(prev_startup_id);
+            *p = Some(Launch { autostart, view, startup_id });
+        });
+    }
+}
+
+/// A launch to a page already loaded: as `ready` would for the first.
+fn apply_launch(launch: Launch) {
+    if let Some(v) = launch.view {
+        let mut ev = String::from(r#"{"type":"view","view":"#);
+        super::json_str(&mut ev, &v);
+        ev.push('}');
+        super::emit(ev);
+    }
+    // The engine checks talk to its socket: off GTK's thread, so the window
+    // and later launches' D-Bus calls are answered meanwhile.
+    if launch.autostart
+        && let Some(tx) = PAGE_TX.with(|t| t.borrow().clone())
+    {
+        let _ = std::thread::Builder::new().name("kiri-launch".into()).spawn(move || super::connect_if_allowed(&tx, true));
+    }
+}
+
+/// A pending launch as `kiri ui` flags, after the original ones: the parser
+/// keeps `--start` and takes the last `--view`.
+fn replay_args(launch: &Launch) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if launch.autostart {
+        args.push("--start".into());
+    }
+    if let Some(v) = &launch.view {
+        args.push("--view".into());
+        args.push(v.into());
+    }
+    args
+}
+
 /// Self-heals when `WebKitWebProcess` stalls before loading the local window
 /// page due to a stale or corrupt user fontconfig cache (#1078): records a
 /// bypass stamp, spawns a clean `kiri-window` with `XDG_CACHE_HOME` isolated to
 /// `~/.kiri/cache/ui`, and tears down this stalled window cleanly.
 fn recover_from_fontconfig_stall(scan: &crate::fontconfig::CacheScan) {
-    if let Err(e) = crate::fontconfig::record_bypass_and_spawn(scan) {
+    // The replacement must own the window name, not hand its launch to this
+    // exiting process: let go of it first.
+    let held_name = OWNER.with(|o| o.borrow_mut().take()).map(|owner| owner.release()).is_some();
+    // Launches this process acknowledged go along to the replacement; kept
+    // here until it starts.
+    let pending = PENDING.with(|p| p.borrow().clone());
+    let replay = pending.as_ref().map(replay_args).unwrap_or_default();
+    if let Err(e) = crate::fontconfig::record_bypass_and_spawn(scan, &replay) {
         crate::diag::warn!("failed to restart window with isolated fontconfig cache", error = e);
-        return;
+        // Stay open if we reclaimed the name OR if the session bus became
+        // unavailable (no replacement started, so closing would leave no window).
+        // Only close when another window took the name and accepted our launch.
+        let _ = held_name;
+        match claim_window(&pending.unwrap_or_else(|| Launch::new(false, None))) {
+            Ok(ClaimOutcome::Primary | ClaimOutcome::NoBus) => return,
+            Ok(ClaimOutcome::Forwarded) => {}
+            Err(e) => crate::diag::warn!("pending launch not handed to the new window", error = e.to_string()),
+        }
     }
     WINDOW.with(|v| {
         if let Some(window) = v.borrow().as_ref() {
@@ -143,16 +261,27 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
     let content = UserContentManager::new();
     content.add_script(&UserScript::new(SHIM, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
     content.register_script_message_handler("kiri");
+    let initial_view = RefCell::new(view);
     content.connect_script_message_received(Some("kiri"), move |_, message| {
         INITIAL_LOAD_DONE.with(|d| d.set(true));
         if let Some(text) = message.js_value().map(|v| v.to_str()) {
             let text = text.to_string();
             // A page made again has loaded: what was sent meanwhile goes in now.
-            if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| m["cmd"] == "ready") {
+            let (view, autostart) = if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|m| m["cmd"] == "ready") {
                 for js in QUEUED.with(|q| q.borrow_mut().take()).unwrap_or_default() {
                     eval(js);
                 }
-            }
+                PAGE_READY.with(|r| r.set(true));
+                // A launch that came while the page loaded wins over the first.
+                let pending = PENDING.with(|p| p.borrow_mut().take());
+                let first = initial_view.borrow_mut().take();
+                match pending {
+                    Some(l) => (l.view.or(first), autostart || l.autostart),
+                    None => (first, autostart),
+                }
+            } else {
+                (None, autostart)
+            };
             super::handle(&text, &tx, autostart, view.as_deref());
         }
     });
@@ -193,9 +322,57 @@ fn make_webview(tx: mpsc::Sender<Cmd>, autostart: bool, view: Option<String>) ->
             INITIAL_LOAD_DONE.with(|d| d.set(true));
         }
     });
+    webview.connect_web_process_terminated(|webview, reason| {
+        recover_terminated_webview(webview, reason);
+    });
+    RELOAD_GUARD.with(|g| g.borrow_mut().reset());
+    load_page(&webview);
+    webview
+}
+
+/// Loads (or reloads) Piri's assembled local HTML page into `webview`.
+fn load_page(webview: &WebView) {
+    NEEDS_RELOAD.with(|n| n.set(false));
+    PAGE_READY.with(|r| r.set(false));
     HOST_LOAD.with(|h| h.set(true));
     webview.load_html(&super::assemble::page(PAGE, super::prefs()["lang"].as_str()), None);
-    webview
+}
+
+fn should_reload_termination_reason(reason: WebProcessTerminationReason) -> bool {
+    !matches!(reason, WebProcessTerminationReason::TerminatedByApi)
+}
+
+fn termination_reason_name(reason: WebProcessTerminationReason) -> &'static str {
+    match reason {
+        WebProcessTerminationReason::Crashed => "crashed",
+        WebProcessTerminationReason::ExceededMemoryLimit => "exceeded_memory_limit",
+        WebProcessTerminationReason::TerminatedByApi => "terminated_by_api",
+        _ => "unknown",
+    }
+}
+
+/// Recovers when WebKitGTK's `WebKitWebProcess` crashes or exceeds memory
+/// limits, guarded against crash loops.
+fn recover_terminated_webview(webview: &WebView, reason: WebProcessTerminationReason) {
+    // Ignore callbacks for a WebView already detached by `release_page` or
+    // `recover_from_fontconfig_stall`.
+    if !WEBVIEW.with(|w| w.borrow().as_ref().is_some_and(|cur| cur == webview)) {
+        return;
+    }
+    let why = termination_reason_name(reason);
+    if !should_reload_termination_reason(reason) {
+        crate::diag::warn!("web content process terminated by API; skipping reload", reason = why);
+        return;
+    }
+    let reload = RELOAD_GUARD.with(|g| {
+        QUEUED.with(|q| NEEDS_RELOAD.with(|n| super::prepare_terminated_reload(g, q, n)))
+    });
+    if reload {
+        crate::diag::warn!("web content process terminated; reloading window", reason = why);
+        load_page(webview);
+    } else {
+        crate::diag::warn!("web content process terminated repeatedly; pausing reload", reason = why);
+    }
 }
 
 /// The window closed with Settings → Closing the window → Close while the tray
@@ -208,6 +385,9 @@ fn release_page(window: &gtk::Window) {
     }
     let Some(webview) = WEBVIEW.with(|v| v.borrow_mut().take()) else { return };
     QUEUED.with(|q| *q.borrow_mut() = None);
+    NEEDS_RELOAD.with(|n| n.set(false));
+    PAGE_READY.with(|r| r.set(false));
+    RELOAD_GUARD.with(|g| g.borrow_mut().reset());
     window.remove(&webview);
     // SAFETY: `webview` was just removed from `window` and taken out of
     // `WEBVIEW`, so nothing queries it after `gtk_widget_destroy`.
@@ -308,6 +488,26 @@ fn icon() -> Option<Pixbuf> {
     loader.pixbuf()
 }
 
+/// When running from an AppImage, installs Piri's hicolor icons and a user
+/// `kiri.desktop` entry so Wayland docks, Alt-Tab, and app menus resolve the
+/// logo without a distro `kiri-ui` package.
+fn sync_appimage_desktop_entry() {
+    let Some(appdir) = crate::hostaccess::appdir() else { return };
+    let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let Some(data_dir) = super::xdg_data_dir(xdg.as_deref(), home.as_deref()) else { return };
+    let sys = [
+        std::path::Path::new("/usr/share/applications"),
+        std::path::Path::new("/usr/local/share/applications"),
+    ];
+    if let Err(e) = super::sync_appimage_desktop_at(&appdir, &appimage, &data_dir, &sys, ICON_PNG) {
+        crate::diag::warn!("appimage desktop entry sync failed", error = e.to_string());
+    }
+}
+
 /// Runs JavaScript in the page. Callable from any thread.
 /// The language setting changed: the page redraws its own words, and the
 /// GTK window draws none of its own.
@@ -315,14 +515,7 @@ pub(super) fn relang() {}
 
 pub(super) fn eval(js: String) {
     glib::MainContext::default().invoke(move || {
-        let js = QUEUED.with(|q| match q.borrow_mut().as_mut() {
-            Some(queued) => {
-                queued.push(js);
-                None
-            }
-            None => Some(js),
-        });
-        let Some(js) = js else { return };
+        let Some(js) = QUEUED.with(|q| super::queue_or_pass(&mut q.borrow_mut(), js)) else { return };
         WEBVIEW.with(|v| {
             if let Some(webview) = v.borrow().as_ref() {
                 webview.evaluate_javascript(&js, None, None, None::<&gtk::gio::Cancellable>, |_| {});
@@ -334,17 +527,33 @@ pub(super) fn eval(js: String) {
 /// Shows the window again (from the tray's click or Open Piri), making the
 /// page again if closing the window let go of it.
 pub(super) fn show() {
-    glib::MainContext::default().invoke(|| {
+    show_with_startup_id(None);
+}
+
+fn show_with_startup_id(startup_id: Option<String>) {
+    glib::MainContext::default().invoke(move || {
         WINDOW.with(|v| {
             if let Some(window) = v.borrow().as_ref() {
                 if WEBVIEW.with(|w| w.borrow().is_none())
                     && let Some(tx) = PAGE_TX.with(|t| t.borrow().clone())
                 {
                     let webview = make_webview(tx, false, None);
-                    QUEUED.with(|q| *q.borrow_mut() = Some(Vec::new()));
+                    QUEUED.with(|q| *q.borrow_mut() = Some(VecDeque::new()));
                     window.add(&webview);
                     webview.show();
                     WEBVIEW.with(|w| *w.borrow_mut() = Some(webview));
+                } else if NEEDS_RELOAD.with(Cell::get)
+                    && let Some(webview) = WEBVIEW.with(|w| w.borrow().clone())
+                    && RELOAD_GUARD.with(|g| g.borrow_mut().allow())
+                {
+                    crate::diag::warn!("reloading web content view on window reopen");
+                    QUEUED.with(|q| {
+                        q.borrow_mut().get_or_insert_with(VecDeque::new);
+                    });
+                    load_page(&webview);
+                }
+                if let Some(id) = startup_id.as_deref() {
+                    window.set_startup_id(id);
                 }
                 window.show();
                 window.present();
@@ -506,7 +715,7 @@ mod tests {
     use std::ptr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{FeatureApi, sym};
+    use super::{FeatureApi, Launch, replay_args, sym};
 
     #[test]
     fn sym_finds_loaded_symbols_and_rejects_missing_ones() {
@@ -608,5 +817,24 @@ mod tests {
         // SAFETY: `all` returns null so no pointer is dereferenced.
         unsafe { api.disable_damage_propagation(ptr::null_mut()) };
         assert_eq!(UNREFS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn termination_reasons_reload_crashes_and_oom_but_not_explicit_api_stop() {
+        use webkit2gtk::WebProcessTerminationReason;
+
+        assert!(super::should_reload_termination_reason(WebProcessTerminationReason::Crashed));
+        assert!(super::should_reload_termination_reason(WebProcessTerminationReason::ExceededMemoryLimit));
+        assert!(!super::should_reload_termination_reason(WebProcessTerminationReason::TerminatedByApi));
+        assert_eq!(super::termination_reason_name(WebProcessTerminationReason::Crashed), "crashed");
+        assert_eq!(super::termination_reason_name(WebProcessTerminationReason::ExceededMemoryLimit), "exceeded_memory_limit");
+        assert_eq!(super::termination_reason_name(WebProcessTerminationReason::TerminatedByApi), "terminated_by_api");
+    }
+
+    #[test]
+    fn fontconfig_replacement_replays_acknowledged_launch_flags() {
+        assert!(replay_args(&Launch::new(false, None)).is_empty());
+        assert_eq!(replay_args(&Launch::new(true, Some("images".into()))), ["--start", "--view", "images"]);
+        assert_eq!(replay_args(&Launch::new(false, Some("x y".into()))), Vec::<std::ffi::OsString>::new());
     }
 }

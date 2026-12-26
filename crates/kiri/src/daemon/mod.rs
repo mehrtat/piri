@@ -15,13 +15,24 @@ mod buildfetch;
 mod buildports;
 mod buildssh;
 mod caller;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod cgroups;
+pub(crate) mod cni;
+mod containerd;
+pub(crate) mod cri;
 mod daemon_json;
 pub mod dns;
 pub mod tls;
 pub mod proxy;
 pub(crate) mod domains;
 pub(crate) mod engine;
+mod events;
+mod filter;
 mod filters;
+mod gc;
+pub(crate) mod gpu;
+pub(crate) mod gpu_bridge;
+mod ingest;
 mod grpc;
 mod health;
 mod hostdisk;
@@ -31,22 +42,34 @@ mod hostetc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod hostroots;
 mod hostopts;
+pub(crate) mod keeperlink;
+pub(crate) mod keepers;
+mod spec;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod localtime;
 pub(crate) mod mirror;
-mod http;
+pub(crate) mod http;
 mod logfile;
+mod manifests;
+mod meta;
 mod names;
+pub mod pipedial;
 mod nativebuild;
+#[cfg(target_os = "linux")]
+pub(crate) mod netns;
 mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod nfs;
 mod ops;
+pub mod peer;
+pub(crate) mod pool;
 pub(crate) mod ports;
 mod pulls;
 pub(crate) mod rofs;
 mod seccomp;
 mod seccomp_names;
+mod selinux;
+pub(crate) mod statedb;
 mod storage;
 pub mod time;
 mod top;
@@ -158,6 +181,8 @@ fn sudo_uid_from(raw: Option<&std::ffi::OsStr>) -> Option<u32> {
 const RUN_DOCKER_SOCK: &str = "/run/docker.sock";
 #[cfg(target_os = "linux")]
 const VAR_RUN_DOCKER_SOCK: &str = "/var/run/docker.sock";
+#[cfg(target_os = "linux")]
+const NO_DOCKER_SOCK_MARKER: &str = "/etc/kiri/no-docker-sock";
 
 #[cfg(any(target_os = "linux", test))]
 fn path_occupied(path: &std::path::Path) -> bool {
@@ -169,10 +194,16 @@ fn path_occupied(path: &std::path::Path) -> bool {
 
 /// Best-effort links `/run/docker.sock -> /run/kiri/docker.sock` when neither
 /// `/run/docker.sock` nor `/var/run/docker.sock` exists (no file, socket, or
-/// symlink), matching `kiri.service`'s `ExecStartPost`.
+/// symlink) and `/etc/kiri/no-docker-sock` is absent (#1131), matching
+/// `kiri.service`'s `ExecStartPost`.
 #[cfg(any(target_os = "linux", test))]
-fn maybe_link_docker_sock(run_link: &std::path::Path, var_run_link: &std::path::Path, target: &std::path::Path) {
-    if path_occupied(run_link) || path_occupied(var_run_link) {
+fn maybe_link_docker_sock(
+    run_link: &std::path::Path,
+    var_run_link: &std::path::Path,
+    target: &std::path::Path,
+    no_sock_marker: &std::path::Path,
+) {
+    if path_occupied(no_sock_marker) || path_occupied(run_link) || path_occupied(var_run_link) {
         return;
     }
     let _ = std::os::unix::fs::symlink(target, run_link);
@@ -193,6 +224,25 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // SAFETY: geteuid cannot fail.
     #[cfg(target_os = "linux")]
     ensure_linux_root(unsafe { libc::geteuid() })?;
+    // A cri.toml it cannot read, or a node's unit with controllers in its
+    // own cgroup: exit 78, which node.conf keeps systemd from retrying.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = crate::node::check_at_start() {
+        diag::error!("engine did not start", error = &e);
+        std::process::exit(crate::node::EX_CONFIG);
+    }
+    // Piece 3v-1 (design.md K11): in node mode, refuse to start against any
+    // live keeper speaking a different KEEPER_PROTOCOL (exit 78 so systemd
+    // RestartPreventExitStatus=78 stops retry loops).
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let Err(mismatch) = keepers::check_all_protocols(&keepers::default_root())
+    {
+        let msg = mismatch.to_string();
+        eprintln!("kiri: {msg}");
+        diag::error!("keeper protocol mismatch", error = &msg);
+        std::process::exit(crate::node::EX_CONFIG);
+    }
     let t0 = Instant::now();
     raise_open_files();
     // In WSL a crash's core goes to Windows' %TEMP%\wsl-crashes, on the
@@ -204,6 +254,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         // dumpable again after their exec.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     }
+    engine::sync_vmm_config();
     // SIGINT/SIGTERM shut down cleanly: power the guest off, remove the socket.
     // Blocked before anything else starts a thread, so every thread inherits
     // it and one thread waits for them. A thread started before this (the
@@ -262,9 +313,6 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     {
         diag::warn!("could not repair /etc/localtime", error = e);
     }
-    if let Some(ref msg) = rofs::check_daemon_storage(None) {
-        diag::error!("storage filesystem is read-only", detail = msg);
-    }
     // On a Linux host the daemon runs as root; `KIRI_SOCKET_GROUP=kiri`
     // lets that group's users in, as the docker group does for dockerd.
     // Without an explicit group, root on Linux uses ordinary 0660 Unix
@@ -317,34 +365,54 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     };
 
     kiri_image::store::set_error_log(|message| diag::error!("image store", detail = message));
-    let root = match kiri_image::Store::default_root() {
-        Ok(root) => root,
-        Err(e) => match kiri_image::storage::unavailable(&e) {
-            Some(missing) => {
+    let observed_root = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let (root, store) = match store_before_serving(enrich_rofs, observed_root.clone()) {
+        Ok(store) => store,
+        Err(e) => {
+            if let Some(missing) = kiri_image::storage::unavailable(&e) {
                 return unavailable(
                     &listener,
                     socket,
                     set,
                     missing.to_owned(),
+                    false,
                     #[cfg(target_os = "linux")]
                     &gate,
                 );
             }
-            None => return Err(e),
-        },
-    };
-    let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
-    // With the native builder switched on, the store's checks are on from
-    // the start, and what a crash, a kill or a full disk left half-written
-    // goes before anything can use it (`Store::check` says exactly what it
-    // deletes). Switched off, start-up is what it was before the builder.
-    if nativebuild::enabled(None) {
-        store.use_native_checks();
-        let checked = Instant::now();
-        match store.check() {
-            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
-            Err(e) => diag::warn!("image store not checked", error = e),
+            // A data folder on a drive that is gone, asleep or waiting for
+            // macOS consent does not fail its open(2): it waits in the kernel,
+            // and the daemon hung there before it could log or answer (#1369).
+            // Serve what Settings -> Storage needs to offer Retry or Reset
+            // without touching the potentially blocked filesystem on this thread.
+            if e.kind() == io::ErrorKind::TimedOut {
+                let folder = observed_root
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .or_else(|| std::env::var_os("KIRI_DATA_DIR").map(PathBuf::from))
+                    .or_else(|| kiri_image::Store::os_default_root().ok())
+                    .unwrap_or_default();
+                diag::error!(
+                    "Piri's data folder did not answer: the engine waits for it, or for Settings -> Storage",
+                    folder = folder.display(),
+                    error = e
+                );
+                return unavailable(
+                    &listener,
+                    socket,
+                    set,
+                    folder,
+                    true,
+                    #[cfg(target_os = "linux")]
+                    &gate,
+                );
+            }
+            return Err(e);
         }
+    };
+    if let Some(ref msg) = rofs::check_daemon_storage(Some(&root)) {
+        diag::error!("storage filesystem is read-only", detail = msg);
     }
     // Before any container starts (the boot restarts some): on a Linux host
     // with AppArmor, Piri's profile is loaded now, once, and the build image
@@ -352,7 +420,10 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     // the very first sync.
     #[cfg(target_os = "linux")]
     apparmor::init(&state_dir()?);
+    #[cfg(target_os = "linux")]
+    selinux::init();
     mirror::init_listener();
+    gpu_bridge::init();
     let engine = engine::Engine::boot(store)
         .map_err(|e| enrich_rofs(e, Some(&root)))
         .inspect_err(|e| diag::error!("engine did not start", error = e))?;
@@ -362,6 +433,8 @@ pub fn run(_args: &[String]) -> io::Result<()> {
     storage::after_restart(&engine);
     // Crash files from earlier runs, if the person said they may go.
     diag::report::spawn_crash_sender(Duration::from_secs(30), Some(Duration::from_secs(6 * 3600)));
+    // Check for newer releases every 6 hours from the core daemon.
+    crate::update::spawn_daemon_recheck();
     // Container files in Finder, at ~/Kiri. A Linux host has them on its
     // own disk already.
     #[cfg(target_os = "macos")]
@@ -380,13 +453,52 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         hostroots::load();
         let _ = kiri_image::roots::trusted();
     });
+    // containerd's API and the CRI, on a socket beside docker.sock. The
+    // Docker API does not depend on it: if it cannot start, say so and go on.
+    #[cfg(target_os = "linux")]
+    if crate::node::node_mode()
+        && let Err(e) = crate::guest::pin_agent_binary()
+    {
+        diag::warn!("pinning kiri-init descriptor", error = e);
+    }
+    let ctrd_socket = match containerd::start(
+        engine.clone(),
+        #[cfg(target_os = "linux")]
+        gate.clone(),
+    ) {
+        Ok(path) => {
+            diag::info!("containerd API", socket = format!("unix://{}", path.display()));
+            Some(path)
+        }
+        Err(e) => {
+            diag::warn!("containerd API off", error = e);
+            None
+        }
+    };
+    // One collector for Docker's images and containerd's namespaces: a
+    // blob a namespace holds outlives Docker's removal of its image.
+    engine.store.set_keeper(gc::keeper(&engine));
+    gc::start(engine.clone());
+    // Images pulled before manifests were kept get theirs in the background.
+    manifests::start(engine.clone());
     // The managed BuildKit stops itself when builds have been idle a while.
     builder::watch(engine.clone());
     // What builds of an engine that stopped mid-build left (spools, staged
     // binds, downloads), before anything else is built.
     nativebuild::sweep_at_start();
+    // Sweep orphaned host blobs (e.g. from a crash during rmi) in the background
+    // so `engine ready` is never delayed.
+    {
+        let prune_engine = engine.clone();
+        let _ = std::thread::Builder::new().name("kiri-blob-prune".into()).spawn(move || {
+            let _ = prune_engine.prune_blobs();
+        });
+    }
     // A Kubernetes node the engine restarted gets its kubectl context.
     crate::k8s::sync_at_start();
+    // Log the daemon's proxy.json path and active proxy (and any problems in it)
+    // so `systemctl restart kiri` / `journalctl -u kiri` shows what is in use.
+    proxy::log_startup();
     // Piri Dev leaves *.kiri.local and ports 80 and 443 to the installed
     // Piri, unless given ports of its own (Settings → Domains, or
     // KIRI_HTTP_PORT and KIRI_HTTPS_PORT).
@@ -421,6 +533,7 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             std::path::Path::new(RUN_DOCKER_SOCK),
             std::path::Path::new(VAR_RUN_DOCKER_SOCK),
             std::path::Path::new(crate::client::SERVICE_SOCKET),
+            std::path::Path::new(NO_DOCKER_SOCK_MARKER),
         );
     }
 
@@ -460,6 +573,17 @@ pub fn run(_args: &[String]) -> io::Result<()> {
             ws.remove_socket_files();
         }
         crate::forge_mgr::shutdown_worker();
+        gpu_bridge::shutdown();
+        if let Some(s) = &ctrd_socket {
+            let _ = std::fs::remove_file(s);
+        }
+        #[cfg(target_os = "linux")]
+        if crate::node::node_mode() {
+            on_signal.detach();
+        } else {
+            on_signal.shutdown();
+        }
+        #[cfg(not(target_os = "linux"))]
         on_signal.shutdown();
         // Give the guest a moment to power off before the VM is released.
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -516,6 +640,20 @@ fn accept(
     let cap = open_conns_for(&who);
     #[cfg(target_os = "linux")]
     let container_engine = matches!(who, caller::Caller::Container).then(|| engine.clone());
+    // A container that mounts the whole run folder, not the socket, reaches
+    // the host's own socket: its connections are served as a container's, and
+    // counted with theirs.
+    #[cfg(target_os = "linux")]
+    let from_container = matches!(who, caller::Caller::Host).then(|| {
+        let (asked, served) = (engine.clone(), engine.clone());
+        FromContainer {
+            is: Box::new(move |conn| host_socket_caller(conn, &asked) == caller::Caller::Container),
+            cap: container_open_conns().clone(),
+            serve: std::sync::Arc::new(move |conn| {
+                let _ = api::serve(conn, served.clone(), caller::Caller::Container);
+            }),
+        }
+    });
     let engine = engine.clone();
     serve_each_inner(
         listener,
@@ -524,10 +662,33 @@ fn accept(
         gate,
         #[cfg(target_os = "linux")]
         container_engine,
+        #[cfg(target_os = "linux")]
+        from_container.as_ref(),
         std::sync::Arc::new(move |conn| {
             let _ = api::serve(conn, engine.clone(), who.clone());
         }),
     );
+}
+
+/// How the host's own socket tells a container's connections apart, and what
+/// serves them instead.
+#[cfg(target_os = "linux")]
+struct FromContainer {
+    is: Box<dyn Fn(&UnixStream) -> bool>,
+    cap: std::sync::Arc<ConnCap>,
+    serve: std::sync::Arc<dyn Fn(UnixStream) + Send + Sync>,
+}
+
+/// Who is at the other end of a connection on the host's own socket, by the
+/// cgroup of the process that made it, as cri.sock tells them apart. One
+/// whose credentials cannot be read is taken for a container.
+#[cfg(target_os = "linux")]
+fn host_socket_caller(conn: &UnixStream, engine: &engine::Engine) -> caller::Caller {
+    let Ok(peer) = peer::of(std::os::fd::AsFd::as_fd(conn)) else { return caller::Caller::Container };
+    let cgroup = peer.pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok());
+    caller::on_host_socket(peer.pid, cgroup.as_deref(), |cg| {
+        caller::in_container(cg, |id| engine.with_id(id, |_| ()).is_ok()) || containerd::in_registered_cgroup(cg)
+    })
 }
 
 /// Maximum concurrent open client connections from host or WSL callers, kept
@@ -665,6 +826,8 @@ fn serve_each_with(
         gate,
         #[cfg(target_os = "linux")]
         None,
+        #[cfg(target_os = "linux")]
+        None,
         serve,
     );
 }
@@ -674,10 +837,17 @@ fn serve_each_inner(
     cap: &std::sync::Arc<ConnCap>,
     #[cfg(target_os = "linux")] gate: &Option<std::sync::Arc<access::Gate>>,
     #[cfg(target_os = "linux")] container_engine: Option<std::sync::Arc<engine::Engine>>,
+    #[cfg(target_os = "linux")] from_container: Option<&FromContainer>,
     serve: std::sync::Arc<dyn Fn(UnixStream) + Send + Sync>,
 ) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
+        // Told apart here, before the process at the other end can be gone.
+        #[cfg(target_os = "linux")]
+        let (cap, serve) = match from_container {
+            Some(c) if (c.is)(&conn) => (&c.cap, &c.serve),
+            _ => (cap, &serve),
+        };
         let Some(permit) = cap.try_acquire() else {
             cap.warn_full();
             drop(conn);
@@ -713,6 +883,108 @@ fn serve_each_inner(
     }
 }
 
+/// How long the image store may take to open and answer a read-only index
+/// probe at start-up before the daemon serves the unavailable page instead.
+/// Generous for a real store on a slow drive; an open(2) stuck in the kernel
+/// never finishes by itself (#1369).
+pub(super) const STORE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Non-mutating read probe of the store's `images.db` and legacy
+/// `images.json`: exercises the exact `File::open` / `read` path on both files
+/// that hangs under a blocked volume or macOS TCC wait (#1369) without
+/// acquiring `INDEX_LOCK` or rewriting a corrupt index.
+fn probe_store_index(root: &std::path::Path) -> io::Result<()> {
+    for name in ["images.db", "images.json"] {
+        match std::fs::File::open(root.join(name)) {
+            Ok(mut f) => {
+                let mut buf = [0u8; 64];
+                let _ = io::Read::read(&mut f, &mut buf)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Opens the image store and runs its start-up check, returning it with its
+/// root.
+///
+/// The fast, non-mutating part (resolving the root, opening the store, and
+/// reading `images.json`) runs on a worker thread bounded by
+/// [`STORE_OPEN_TIMEOUT`] so an `open(2)` stuck in the kernel on an external
+/// drive or macOS consent wait drops to the unavailable page instead of
+/// hanging silently (#1369). `Store::check()` runs only after that probe
+/// succeeds, unbounded, so a detached check can never mutate the store while
+/// Retry or Reset is offered.
+fn store_before_serving(
+    enrich_rofs: impl Fn(io::Error, Option<&std::path::Path>) -> io::Error + Send + 'static,
+    observed_root: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+) -> io::Result<(PathBuf, kiri_image::Store)> {
+    let (root, store) = wait_bounded(STORE_OPEN_TIMEOUT, move || {
+        // Record the candidate data folder before `Store::default_root()` stats
+        // any custom-storage marker on an external volume, so a timeout during
+        // marker lookup still reports the exact chosen path (#1369).
+        if let Some(env_dir) = std::env::var_os("KIRI_DATA_DIR") {
+            *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(PathBuf::from(env_dir));
+        } else if let Ok(Some(choice)) = kiri_image::storage::read() {
+            *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(choice.path);
+        } else if let Ok(default) = kiri_image::Store::os_default_root() {
+            *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(default);
+        }
+        let root = kiri_image::Store::default_root()?;
+        *observed_root.lock().unwrap_or_else(|p| p.into_inner()) = Some(root.clone());
+        let store = kiri_image::Store::open(&root).map_err(|e| enrich_rofs(e, Some(&root)))?;
+        // A hung open(2)/read(2) on an external volume blocks this worker until
+        // `wait_bounded` times out (#1369), and a filesystem-returned ETIMEDOUT
+        // routes to the same timed-out recovery page; other immediate errors
+        // (such as permission denial) stay non-fatal warnings like `Store::check`.
+        if let Err(e) = probe_store_index(&root) {
+            if e.kind() == io::ErrorKind::TimedOut {
+                return Err(e);
+            }
+            diag::warn!(
+                "image store index probe failed",
+                folder = root.display(),
+                error = enrich_rofs(e, Some(&root))
+            );
+        }
+        Ok((root, store))
+    })?;
+    // With the native builder switched on, the store's checks are on from
+    // the start, and what a crash, a kill or a full disk left half-written
+    // goes before anything can use it (`Store::check` says exactly what it
+    // deletes). Switched off, start-up is what it was before the builder.
+    if nativebuild::enabled(None) {
+        store.use_native_checks();
+        let checked = Instant::now();
+        match store.check() {
+            Ok(repairs) => diag::info!("image store checked", ms = checked.elapsed().as_millis(), repairs = repairs.len()),
+            Err(e) => diag::warn!("image store not checked", error = e),
+        }
+    }
+    Ok((root, store))
+}
+
+/// Runs `wait` on a dedicated thread and returns `io::ErrorKind::TimedOut` if
+/// `timeout` elapses before it finishes, or `io::ErrorKind::Other` if the
+/// worker panics (#1369).
+pub(super) fn wait_bounded<T: Send + 'static>(timeout: Duration, wait: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("kiri-startup".into()).spawn(move || {
+        let _ = tx.send(wait());
+    })?;
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer in {} s", timeout.as_secs())))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("image store startup probe failed"))
+        }
+    }
+}
+
 /// The data folder chosen in Settings → Storage isn't there (its drive
 /// isn't connected): no empty store is made in its place, and the daemon
 /// stays up rather than exiting (launchd and systemd would only start it
@@ -723,6 +995,7 @@ fn unavailable(
     socket: PathBuf,
     set: libc::sigset_t,
     missing: PathBuf,
+    timed_out: bool,
     #[cfg(target_os = "linux")] gate: &Option<std::sync::Arc<access::Gate>>,
 ) -> io::Result<()> {
     diag::error!("Piri's data folder isn't available: the engine waits for it, or for Settings → Storage", folder = missing.display());
@@ -739,7 +1012,11 @@ fn unavailable(
         #[cfg(target_os = "linux")]
         gate,
         std::sync::Arc::new(move |conn| {
-            let _ = storage::serve_unavailable(conn, &missing);
+            let _ = if timed_out {
+                storage::serve_timed_out(conn, &missing)
+            } else {
+                storage::serve_unavailable(conn, &missing)
+            };
         }),
     );
     Ok(())
@@ -1194,6 +1471,34 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
 
+    /// The bounded start-up wait passes a quick answer through, preserves its
+    /// error, distinguishes a worker panic from a timeout, and gives up on a
+    /// call stuck in the kernel (#1369). Also verifies `probe_store_index` is
+    /// strictly non-mutating even when `images.json` is missing or corrupt.
+    #[test]
+    fn wait_bounded_gives_up_on_a_stuck_call() {
+        assert_eq!(wait_bounded(Duration::from_secs(5), || Ok(7)).unwrap(), 7);
+        let failed: io::Result<()> = wait_bounded(Duration::from_secs(5), || Err(io::Error::other("nope")));
+        assert_eq!(failed.unwrap_err().to_string(), "nope");
+        let stuck = wait_bounded(Duration::from_millis(10), || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        });
+        assert_eq!(stuck.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let panicked: io::Result<()> = wait_bounded(Duration::from_secs(5), || panic!("boom"));
+        assert_eq!(panicked.unwrap_err().kind(), io::ErrorKind::Other);
+
+        let dir = std::env::temp_dir().join(format!("kiri-probe-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(probe_store_index(&dir).is_ok(), "missing images.json is fine");
+        let idx = dir.join("images.json");
+        std::fs::write(&idx, b"{not valid json").unwrap();
+        assert!(probe_store_index(&dir).is_ok(), "corrupt images.json must not fail or be rewritten by probe");
+        assert_eq!(std::fs::read(&idx).unwrap(), b"{not valid json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn root_linux_default_socket_and_overrides() {
         assert_eq!(socket_path_for(None, true, Some(OsStr::new("/root"))).unwrap(), PathBuf::from("/run/kiri/docker.sock"));
@@ -1475,27 +1780,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("run/kiri")).unwrap();
         std::fs::create_dir_all(dir.join("var/run")).unwrap();
+        std::fs::create_dir_all(dir.join("etc/kiri")).unwrap();
         let target = dir.join("run/kiri/docker.sock");
         let run_link = dir.join("run/docker.sock");
         let var_run_link = dir.join("var/run/docker.sock");
+        let no_sock = dir.join("etc/kiri/no-docker-sock");
         std::fs::write(&target, "").unwrap();
 
         // Creates symlink when neither path is occupied, and removes it when pointing to target.
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), target);
         cleanup_docker_sock_symlink(&run_link, &target);
         assert!(!path_occupied(&run_link));
 
+        // Respects `/etc/kiri/no-docker-sock` when WSL socket integration was disabled (#1131).
+        std::fs::write(&no_sock, "").unwrap();
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
+        assert!(!path_occupied(&run_link), "no-docker-sock marker must suppress /run/docker.sock creation");
+        std::fs::remove_file(&no_sock).unwrap();
+
         // Does not overwrite an existing /var/run/docker.sock (file, socket, or dangling symlink).
         std::os::unix::fs::symlink("/mnt/wsl/kiri/sockets/Ubuntu/docker.sock", &var_run_link).unwrap();
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert!(!path_occupied(&run_link));
         std::fs::remove_file(&var_run_link).unwrap();
 
         // Does not overwrite or delete a /run/docker.sock owned by another engine.
         let other = dir.join("other.sock");
         std::os::unix::fs::symlink(&other, &run_link).unwrap();
-        maybe_link_docker_sock(&run_link, &var_run_link, &target);
+        maybe_link_docker_sock(&run_link, &var_run_link, &target, &no_sock);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), other);
         cleanup_docker_sock_symlink(&run_link, &target);
         assert_eq!(std::fs::read_link(&run_link).unwrap(), other);
