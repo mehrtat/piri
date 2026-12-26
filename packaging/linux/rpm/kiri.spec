@@ -362,6 +362,13 @@ exit 0
 /usr/libexec/kiri/cli-plugins/docker-compose
 /usr/libexec/kiri/cli-plugins/docker-buildx
 %endif
+%if 0%{?with_window}
+%dir /usr/lib/kiri
+/usr/lib/kiri/kiri-window
+%{_datadir}/applications/kiri.desktop
+%{_datadir}/icons/hicolor/*/apps/kiri.*
+%{_datadir}/metainfo/dev.kiri.Kiri.metainfo.xml
+%endif
 
 %changelog
 * Sun Oct 25 2026 Piri <kiri@canestack.com> - %{kiri_version}-1
