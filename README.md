@@ -539,11 +539,9 @@ See [docs/development.md](docs/development.md#architecture) for the architecture
 
 ## Roadmap
 
-The latest release is [0.3.4](docs/releases/0.3.4.md). Work merged on `main` since
-then includes the `hvf` default on macOS, `redb` state storage, a built-in Windows
-credential helper, and security hardening. The next milestone is
-[0.4.0](https://github.com/libracoder/kiri/milestone/8), which covers Coolify
-support. See [ROADMAP.md](ROADMAP.md).
+Next are more ways to share (Tailscale and Cloudflare Tunnel, in 0.3.0) and
+Coolify support (0.4.0). See [ROADMAP.md](ROADMAP.md) for what's in each
+release.
 
 ---
 

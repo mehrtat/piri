@@ -68,7 +68,6 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     // The desktop file's name, before GTK starts: on Wayland it's the window's
     // app id, which is how the dock finds Piri's launcher and icon.
     glib::set_prgname(Some("kiri"));
-    crate::mcp::autostart();
     glib::set_application_name(crate::flavor::APP.get());
     // One window per session: a later launch hands its options (and Wayland/X11
     // activation token) to the first and exits, before making a second window
@@ -76,6 +75,7 @@ pub fn run(autostart: bool, view: Option<String>) -> io::Result<()> {
     if matches!(claim_window(&Launch::from_env(autostart, view.clone()))?, ClaimOutcome::Forwarded) {
         return Ok(());
     }
+    crate::mcp::autostart();
     gtk::init().map_err(|e| io::Error::other(format!("no display to open the window on ({e})")))?;
     let (tx, rx) = mpsc::channel();
     let engine_tx = tx.clone();

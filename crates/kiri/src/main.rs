@@ -841,7 +841,7 @@ fn missing_shared_libs(trace: &str) -> Vec<String> {
 
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 fn missing_window_binary_message() -> &'static str {
-    "this Piri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
+    "this Piri has no window. It comes with the piri package for x86-64 (Debian, Ubuntu, Fedora); \
      piri-lite and the ARM packages are the engine and CLI only"
 }
 
@@ -1367,7 +1367,7 @@ mod tests {
     #[test]
     fn missing_window_binary_guides_kiri_ui_install() {
         let msg = super::missing_window_binary_message();
-        assert!(msg.contains("the kiri package"), "{msg}");
+        assert!(msg.contains("the piri package"), "{msg}");
         assert!(msg.contains("piri-lite"), "{msg}");
     }
 
