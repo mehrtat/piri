@@ -131,7 +131,9 @@ fn valid_sha256_hex(s: &str) -> bool {
 fn valid_msi_filename(name: &str) -> bool {
     name.len() > 4
         && name.len() <= 128
-        && name.starts_with("Kiri-")
+        // "Kiri-" is what releases ship today; "Piri-" is accepted first, so
+        // that installed copies can follow once releases take that name.
+        && (name.starts_with("Kiri-") || name.starts_with("Piri-"))
         && name.ends_with(".msi")
         && !name.contains("..")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -1650,6 +1652,10 @@ mod tests {
             super::allowed_msi_url("https://github.com/mehrtat/piri/releases/download/v0.9.5/Kiri-0.9.5-x86_64.msi", false).unwrap(),
             "Kiri-0.9.5-x86_64.msi"
         );
+        assert_eq!(
+            super::allowed_msi_url("https://github.com/mehrtat/piri/releases/download/v0.9.5/Piri-0.9.5-x86_64.msi", false).unwrap(),
+            "Piri-0.9.5-x86_64.msi"
+        );
         for bad in [
             "http://github.com/mehrtat/kiri/releases/download/v0.9.5/Kiri-0.9.5-x86_64.msi",
             "https://evil.example/mehrtat/kiri/releases/download/v0.9.5/Kiri-0.9.5-x86_64.msi",
@@ -1660,6 +1666,7 @@ mod tests {
             "https://github.com/mehrtat/kiri/releases/download/v0.9.5/other.exe",
             "https://github.com/mehrtat/kiri/releases/download/v0.9.5/Kiri-..msi",
             "https://github.com/mehrtat/kiri/releases/download/v0.9.5/setup.msi",
+            "https://github.com/mehrtat/piri/releases/download/v0.9.5/Qiri-0.9.5-x86_64.msi",
         ] {
             assert!(super::allowed_msi_url(bad, false).is_err(), "{bad}");
         }

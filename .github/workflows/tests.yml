@@ -229,7 +229,7 @@ jobs:
       # kiri-win includes crates/kiri/src/ui/compose.rs, whose unit tests run
       # the docker CLI and Compose offline. Install the exact versions Kiri for
       # Windows bundles, verified against crates/kiri/src/cli_pins.rs.
-      - name: The docker CLI and Compose Kiri ships
+      - name: The docker CLI and Compose Piri ships
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -290,7 +290,7 @@ jobs:
       # The window's Compose tests call the docker CLI and Compose, which a
       # macOS runner doesn't have. The same versions Kiri.app bundles, each checked
       # against its SHA-256 in crates/kiri/src/cli_pins.rs.
-      - name: The docker CLI and Compose Kiri ships
+      - name: The docker CLI and Compose Piri ships
         run: |
           pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
           read -r dv dsum <<< "$(pin DOCKER_CLI)"

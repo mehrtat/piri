@@ -63,7 +63,7 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - name: Engine (static musl)
         run: bash scripts/windows-engine.sh "$PWD" target/linux-x86_64-musl x86_64 release
-      - name: Kiri Linux, the WSL distro
+      - name: Piri Linux, the WSL distro
         run: sh scripts/kiri-linux.sh "$PWD" target/linux-x86_64-musl target/linux-x86_64-musl/kiri-linux.tar.gz x86_64
       - uses: actions/upload-artifact@v4
         with:
