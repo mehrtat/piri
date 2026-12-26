@@ -1,0 +1,337 @@
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::tui::screens;
+use crate::tui::theme::Depth;
+
+fn app() -> App {
+    let mut app = App::new(Theme { depth: Depth::Ansi256, ascii: false }, screens::registry(), "server1".to_owned());
+    app.start();
+    app.take_output();
+    app
+}
+
+fn lists() -> Value {
+    let container = |id: &str, name: &str, image: &str, state: &str, status: &str, project: &str| {
+        let mut labels = json!({});
+        if !project.is_empty() {
+            labels = json!({"com.docker.compose.project": project, "com.docker.compose.service": name});
+        }
+        json!({"Id": id, "Names": [format!("/{name}")], "Image": image, "State": state, "Status": status, "Labels": labels,
+               "Command": "docker-entrypoint.sh", "Ports": [{"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp", "IP": "0.0.0.0"}, {"PrivatePort": 80, "PublicPort": 8080, "Type": "tcp", "IP": "::"}]})
+    };
+    json!({"type": "lists", "containers": [
+        container("aaa111", "web", "nginx:alpine", "running", "Up 3 hours", "shop"),
+        container("bbb222", "db", "postgres:17", "running", "Up 3 hours (healthy)", "shop"),
+        container("ccc333", "job", "alpine", "exited", "Exited (0) 2 days ago", ""),
+    ], "images": [{}, {}], "volumes": [{}], "networks": [{}, {}, {}]})
+}
+
+/// An app as it is a moment after starting against a running engine.
+fn loaded() -> App {
+    let mut app = app();
+    app.event(json!({"type": "state", "state": "running"}));
+    app.event(json!({"type": "vm", "running": 2, "used_mib": 1200, "ceiling_mib": 8000}));
+    app.event(json!({"type": "about", "engine": "0.6.5"}));
+    app.event(lists());
+    app.take_output();
+    app
+}
+
+fn press(app: &mut App, code: KeyCode) -> Vec<Output> {
+    app.key(KeyEvent::from(code));
+    app.take_output()
+}
+
+fn chars(app: &mut App, text: &str) -> Vec<Output> {
+    text.chars().flat_map(|c| press(app, KeyCode::Char(c))).collect()
+}
+
+/// The commands among the outputs.
+fn sent(outputs: &[Output]) -> Vec<Value> {
+    outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Send(s) => Some(serde_json::from_str(s).unwrap()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.render(frame.area(), frame.buffer_mut())).unwrap();
+    let buffer = terminal.backend().buffer();
+    buffer.content.chunks(width as usize).map(|row| row.iter().map(|c| c.symbol()).collect::<String>().trim_end().to_owned()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn starting_says_ready_as_the_page_does() {
+    let mut app = App::new(Theme::default(), screens::registry(), String::new());
+    app.start();
+    assert_eq!(sent(&app.take_output()), [json!({"cmd": "ready"})]);
+}
+
+#[test]
+fn events_reach_the_screens_and_the_frame() {
+    let mut app = loaded();
+    let text = screen(&mut app, 120, 30);
+    for part in ["running", "0.6.5", "server1", "2 running", "Containers", "3", "Images", "web", "db", "job", "shop", "other"] {
+        assert!(text.contains(part), "no {part}:\n{text}");
+    }
+    app.event(json!({"type": "notice", "kind": "error", "text": "port is already allocated"}));
+    assert!(screen(&mut app, 120, 30).contains("port is already allocated"));
+    app.tick(Instant::now() + Duration::from_secs(60));
+    assert!(!screen(&mut app, 120, 30).contains("port is already allocated"), "toasts go away");
+}
+
+#[test]
+fn an_engine_that_does_not_answer_opens_setup_unless_the_person_has_moved() {
+    let mut app = app();
+    app.event(json!({"type": "state", "state": "stopped", "error": "Piri's engine isn't running"}));
+    assert_eq!(app.current_id(), "setup");
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("isn't running") && text.contains("systemctl enable --now kiri"), "{text}");
+
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char(']'));
+    app.event(json!({"type": "state", "state": "stopped", "error": "gone"}));
+    assert_eq!(app.current_id(), "images");
+}
+
+#[test]
+fn a_refused_socket_shows_the_checklist_and_its_fix_runs_only_after_yes() {
+    let mut app = app();
+    app.event(json!({"type": "onboarding", "ready": false, "checks": {"engine": "ok", "running": "ok", "access": "no", "docker": "off", "builds": "off"}}));
+    assert_eq!(app.current_id(), "setup");
+    assert!(screen(&mut app, 100, 30).contains("access"));
+    let out = chars(&mut app, "g");
+    assert!(out.is_empty(), "asks first: {out:?}");
+    let out = press(&mut app, KeyCode::Char('y'));
+    assert!(matches!(&out[..], [Output::External(External::Run { argv })] if argv[..3] == ["sudo", "usermod", "-aG"]), "{out:?}");
+}
+
+#[test]
+fn keys_move_between_the_sidebar_and_the_screens() {
+    let mut app = loaded();
+    assert_eq!((app.current_id(), app.focus), ("containers", Focus::Content));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus, Focus::Sidebar);
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.current_id(), "images");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.focus, Focus::Content);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.focus, Focus::Sidebar);
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('['));
+    assert_eq!(app.current_id(), "setup", "wraps around");
+    press(&mut app, KeyCode::Char(']'));
+    assert_eq!(app.current_id(), "containers");
+    assert_eq!(press(&mut app, KeyCode::Char('q')), [Output::Quit]);
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(app.take_output(), [Output::Quit]);
+}
+
+#[test]
+fn the_palette_goes_to_a_screen_and_runs_an_action() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "go vol");
+    assert!(screen(&mut app, 100, 30).contains("Go to Volumes"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.current_id(), "volumes");
+    press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "quit");
+    assert_eq!(press(&mut app, KeyCode::Enter), [Output::Quit]);
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "restart");
+    let out = press(&mut app, KeyCode::Enter);
+    assert_eq!(sent(&out), [json!({"cmd": "container", "action": "restart", "id": "bbb222"})]);
+}
+
+#[test]
+fn the_help_lists_the_screens_keys() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char('?'));
+    let text = screen(&mut app, 100, 40);
+    assert!(text.contains("restart") && text.contains("command palette"), "{text}");
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!screen(&mut app, 100, 40).contains("command palette"), "q closes the help, not the program");
+}
+
+#[test]
+fn the_filter_narrows_the_list_and_esc_clears_it() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char('/'));
+    assert!(chars(&mut app, "nginx").is_empty(), "typed, not acted on");
+    let text = screen(&mut app, 120, 30);
+    assert!(text.contains("web") && !text.contains("postgres"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    let out = press(&mut app, KeyCode::Char('S'));
+    assert_eq!(sent(&out), [json!({"cmd": "container", "action": "stop", "id": "aaa111"})]);
+    press(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app, 120, 30).contains("postgres"));
+    assert_eq!(app.focus, Focus::Content);
+}
+
+#[test]
+fn removing_needs_a_y_and_takes_every_marked_one() {
+    let mut app = loaded();
+    chars(&mut app, "  d");
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Remove 2 containers") && text.contains("stopped by force"), "{text}");
+    assert!(press(&mut app, KeyCode::Enter).is_empty(), "Enter removes nothing");
+    let out = press(&mut app, KeyCode::Char('y'));
+    assert_eq!(
+        sent(&out),
+        [json!({"cmd": "container", "action": "remove", "id": "bbb222"}), json!({"cmd": "container", "action": "remove", "id": "aaa111"})]
+    );
+    chars(&mut app, "d");
+    assert!(chars(&mut app, "n").is_empty());
+    assert!(sent(&press(&mut app, KeyCode::Char('y'))).is_empty(), "the dialog is gone");
+}
+
+#[test]
+fn kill_asks_and_goes_to_the_engine_and_rename_takes_a_name() {
+    let mut app = loaded();
+    assert!(chars(&mut app, "K").is_empty());
+    let out = press(&mut app, KeyCode::Char('y'));
+    assert_eq!(out, [Output::Api { method: "POST", path: "/containers/bbb222/kill".into(), body: None, tag: "kill".into() }]);
+    chars(&mut app, "n");
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    chars(&mut app, "primary");
+    assert_eq!(sent(&press(&mut app, KeyCode::Enter)), [json!({"cmd": "container", "action": "rename", "id": "bbb222", "name": "primary"})]);
+    app.event(json!({"type": "tui-api", "ok": false, "error": "container is not running"}));
+    assert!(screen(&mut app, 100, 30).contains("container is not running"));
+}
+
+#[test]
+fn streams_run_only_while_their_tab_is_shown() {
+    let mut app = loaded();
+    // Enter opens the detail; l would go straight to the logs.
+    assert_eq!(sent(&press(&mut app, KeyCode::Enter)), [json!({"cmd": "inspect", "id": "bbb222"})]);
+    assert_eq!(sent(&press(&mut app, KeyCode::Char('2'))), [json!({"cmd": "logs", "id": "bbb222"})]);
+    assert_eq!(sent(&press(&mut app, KeyCode::Tab)), [json!({"cmd": "logsstop"}), json!({"cmd": "stats", "id": "bbb222"})]);
+    press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "go images");
+    assert_eq!(sent(&press(&mut app, KeyCode::Enter)), [json!({"cmd": "statsstop"})]);
+    press(&mut app, KeyCode::Char('['));
+    assert_eq!(app.current_id(), "containers");
+}
+
+#[test]
+fn nothing_from_the_engine_drives_the_terminal() {
+    let mut app = loaded();
+    let mut evil = lists();
+    evil["containers"][0]["Names"][0] = "/web\u{1b}]0;owned\u{7}\u{1b}[2J\u{202e}".into();
+    evil["containers"][0]["Status"] = "Up\r\n\u{9b}31m".into();
+    app.event(evil);
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('l'));
+    app.event(json!({"type": "logs", "id": "aaa111", "parts": [{"e": false, "t": "\u{1b}[31mred\u{1b}[0m \u{1b}]52;c;cHdu\u{7}\u{1b}[?1049l done\n"}]}));
+    app.event(json!({"type": "notice", "kind": "error", "text": "bad \u{1b}[2J thing"}));
+    let text = screen(&mut app, 140, 40);
+    assert!(text.contains("red  done"), "{text}");
+    assert!(!text.chars().any(|c| c != '\n' && crate::tui::text::dangerous(c)), "{text:?}");
+    assert!(!text.contains("cHdu") && !text.contains("1049"), "{text}");
+}
+
+#[test]
+fn the_same_events_draw_the_same_frame() {
+    let mut app = loaded();
+    let before = screen(&mut app, 100, 30);
+    // The engine thread repeats these every two seconds.
+    app.event(json!({"type": "vm", "running": 2, "used_mib": 1200, "ceiling_mib": 8000}));
+    app.event(json!({"type": "state", "state": "running"}));
+    app.event(lists());
+    app.tick(Instant::now());
+    assert_eq!(screen(&mut app, 100, 30), before);
+}
+
+#[test]
+fn at_80x24_the_list_fits_and_the_detail_opens_over_it() {
+    let mut app = loaded();
+    let list = screen(&mut app, 80, 24);
+    for part in ["Containers 2/3 running", "web", "db", "job", "Setup", "WORKLOADS", "help", "quit"] {
+        assert!(list.contains(part), "no {part}:\n{list}");
+    }
+    assert!(!list.contains("Overview"), "{list}");
+    press(&mut app, KeyCode::Enter);
+    app.event(json!({"type": "inspect", "id": "bbb222", "info": {"Created": "2026-12-01", "Config": {"Env": ["POSTGRES_PASSWORD=hunter2", "PGDATA=/var/lib"]}}}));
+    let detail = screen(&mut app, 80, 24);
+    assert!(detail.contains("Overview") && detail.contains("postgres:17") && !detail.contains("nginx"), "{detail}");
+    press(&mut app, KeyCode::Char('5'));
+    let env = screen(&mut app, 80, 24);
+    assert!(env.contains("PGDATA=/var/lib") && env.contains("POSTGRES_PASSWORD=") && !env.contains("hunter2"), "{env}");
+    press(&mut app, KeyCode::Char('4'));
+    press(&mut app, KeyCode::Char('G'));
+    assert!(!screen(&mut app, 80, 24).contains("hunter2"), "inspect masks them too");
+    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Char('x'));
+    assert!(screen(&mut app, 80, 24).contains("hunter2"));
+    press(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app, 80, 24).contains("nginx"), "back to the list");
+}
+
+#[test]
+fn a_wide_terminal_shows_the_detail_beside_the_list() {
+    let mut app = loaded();
+    // The first frame finds the room; the tick fills the pane.
+    screen(&mut app, 140, 40);
+    app.tick(Instant::now());
+    assert_eq!(sent(&app.take_output()), [json!({"cmd": "inspect", "id": "bbb222"})]);
+    let text = screen(&mut app, 140, 40);
+    // The tabs that do not fit are announced.
+    for part in ["Overview", "postgres:17", "nginx:alpine", "NAME", "IMAGE", "UPTIME", "3h", "exit 0", "›"] {
+        assert!(text.contains(part), "no {part}:\n{text}");
+    }
+    assert_eq!(sent(&press(&mut app, KeyCode::Char('j'))), [json!({"cmd": "inspect", "id": "aaa111"})], "the pane follows the cursor");
+}
+
+#[test]
+fn ascii_mode_draws_nothing_above_ascii() {
+    let mut app = App::new(Theme { depth: Depth::None, ascii: true }, screens::registry(), "پیری".to_owned());
+    app.event(lists());
+    for size in [(80, 24), (140, 40)] {
+        let text = screen(&mut app, size.0, size.1);
+        assert!(text.is_ascii(), "{text}");
+    }
+}
+
+#[test]
+fn a_tiny_terminal_is_told_so() {
+    let mut app = loaded();
+    assert!(screen(&mut app, 19, 5).contains("Terminal too small"));
+    for (w, h) in [(20, 6), (40, 10), (60, 8), (200, 60)] {
+        screen(&mut app, w, h);
+        press(&mut app, KeyCode::Char('?'));
+        screen(&mut app, w, h);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char(':'));
+        screen(&mut app, w, h);
+        press(&mut app, KeyCode::Esc);
+    }
+}
+
+/// Writes the containers screen as text to `PIRI_TUI_SNAPSHOT`, to look at.
+#[test]
+fn snapshot() {
+    let Some(path) = std::env::var_os("PIRI_TUI_SNAPSHOT") else { return };
+    let mut app = loaded();
+    screen(&mut app, 120, 35);
+    app.tick(Instant::now());
+    app.event(json!({"type": "inspect", "id": "bbb222", "info": {"Created": "2026-12-26T08:00:00Z", "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}}, "State": {"Health": {"Status": "healthy"}}}}));
+    for i in 0..10u64 {
+        for (id, share) in [("aaa111", 3 + i * i), ("bbb222", 40 - i * 3)] {
+            app.event(json!({"type": "tui-stats", "id": id, "stats": {
+                "cpu_stats": {"cpu_usage": {"total_usage": i * share}, "system_cpu_usage": i * 100},
+                "memory_stats": {"usage": (80 + i) << 20, "stats": {"inactive_file": 0}}}}));
+        }
+    }
+    std::fs::write(path, screen(&mut app, 120, 35) + "\n").unwrap();
+}
