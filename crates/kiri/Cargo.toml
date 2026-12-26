@@ -22,8 +22,9 @@ kiri-share-proto = { path = "../kiri-share-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-# gzip uploads to PUT /containers/{id}/archive (DDEV sends them).
+# gzip uploads to PUT /containers/{id}/archive (DDEV sends them) and .kpkg plugin bundles.
 flate2 = "1"
+tar = "0.4"
 # zstd uploads to the same endpoints: the decoder the guest unpacks layers with.
 ruzstd = "0.9"
 # HTTP(S) client of the update check, and of the native builder's `ADD <url>`
@@ -38,14 +39,35 @@ ring = "0.17"
 # The `name` filter is a regular expression in Docker (k3d sends `^[/]?name$`).
 # regex-lite: RE2 syntax like Go's regexp, without the Unicode tables' size.
 regex-lite = "0.1"
+# kiri-plugin.toml, a plugin's manifest (plugins/manifest.rs): read only.
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# WebAssembly sandbox for Piri plugins (plugins/wasm.rs).
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 libc = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 kiri-vmm = { path = "../kiri-vmm" }
+# Single-file copy-on-write embedded KV store for daemon state (`state.db`:
+# containers, volumes, volume sizes, user networks). Avoids per-save temp+rename
+# churn on separate `.json` files.
+redb = "5.0.1"
+# containerd's gRPC API and the CRI on the daemon's cri.sock
+# (daemon/containerd): tonic's HTTP/2 server on a current-thread tokio
+# runtime of its own. No TLS, no client.
+kiri-api-proto = { path = "../kiri-api-proto" }
+tonic = { version = "0.14.9", default-features = false, features = ["server", "router", "codegen"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "net", "sync", "time"] }
+tokio-stream = { version = "0.1.17", default-features = false }
+prost = { version = "0.14.4", default-features = false, features = ["std"] }
+prost-types = { version = "0.14.4", default-features = false, features = ["std"] }
+# SPDY's header blocks (CRI streaming): inflate with a preset dictionary,
+# which flate2's Rust backend does not offer. Already in the tree through flate2.
+miniz_oxide = "0.9"
 kiri-zstd = { path = "../kiri-zstd" }
-tar = "0.4"
+# Compose preflight and CDI YAML spec parsing without alias expansion.
+saphyr-parser = "0.4.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
@@ -64,6 +86,10 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std"
 gtk = { version = "0.18", optional = true }
 webkit2gtk = { version = "2.0", optional = true, features = ["v2_40"] }
 javascriptcore-rs = { version = "1", optional = true }
+
+# Built-in `docker-credential-wincred` multicall helper (credhelper.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 # The tests read back the tar archives the managed builder writes on Windows too.
 [target.'cfg(not(unix))'.dev-dependencies]

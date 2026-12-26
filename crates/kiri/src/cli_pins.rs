@@ -117,11 +117,11 @@ impl MacArch {
 
 /// Piri Forge standalone build engine (`kiri-forge`), bundled in Kiri.app
 /// and Piri for Windows (WSL2). Verified against its pinned SHA-256 before unpacking.
-pub const FORGE_VERSION: &str = "0.1.1";
-pub const FORGE_DARWIN_ARM64: (&str, &str) = (FORGE_VERSION, "4adf4d9d83c18d215920472f382714bd8b70d7d98c65431609eb92343ce8f89d");
-pub const FORGE_DARWIN_X86_64: (&str, &str) = (FORGE_VERSION, "a86c30b349ca3e3be6fed2bcbf4f95a0cc464cf5372b0772a74e4b9858a85925");
-pub const FORGE_LINUX_AARCH64: (&str, &str) = (FORGE_VERSION, "93c9314e678a431f8c911bfcdd9fd6ad143089292e3d2357b6136debb472bfa9");
-pub const FORGE_LINUX_X86_64: (&str, &str) = (FORGE_VERSION, "b8da0457c4dc5a3d794327e71e8974d0600aa0e225f66ed68c28dc590dbf7ae7");
+pub const FORGE_VERSION: &str = "0.1.5";
+pub const FORGE_DARWIN_ARM64: (&str, &str) = (FORGE_VERSION, "7f47453dc3544b4c196b80593ac5d3f06c535317b4cd9f3c8350543373684989");
+pub const FORGE_DARWIN_X86_64: (&str, &str) = (FORGE_VERSION, "a7f806c122d6bcb21792c7dfe909d5565369d09d282f4346b438ec9e229dbd53");
+pub const FORGE_LINUX_AARCH64: (&str, &str) = (FORGE_VERSION, "e7c4f36d61306305f35ec69d730461c57cbf2c12aa01c077c79af4c606166961");
+pub const FORGE_LINUX_X86_64: (&str, &str) = (FORGE_VERSION, "d04a71d509112e3a895ac457f072b9d32dcbcede8f0378c0c855fa122740c5f6");
 
 pub fn forge_archive_name(version: &str, pair: &str) -> String {
     format!("kiri-forge-{version}-{pair}.tar.gz")
@@ -138,18 +138,6 @@ pub fn forge_url(version: &str, pair: &str) -> String {
 pub const LINUX_DOCKER_CLI: (&str, &str) = ("29.9.2", "9ac225999fd5e863f7694c728ef23d480616b1e5639328fa309befd4243d69eb");
 pub const LINUX_COMPOSE: (&str, &str) = ("v5.8.0", "b8840f5008c447f41fce0a57ae3adeab42c89b1eb6e6012524bcabbfb4ffbaf6");
 pub const LINUX_BUILDX: (&str, &str) = ("v0.38.1", "e25d5cd675092bb5d1d03632fdc46cdf3fede7b514dc5f023a105e00d3ce5ad4");
-
-pub fn linux_docker_url(v: &str) -> String {
-    format!("https://download.docker.com/linux/static/stable/x86_64/docker-{v}.tgz")
-}
-
-pub fn linux_compose_url(v: &str) -> String {
-    format!("https://github.com/docker/compose/releases/download/{v}/docker-compose-linux-x86_64")
-}
-
-pub fn linux_buildx_url(v: &str) -> String {
-    format!("https://github.com/docker/buildx/releases/download/{v}/buildx-{v}.linux-amd64")
-}
 
 /// The same versions for Linux arm64, in the arm64 `kiri` .deb and .rpm,
 /// from the same places (packaging/linux/fetch-cli.sh).

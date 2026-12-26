@@ -131,21 +131,87 @@ getent group kiri >/dev/null || groupadd --system kiri
 exit 0
 
 %post
+# Label kiri and kiri-init as container_runtime_exec_t on SELinux hosts with
+# container-selinux so systemd launches kiri.service in container_runtime_t
+# (matching containerd, crio, runc, and podman and permitting spc_t transitions
+# for privileged pods). Guarded so installroots or hosts without container-selinux
+# never fail.
+if [ -e /sys/fs/selinux/enforce ]; then
+  if command -v semanage >/dev/null 2>&1; then
+    (semanage fcontext -a -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null \
+      || semanage fcontext -m -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null) || :
+    restorecon -F /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || :
+  elif command -v chcon >/dev/null 2>&1; then
+    chcon -t container_runtime_exec_t /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || :
+  fi
+fi
 # NetworkManager reads conf.d when it starts or is told to: without this,
 # kiri.conf there would wait for the next boot. Guarded so installroots and
 # containers without a live NetworkManager don't block on D-Bus.
 if [ -d /run/systemd/system ] && systemctl is-active -q NetworkManager.service; then
   nmcli general reload conf >/dev/null 2>&1 || :
 fi
+# If an AppImage previously installed its unit under /etc/systemd/system/kiri.service
+# pointing at /usr/local/bin/kiri (with standard kiri group, not a custom WSL unit),
+# remove that shadow unit and the AppImage-managed /usr/local copies so the packaged
+# unit and /usr/bin/kiri take over cleanly.
+APPIMAGE_REPLACED=0
+APPIMAGE_REENABLE=0
+if [ -f /etc/systemd/system/kiri.service ] \
+   && grep -qx 'ExecStart=/usr/local/bin/kiri daemon' /etc/systemd/system/kiri.service 2>/dev/null \
+   && grep -qx 'Environment=KIRI_SOCKET_GROUP=kiri' /etc/systemd/system/kiri.service 2>/dev/null; then
+  echo "Piri: replacing AppImage service (/etc/systemd/system/kiri.service) with packaged service."
+  if [ "$(readlink /etc/systemd/system/multi-user.target.wants/kiri.service 2>/dev/null)" = /etc/systemd/system/kiri.service ]; then
+    APPIMAGE_REENABLE=1
+  fi
+  rm -f /etc/systemd/system/kiri.service
+  rm -f /usr/local/bin/kiri /usr/local/bin/kiri-init
+  if [ "$(readlink /usr/local/bin/kiri-forge 2>/dev/null)" = kiri ] \
+     || { [ -f /usr/bin/kiri-forge ] && cmp -s /usr/local/bin/kiri-forge /usr/bin/kiri-forge 2>/dev/null; }; then
+    rm -f /usr/local/bin/kiri-forge
+    if [ "$(readlink /usr/local/bin/kfg 2>/dev/null)" = kiri-forge ]; then
+      rm -f /usr/local/bin/kfg
+    fi
+  fi
+%if 0%{?with_cli}
+  for l in /usr/local/bin/docker /usr/local/lib/docker/cli-plugins/docker-compose /usr/local/lib/docker/cli-plugins/docker-buildx; do
+    case "$(readlink "$l" 2>/dev/null)" in /usr/local/lib/kiri/cli/*) rm -f "$l" ;; esac
+  done
+  rm -rf /usr/local/lib/kiri/cli
+  rmdir /usr/local/lib/kiri 2>/dev/null || :
+%endif
+  if [ -f /usr/lib/NetworkManager/conf.d/kiri.conf ] && [ -f /etc/NetworkManager/conf.d/kiri.conf ]; then
+    rm -f /etc/NetworkManager/conf.d/kiri.conf
+  fi
+  APPIMAGE_REPLACED=1
+fi
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload >/dev/null 2>&1 || :
+  if [ "$APPIMAGE_REENABLE" = 1 ]; then
+    systemctl reenable kiri.service >/dev/null 2>&1 || :
+  fi
   # Not started or enabled: it starts when someone sets Piri up (the window's
-  # Allow access, or `kiri host-access`). An upgrade ($1 >= 2) restarts a
-  # running engine on the new binary, as the Mac and Windows apps do after
-  # an update; its containers stop, and those with a restart policy start again.
-  if [ "$1" -ge 2 ] && systemctl is-active -q kiri.service; then
-    echo "Piri is upgraded: restarting the engine on the new version."
-    systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+  # Allow access, or `kiri host-access`). In node mode, check keeper protocols
+  # first: same protocol restarts daemon (pods survive); protocol bump leaves
+  # the old Piri running and prints drain steps (design.md K11 / Piece 3p).
+  if { [ "$1" -ge 2 ] || [ "$APPIMAGE_REPLACED" = 1 ]; } && systemctl is-active -q kiri.service; then
+    if grep -Eq '^[[:space:]]*node[[:space:]]*=[[:space:]]*true([[:space:]]|#|$)' /etc/kiri/cri.toml 2>/dev/null; then
+      if /usr/bin/kiri keeper check >/dev/null 2>&1; then
+        echo "Piri is upgraded (node mode, compatible keeper protocol): restarting daemon (pods stay running)."
+        rm -f /run/kiri-keeper/upgrade-pending 2>/dev/null || :
+        systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+      else
+        echo "Piri is upgraded, but running pod keepers use a different protocol."
+        echo "Leaving the existing Piri running so pods stay up. Drain this node, then restart keepers:"
+        echo "  kubectl drain <node> --ignore-daemonsets"
+        echo "  sudo kiri keeper restart"
+        mkdir -p /run/kiri-keeper 2>/dev/null || :
+        printf 'upgrade_pending=1\n' > /run/kiri-keeper/upgrade-pending 2>/dev/null || :
+      fi
+    else
+      echo "Piri is upgraded: restarting the engine on the new version."
+      systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+    fi
   fi
 fi
 # A `kiri` before /usr/bin on PATH runs instead of this package's.
@@ -180,6 +246,11 @@ exit 0
 
 %preun
 if [ "$1" -eq 0 ]; then
+  # Full package removal only ($1 == 0): stop pod keepers cleanly (with CNI DEL)
+  # before stopping kiri.service. Upgrades ($1 >= 1) never stop keepers.
+  if [ -x /usr/bin/kiri ]; then
+    /usr/bin/kiri keeper stop >/dev/null 2>&1 || :
+  fi
   if [ -d /run/systemd/system ]; then
     systemctl disable --now kiri.service >/dev/null 2>&1 || :
   fi
@@ -264,6 +335,9 @@ if [ "$1" -eq 0 ]; then
   fi
 fi
 if [ "$1" -eq 0 ]; then
+  if [ -e /sys/fs/selinux/enforce ] && command -v semanage >/dev/null 2>&1; then
+    semanage fcontext -d '/usr/bin/kiri(-init)?' >/dev/null 2>&1 || :
+  fi
   echo "Piri is removed; its images, containers and volumes stay in /var/lib/kiri"
 fi
 exit 0
@@ -287,13 +361,6 @@ exit 0
 %dir /usr/libexec/kiri/cli-plugins
 /usr/libexec/kiri/cli-plugins/docker-compose
 /usr/libexec/kiri/cli-plugins/docker-buildx
-%endif
-%if 0%{?with_window}
-%dir /usr/lib/kiri
-/usr/lib/kiri/kiri-window
-%{_datadir}/applications/kiri.desktop
-%{_datadir}/icons/hicolor/*/apps/kiri.*
-%{_datadir}/metainfo/dev.kiri.Kiri.metainfo.xml
 %endif
 
 %changelog

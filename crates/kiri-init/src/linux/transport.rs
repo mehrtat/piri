@@ -6,6 +6,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use super::sys;
@@ -18,9 +19,17 @@ pub fn host_dir() -> Option<&'static PathBuf> {
     DIR.get_or_init(|| std::env::var_os("KIRI_AGENT_DIR").map(PathBuf::from)).as_ref()
 }
 
-/// True when the agent runs on a Linux host rather than as the VM's PID 1.
+static HOST_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as running on a native Linux host (used by `--keeper`
+/// pod keepers, which run on a Linux host without `KIRI_AGENT_DIR`).
+pub fn mark_host_process() {
+    HOST_OVERRIDE.store(true, Ordering::Relaxed);
+}
+
+/// True when the agent or pod keeper runs on a Linux host rather than as the VM's PID 1.
 pub fn is_host_process() -> bool {
-    host_dir().is_some()
+    host_dir().is_some() || HOST_OVERRIDE.load(Ordering::Relaxed)
 }
 
 fn unix_addr(path: &std::path::Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
@@ -37,6 +46,9 @@ fn unix_addr(path: &std::path::Path) -> io::Result<(libc::sockaddr_un, libc::soc
     Ok((a, std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t))
 }
 
+/// As many as the host relays at once: a connection past it is reset.
+const BACKLOG: libc::c_int = 1024;
+
 /// A non-blocking listener for `port`.
 pub fn listen(port: u32) -> io::Result<OwnedFd> {
     // SAFETY: plain socket setup; the fd is owned immediately.
@@ -48,7 +60,7 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
             let sock = OwnedFd::from_raw_fd(fd as RawFd);
             let (a, len) = unix_addr(&path)?;
             sys::check(libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) as _, "bind")?;
-            sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "listen")?;
+            sys::check(libc::listen(sock.as_raw_fd(), BACKLOG) as _, "listen")?;
             return Ok(sock);
         }
         let fd = sys::check(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "vsock socket")?;
@@ -58,8 +70,89 @@ pub fn listen(port: u32) -> io::Result<OwnedFd> {
         addr.svm_cid = libc::VMADDR_CID_ANY;
         addr.svm_port = port;
         sys::check(libc::bind(sock.as_raw_fd(), (&addr as *const libc::sockaddr_vm).cast(), std::mem::size_of::<libc::sockaddr_vm>() as u32) as _, "vsock bind")?;
-        sys::check(libc::listen(sock.as_raw_fd(), 128) as _, "vsock listen")?;
+        sys::check(libc::listen(sock.as_raw_fd(), BACKLOG) as _, "vsock listen")?;
         Ok(sock)
+    }
+}
+
+/// Accepts a client from a transport listener (`AF_VSOCK` in a VM, `AF_UNIX`
+/// in host-process mode). On `AF_VSOCK`, enforces that the peer is the host
+/// (`VMADDR_CID_HOST`) so no guest-local vsock loopback client can reach
+/// root-netns agent listeners even if seccomp is bypassed.
+///
+/// Returns `Ok(Some(fd))` for an authorized peer, `Ok(None)` when a non-host
+/// `AF_VSOCK` peer was accepted and closed (distinct from OS `accept4(2)`
+/// errors such as `EPERM`/`EACCES`), and `Err(e)` for OS errors.
+pub fn accept_host(listener: &OwnedFd, flags: libc::c_int) -> io::Result<Option<OwnedFd>> {
+    if host_dir().is_some() {
+        // SAFETY: accept4 on a listening Unix socket we own; fd owned immediately.
+        let fd = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fresh descriptor owned immediately.
+        return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }));
+    }
+    let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+    // SAFETY: accept4 on a listening AF_VSOCK socket with a valid sockaddr_vm out-buffer.
+    let fd = unsafe { libc::accept4(listener.as_raw_fd(), (&mut peer as *mut libc::sockaddr_vm).cast(), &mut len, flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor owned immediately so early returns close it.
+    let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+    if !is_host_vsock_peer(peer.svm_family, peer.svm_cid, len) {
+        return Ok(None);
+    }
+    Ok(Some(conn))
+}
+
+fn is_host_vsock_peer(family: libc::sa_family_t, cid: libc::c_uint, len: libc::socklen_t) -> bool {
+    family == libc::AF_VSOCK as libc::sa_family_t
+        && len as usize >= std::mem::size_of::<libc::sockaddr_vm>()
+        && cid == VMADDR_CID_HOST
+}
+
+/// A non-blocking connection to the host's `port`. Returns `(sock, connecting)`,
+/// where `connecting == true` means `connect(2)` returned `EINPROGRESS` and the
+/// caller must wait for `POLLOUT` + `SO_ERROR == 0` before writing.
+pub fn dial_nonblock(port: u32) -> io::Result<(OwnedFd, bool)> {
+    // SAFETY: plain socket setup and non-blocking connect; fd is owned immediately.
+    unsafe {
+        if let Some(dir) = host_dir() {
+            let fd = sys::check(
+                libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _,
+                "unix socket",
+            )?;
+            let sock = OwnedFd::from_raw_fd(fd as RawFd);
+            let (a, len) = unix_addr(&dir.join(format!("h{port}.sock")))?;
+            if libc::connect(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), len) == 0 {
+                return Ok((sock, false));
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINPROGRESS) {
+                return Ok((sock, true));
+            }
+            return Err(err);
+        }
+        let fd = sys::check(
+            libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _,
+            "vsock socket",
+        )?;
+        let sock = OwnedFd::from_raw_fd(fd as RawFd);
+        let mut addr: libc::sockaddr_vm = std::mem::zeroed();
+        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_cid = VMADDR_CID_HOST;
+        addr.svm_port = port;
+        if libc::connect(sock.as_raw_fd(), (&addr as *const libc::sockaddr_vm).cast(), std::mem::size_of::<libc::sockaddr_vm>() as u32) == 0 {
+            return Ok((sock, false));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINPROGRESS) {
+            return Ok((sock, true));
+        }
+        Err(err)
     }
 }
 
@@ -181,5 +274,15 @@ mod tests {
         // WSL 2's forwarder is on `lo` but outside 127/8: kept, and then
         // asked through the agent (net::local_resolver).
         assert_eq!(super::host_dns_from("# generated by WSL\nnameserver 10.255.255.254\n", ""), [[10, 255, 255, 254]]);
+    }
+
+    #[test]
+    fn vsock_accept_only_allows_host_cid() {
+        let valid_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+        assert!(super::is_host_vsock_peer(libc::AF_VSOCK as libc::sa_family_t, super::VMADDR_CID_HOST, valid_len));
+        assert!(!super::is_host_vsock_peer(libc::AF_VSOCK as libc::sa_family_t, 1, valid_len), "local loopback CID 1 refused");
+        assert!(!super::is_host_vsock_peer(libc::AF_VSOCK as libc::sa_family_t, 3, valid_len), "guest CID 3 refused");
+        assert!(!super::is_host_vsock_peer(libc::AF_UNIX as libc::sa_family_t, super::VMADDR_CID_HOST, valid_len), "wrong family refused");
+        assert!(!super::is_host_vsock_peer(libc::AF_VSOCK as libc::sa_family_t, super::VMADDR_CID_HOST, 2), "truncated sockaddr refused");
     }
 }

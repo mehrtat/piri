@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::client;
 
 const USAGE: &str = "usage: piri domains                          the routers' ports, and whether each runs
-       kiri domains set [--http N] [--https N]   move them (no restart)
-       kiri domains reset                    back to the ports a start gives (a test copy's: off)
+       piri domains set [--http N] [--https N]   move them (no restart)
+       piri domains reset                    back to the ports a start gives (a test copy's: off)
        --json, with any of them, prints the engine's answer as one line of JSON";
 
 #[derive(Debug, PartialEq)]
