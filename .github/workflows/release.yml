@@ -113,13 +113,18 @@ jobs:
       - name: Checksum
         run: |
           cd target
-          sha256sum Kiri-*-x86_64.msi > SHA256SUMS-windows
-          ls -l Kiri-*-x86_64.msi
+          # The installer is Piri-*.msi. The same file goes out as Kiri-*.msi too,
+          # which the update feed names: copies of 0.6.4 and earlier accept no other.
+          kiri=$(ls Kiri-*-x86_64.msi)
+          cp "$kiri" "Piri${kiri#Kiri}"
+          sha256sum Piri-*-x86_64.msi Kiri-*-x86_64.msi > SHA256SUMS-windows
+          ls -l ./*-x86_64.msi
           cat SHA256SUMS-windows latest-windows-x86_64.json
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
           path: |
+            target/Piri-*-x86_64.msi
             target/Kiri-*-x86_64.msi
             target/latest-windows-x86_64.json
             target/SHA256SUMS-windows
@@ -128,8 +133,7 @@ jobs:
         if: ${{ env.PUBLISH == 'true' }}
         run: |
           cd target
-          msi=$(ls Kiri-*-x86_64.msi)
-          gh release upload "$TAG" "$msi" latest-windows-x86_64.json SHA256SUMS-windows --clobber -R "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" Piri-*-x86_64.msi Kiri-*-x86_64.msi latest-windows-x86_64.json SHA256SUMS-windows --clobber -R "$GITHUB_REPOSITORY"
 
   linux:
     name: Linux packages
