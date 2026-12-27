@@ -33,6 +33,12 @@ impl Backend {
     }
 }
 
+/// The stored sign-in for the registry of `reference`, as `X-Registry-Auth`
+/// carries it; None when not signed in there.
+pub(crate) fn registry_auth(reference: &str) -> Option<String> {
+    super::logins::header_for(reference)
+}
+
 /// What "ready" starts here. The window's own (ready_background) also checks
 /// for updates, sends crash reports and fetches tools: nothing a terminal
 /// session over SSH should do by being opened.

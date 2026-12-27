@@ -17,6 +17,16 @@ pub enum Output {
     Api { method: &'static str, path: String, body: Option<Value>, tag: String },
     /// One stats sample of each of these containers, as `tui-stats` events.
     Stats(Vec<String>),
+    /// A POST whose answer is lines of JSON over time (a pull, a push): each
+    /// comes back as `{"type":"tui-stream","tag":…,"line":…}` and the end as
+    /// `{"type":"tui-stream","tag":…,"done":true,"cancelled":…,"error":…}`.
+    /// `registry` names the image whose stored sign-in goes with it.
+    Stream { path: String, registry: Option<String>, tag: String },
+    /// Closes the stream with this tag.
+    StreamStop(String),
+    /// Writes what the engine answers to a GET into a new file, never over one
+    /// that is there; the answer is `{"type":"tui-saved","tag":…,"file":…,"error":…}`.
+    Save { path: String, file: String, tag: String },
     Copy(String),
     External(External),
     Quit,
@@ -92,6 +102,18 @@ impl Ctx {
 
     pub fn api(&mut self, method: &'static str, path: impl Into<String>, body: Option<Value>, tag: impl Into<String>) {
         self.output.push(Output::Api { method, path: path.into(), body, tag: tag.into() });
+    }
+
+    pub fn stream(&mut self, path: impl Into<String>, registry: Option<String>, tag: impl Into<String>) {
+        self.output.push(Output::Stream { path: path.into(), registry, tag: tag.into() });
+    }
+
+    pub fn stream_stop(&mut self, tag: impl Into<String>) {
+        self.output.push(Output::StreamStop(tag.into()));
+    }
+
+    pub fn save(&mut self, path: impl Into<String>, file: impl Into<String>, tag: impl Into<String>) {
+        self.output.push(Output::Save { path: path.into(), file: file.into(), tag: tag.into() });
     }
 
     pub fn stats(&mut self, ids: Vec<String>) {
