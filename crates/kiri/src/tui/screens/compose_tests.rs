@@ -295,6 +295,7 @@ fn an_edit_is_planned_shown_and_applied() {
     event(&mut c, json!({"type": "composeapply", "name": "shop", "line": " Container shop-web-1 \u{1b}[1mRecreate"}));
     let text = draw(&mut c, 103, 33);
     assert!(text.contains("Applying") && text.contains("recreating") && !text.contains('\u{1b}'), "{text}");
+    assert_eq!(c.on_quit().unwrap(), "The Apply of shop is not finished: it may stop half-way.");
     assert_eq!(sent(&key(&mut c, 'c')), [json!({"cmd": "composecancel", "name": "shop"})]);
     let ctx = event(&mut c, json!({"type": "composeapply", "name": "shop", "done": true, "ok": true, "failed": [], "hash": "h2"}));
     assert!(toasts(&ctx).contains("Applied shop"));

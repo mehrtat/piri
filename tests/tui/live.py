@@ -137,8 +137,7 @@ def main():
     tui.keys("y")
     wait(tui, "the volume stayed on n and went on y", lambda: docker("volume", "inspect", VOLUME)[0] != 0)
 
-    tui.keys("q")
-    tui.finish()
+    tui.leave()
     print("PASS")
 
 

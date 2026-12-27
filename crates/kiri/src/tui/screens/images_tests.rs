@@ -277,7 +277,9 @@ fn a_pull_shows_every_layer_and_the_mirror_and_can_be_cancelled() {
     assert!(drawn(&mut s, 80, 24).contains("pull alpine:latest"));
     let cancel = typed(&mut s, 'c');
     assert_eq!(outputs(&cancel), [json!({"stop": "images:pull:1"})]);
+    assert_eq!(s.on_quit().unwrap(), "The pull of alpine:latest is not finished: it stops.");
     let done = event(&mut s, json!({"type": "tui-stream", "tag": "images:pull:1", "done": true, "cancelled": true}));
+    assert_eq!(s.on_quit(), None);
     assert!(toasts(&done).contains("cancelled"));
     assert_eq!(outputs(&done), [json!({"cmd": "refresh"})]);
 }

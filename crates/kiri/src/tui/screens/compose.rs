@@ -1980,6 +1980,13 @@ impl Screen for Compose {
         all
     }
 
+    fn on_quit(&self) -> Option<String> {
+        // `docker compose up` loses whoever reads its output.
+        let mut names: Vec<&str> = self.applies.iter().filter(|(_, a)| a.running).map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        (!names.is_empty()).then(|| format!("The Apply of {} is not finished: it may stop half-way.", names.join(", ")))
+    }
+
     fn count(&self) -> Option<usize> {
         self.loaded.then_some(self.projects.len())
     }

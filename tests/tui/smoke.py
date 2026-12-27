@@ -148,6 +148,14 @@ class Tui:
     def keys(self, data):
         os.write(self.master, data.encode() if isinstance(data, str) else data)
 
+    def leave(self):
+        """q asks first; y is the yes."""
+        self.keys("q")
+        self.until("Quit?")
+        check(self.process.poll() is None, "q quit without asking")
+        self.keys("y")
+        self.finish()
+
     def finish(self, expect=0):
         end = time.monotonic() + 10
         while self.process.poll() is None and time.monotonic() < end:
@@ -247,9 +255,8 @@ def main():
         check(idle <= 60, f"{idle} bytes in 6 idle seconds")
         print(f"ok: idle for 6 s wrote {idle} bytes")
 
-        tui.keys("q")
-        tui.finish()
-        print("ok: q quits and the terminal is restored")
+        tui.leave()
+        print("ok: q asks, y quits, and the terminal is restored")
 
         for sig in (signal.SIGTERM, signal.SIGHUP):
             tui = Tui(binary, env)
@@ -269,8 +276,7 @@ def main():
         tui = Tui(binary, env)
         screen = tui.until("No engine answers")
         check("systemctl enable --now kiri" in screen, screen)
-        tui.keys("q")
-        tui.finish()
+        tui.leave()
         print("ok: without an engine the setup screen explains")
 
         # Every screen opens and draws with whatever the engine answers, at the
@@ -294,8 +300,7 @@ def main():
         probes = {("HEAD", "/_ping"), ("POST", "/grpc")}
         writes = sorted({(m, t) for m, t in engine.requests if m != "GET"} - probes)
         check(not writes, f"opening a screen changed something: {writes}")
-        tui.keys("q")
-        tui.finish()
+        tui.leave()
         print(f"ok: {len(titles)} more screens open at 80x24 and change nothing")
 
         out = subprocess.run([binary, "tui"], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=10)

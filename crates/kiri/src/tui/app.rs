@@ -38,7 +38,7 @@ enum Modal {
     Help(TextView),
     /// What can be done with a row of screen `from`.
     Menu { from: usize, menu: Menu, at: usize },
-    /// `q`, while something would end with this UI.
+    /// `q`: what ends with this UI, and that it takes a yes.
     Quit { title: String, body: Vec<String> },
 }
 
@@ -274,13 +274,11 @@ impl App {
         self.output.push(Output::Quit);
     }
 
+    /// Always asks: `q` is one slip away from the keys that move and act.
     fn ask_quit(&mut self) {
-        let ends: Vec<String> = self.entries.iter().filter_map(|e| e.screen.on_quit()).collect();
-        if ends.is_empty() {
-            self.quit();
-        } else {
-            self.modal = Some(Modal::Quit { title: "Quit?".to_owned(), body: ends });
-        }
+        let mut body: Vec<String> = self.entries.iter().filter_map(|e| e.screen.on_quit()).collect();
+        body.push("The containers are left as they are.".to_owned());
+        self.modal = Some(Modal::Quit { title: "Quit?".to_owned(), body });
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -524,6 +522,7 @@ impl App {
                 _ => {}
             },
             Modal::Quit { .. } => match key.code {
+                // Not Enter, and not a second q: both come by accident.
                 KeyCode::Char('y' | 'Y') => return self.quit(),
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => return,
                 _ => {}
@@ -912,7 +911,8 @@ impl App {
                     (":", "command palette"),
                     ("F5", "refresh"),
                     ("?", "this help"),
-                    ("q, Ctrl-C", "quit"),
+                    ("q", "quit, after asking"),
+                    ("Ctrl-C", "quit at once"),
                 ] {
                     let k = if t.ascii { k.replace("↑/↓", "arrows").replace('→', "Right") } else { k.to_owned() };
                     rows.push((k, l.to_owned()));

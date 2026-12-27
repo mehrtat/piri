@@ -126,7 +126,7 @@ pub trait Screen {
     fn menu(&self, _click: Option<(u16, u16)>) -> Option<Menu> {
         None
     }
-    /// What ends with this UI, if anything: `q` then asks first.
+    /// What ends with this UI, if anything: the question `q` asks says so.
     fn on_quit(&self) -> Option<String> {
         None
     }

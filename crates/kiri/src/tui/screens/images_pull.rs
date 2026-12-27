@@ -415,6 +415,17 @@ impl Images {
         }
     }
 
+    /// The pulls and pushes that end with this UI: the engine drops one whose
+    /// client is gone.
+    pub(super) fn unfinished(&self) -> Option<String> {
+        let mut open = self.transfers.iter().filter(|t| t.outcome.is_none());
+        let first = open.next()?;
+        Some(match open.count() {
+            0 => format!("The {} of {} is not finished: it stops.", if first.push { "push" } else { "pull" }, first.name),
+            more => format!("{} pulls and pushes are not finished: they stop.", more + 1),
+        })
+    }
+
     pub(super) fn cancel_latest(&mut self, ctx: &mut Ctx) {
         match self.transfers.iter().rposition(|t| t.outcome.is_none() && !t.push) {
             Some(i) => self.cancel(i, ctx),

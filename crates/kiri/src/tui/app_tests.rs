@@ -131,13 +131,34 @@ fn keys_move_between_the_sidebar_and_the_screens() {
     assert_eq!(app.current_id(), "setup", "wraps around");
     press(&mut app, KeyCode::Char(']'));
     assert_eq!(app.current_id(), "containers");
-    assert_eq!(press(&mut app, KeyCode::Char('q')), [Output::Quit]);
-    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-    assert_eq!(app.take_output(), [Output::Quit]);
 }
 
 #[test]
-fn quitting_asks_first_while_a_public_link_or_the_mcp_server_ends_with_it() {
+fn q_closes_nothing_without_a_yes() {
+    let mut app = loaded();
+    assert!(press(&mut app, KeyCode::Char('q')).is_empty(), "asks first");
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("Quit?") && text.contains("The containers are left as they are") && text.contains("y yes"), "{text}");
+    assert!(press(&mut app, KeyCode::Char('q')).is_empty(), "a second q is no yes");
+    assert!(press(&mut app, KeyCode::Enter).is_empty(), "nor is Enter");
+    assert!(screen(&mut app, 80, 24).contains("Quit?"));
+    assert!(press(&mut app, KeyCode::Char('n')).is_empty());
+    assert!(!screen(&mut app, 80, 24).contains("Quit?"), "no goes back");
+    press(&mut app, KeyCode::Char('q'));
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [Output::Quit]);
+    // With the mouse, from the sidebar, and for who means it.
+    let mut app = loaded();
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char('q'));
+    let (x, y) = place(&mut app, "y yes");
+    assert_eq!(mouse(&mut app, LEFT, x, y), [Output::Quit]);
+    let mut app = loaded();
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(app.take_output(), [Output::Quit], "Ctrl-C asks nothing");
+}
+
+#[test]
+fn the_quit_question_says_what_ends_with_this_ui() {
     let mut app = loaded();
     app.event(json!({"type": "mcp", "enabled": true, "running": true, "tools": []}));
     assert_eq!(press(&mut app, KeyCode::Char('q')), []);
@@ -157,7 +178,8 @@ fn the_palette_goes_to_a_screen_and_runs_an_action() {
     assert_eq!(app.current_id(), "volumes");
     press(&mut app, KeyCode::Char(':'));
     chars(&mut app, "quit");
-    assert_eq!(press(&mut app, KeyCode::Enter), [Output::Quit]);
+    assert!(press(&mut app, KeyCode::Enter).is_empty(), "asks, as q does");
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [Output::Quit]);
     let mut app = loaded();
     press(&mut app, KeyCode::Char(':'));
     chars(&mut app, "restart");

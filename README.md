@@ -235,7 +235,7 @@ On Linux, `piri tui` manages Piri without a window, made for a server you reach 
 ssh -t user@server piri tui
 ```
 
-It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu, and removing always asks first. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
+It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu, and removing always asks first. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits after a yes. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
 
 It is in the `piri` and `piri-lite` packages. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
 

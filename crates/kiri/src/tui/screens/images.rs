@@ -860,6 +860,10 @@ impl Screen for Images {
         Some(Menu { title, about, at, items })
     }
 
+    fn on_quit(&self) -> Option<String> {
+        self.unfinished()
+    }
+
     fn count(&self) -> Option<usize> {
         self.loaded.then(|| self.entries.iter().map(|e| e.id.as_str()).collect::<HashSet<_>>().len())
     }
