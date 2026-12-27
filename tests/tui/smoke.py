@@ -111,6 +111,10 @@ class Tui:
         self.screen.resize(rows, cols)
         self._size(rows, cols)
         os.killpg(self.process.pid, signal.SIGWINCH)
+        # crossterm 0.29 holds a key back until the next one when it comes in
+        # the same wake-up as the resize (event/source/unix/mio.rs returns at
+        # the signal, and epoll does not report the key again).
+        self.pump(0.3)
 
     def pump(self, seconds):
         """Reads what arrives for `seconds`; how many bytes came."""
