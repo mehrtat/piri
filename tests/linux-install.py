@@ -156,12 +156,15 @@ def fresh(m, new):
     m.ok("a file that is not the one the release lists is refused", m.install(m.url + "/bad"), 1, "its SHA-256 differs")
     m.ok("so is a release that has no piri-tui", m.install(OLD_RELEASE), 1, "has no piri-tui package")
     m.ok("neither left anything", "! command -v piri && ! command -v kiri && ! ls -d /tmp/tmp.*", user="root")
+    desktop = "ldconfig -p | grep -iE 'libgtk|webkit' || true"
+    had = m.sh(desktop, "root")[1]
     began = time.monotonic()
     out = m.ok("one line installs it", m.install(m.url), 0, f"Piri {new} is ready.")
     print(f"ok: {m.system}: in {time.monotonic() - began:.0f} s", flush=True)
     check(m.package("piri-tui") == new, f"{m.name}: piri-tui is {m.package('piri-tui')!r}")
     m.ok("the engine runs, now and at every boot", "systemctl is-active kiri && systemctl is-enabled kiri")
-    m.ok("no window and no GTK came with it", "! [ -e /usr/lib/kiri/kiri-window ] && ! ldconfig -p | grep -iE 'libgtk|webkit'", user="root")
+    m.ok("no window came with it", "! [ -e /usr/lib/kiri/kiri-window ]", user="root")
+    check(m.sh(desktop, "root")[1] == had, f"{m.name}: GTK or WebKitGTK came with it")
     hello = " || ".join(f"docker run --rm {place}/busybox sh -c 'echo in-$((40+2))'" for place in REGISTRIES)
     m.ok("its docker runs a container", hello, 0, "in-42")
     m.ok("with Compose and buildx", "docker compose version && docker buildx version")
@@ -178,7 +181,7 @@ def fresh(m, new):
 
     # As Piri for Windows does to a WSL 2 distribution.
     other = "systemctl stop kiri && systemd-run -q --unit other -E HOME=/var/lib/kiri-daemon -E KIRI_SOCKET=/run/other.sock /usr/bin/kiri daemon"
-    m.ok("another engine takes the network", f"{other} && until grep -q @kiri-engine-netns /proc/net/unix; do systemctl is-active -q other || exit 1; sleep 0.2; done", user="root")
+    m.ok("another engine starts", f"{other} && until grep -q '0100007F:B91F 00000000:0000 0A' /proc/net/tcp; do systemctl is-active -q other || exit 1; sleep 0.2; done", user="root")
     m.ok("beside another engine it says so", m.install(m.url), 1, "another Piri engine is running on this machine")
     m.ok("that one stops", "systemctl stop other", user="root")
     m.ok("and then the engine is started again", m.install(m.url), 0, f"Piri {new} is ready.")

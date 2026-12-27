@@ -132,9 +132,11 @@ systemd=true" ;;
     esac
     die "Piri's engine is a systemd service, and systemd is not running here"
   fi
-  # One engine to a network, which it marks with this socket; all WSL 2
-  # distributions share theirs.
-  if grep -q '@kiri-engine-netns' /proc/net/unix && ! systemctl is-active --quiet kiri; then
+  # One engine to a network, and all WSL 2 distributions share theirs. It has
+  # port 47391 (B91F) of the loopback from its start, and this socket from its
+  # first container.
+  if { grep -q ' 0100007F:B91F 00000000:0000 0A ' /proc/net/tcp || grep -q '@kiri-engine-netns' /proc/net/unix; } &&
+    ! systemctl is-active --quiet kiri; then
     die "another Piri engine is running on this machine (in WSL 2: Piri for Windows, or one in another distribution), and there can be only one. Stop it, then run this again"
   fi
 
