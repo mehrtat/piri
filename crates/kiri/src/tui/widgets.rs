@@ -661,6 +661,25 @@ impl Table {
         self.marked.clear();
     }
 
+    /// After a right click: the marks stay only if its row is one of them, so
+    /// a menu never acts on rows other than the one it was opened on.
+    pub fn mark_follows_cursor(&mut self) {
+        if !self.current_id().is_some_and(|id| self.marked.contains(id)) {
+            self.marked.clear();
+        }
+    }
+
+    /// Where the menu of the cursor's row opens: at `click` if the row is
+    /// there, else under the row. `area` is where the table was drawn.
+    pub fn menu_spot(&self, area: Rect, click: Option<(u16, u16)>) -> Option<(u16, u16)> {
+        self.current()?;
+        let row = self.spots.iter().find(|(_, n)| *n == self.cursor).map(|(y, _)| *y);
+        match click {
+            Some((x, y)) => (row == Some(y) && x >= area.x && x < area.right()).then_some((x, y)),
+            None => Some((area.x + 4, row.unwrap_or(area.y) + 1)),
+        }
+    }
+
     #[allow(dead_code)] // for the screens still to be written
     pub fn shown(&self) -> usize {
         self.order.len()

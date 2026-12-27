@@ -114,11 +114,14 @@ def main():
     tui.keys("S")
     wait(tui, "S stopped it", lambda: state() == "exited")
     tui.pump(1.5)
-    tui.keys("d")
+    # Enter opens the row's menu; Remove is its last line.
+    tui.keys("\r")
+    tui.until("Copy ID")
+    tui.keys("\x1b[A\r")
     tui.until("y yes")
     check(state() == "exited", "removed before the yes")
     tui.keys("y")
-    wait(tui, "d and y removed it", lambda: state() == "gone")
+    wait(tui, "Remove in its menu and y removed it", lambda: state() == "gone")
 
     for title in ("Images", "Volumes"):
         tui.keys("]")

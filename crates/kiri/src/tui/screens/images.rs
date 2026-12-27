@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::Rect;
 use serde_json::{Value, json};
 
-use super::{Action, Ctx, Field, Screen, Theme, ToastKind, Tone};
+use super::{Action, Ctx, Field, Menu, Screen, Theme, ToastKind, Tone};
 use crate::tui::text::{bytes, clean, clean_lines};
 use crate::tui::widgets::{Cell, Column, Row, Table, TextView, gauge, panel, put, tabs};
 
@@ -619,7 +619,8 @@ impl Screen for Images {
             return self.detail_key(key, ctx);
         }
         match key.code {
-            KeyCode::Enter | KeyCode::Char('l') => self.show_tab(self.detail.as_ref().map_or(0, |d| d.tab), ctx),
+            // Enter opens the menu (`menu`), whose first line is this.
+            KeyCode::Right | KeyCode::Char('l') => self.show_tab(self.detail.as_ref().map_or(0, |d| d.tab), ctx),
             KeyCode::Char(c @ '1'..='4') if self.wide => self.select_tab(c as usize - '1' as usize, ctx),
             KeyCode::Char('y') => self.copy_name(ctx),
             _ if self.action_key(key, ctx) => {}
@@ -652,6 +653,9 @@ impl Screen for Images {
         }
         if inside(self.list_area) {
             let hit = self.table.mouse(m);
+            if hit && m.kind == MouseEventKind::Down(MouseButton::Right) {
+                self.table.mark_follows_cursor();
+            }
             if hit || !click {
                 self.inside = false;
                 self.follow(ctx);
@@ -797,7 +801,8 @@ impl Screen for Images {
             all
         } else {
             vec![
-                Action::new("Enter", KeyCode::Enter, "details").hint(),
+                Action::new("Enter", KeyCode::Enter, "menu").hint(),
+                Action::new("→", KeyCode::Right, "details"),
                 Action::new("p", C('p'), "pull / search").hint(),
                 Action::new("space", C(' '), "mark"),
                 Action::new("a", C('a'), "mark all"),
@@ -819,6 +824,40 @@ impl Screen for Images {
             Action::new("c", C('c'), "cancel the latest pull"),
         ]);
         all
+    }
+
+    fn menu(&self, click: Option<(u16, u16)>) -> Option<Menu> {
+        use KeyCode::Char as C;
+        if self.search.is_some() || self.watching.is_some() || self.inside {
+            return None;
+        }
+        let at = self.table.menu_spot(self.list_area, click)?;
+        let about = self.table.targets();
+        let chosen: Vec<&Entry> = about.iter().filter_map(|k| self.entry(k)).collect();
+        let mut items = Vec::new();
+        let title = match &chosen[..] {
+            [] => return None,
+            [e] => {
+                // All but removing is of the row under the cursor.
+                if self.table.current_id() == Some(e.key.as_str()) {
+                    items.extend([
+                        Action::new("→", KeyCode::Right, "Details"),
+                        Action::new("R", C('R'), "Run"),
+                        Action::new("v", C('v'), "Vulnerability scan"),
+                        Action::new("i", C('i'), "Inspect"),
+                        Action::new("t", C('t'), "Tag"),
+                    ]);
+                    if !e.untagged {
+                        items.push(Action::new("u", C('u'), "Push"));
+                    }
+                    items.push(Action::new("y", C('y'), "Copy name"));
+                }
+                clean(&e.reference)
+            }
+            all => format!("{} images", all.len()),
+        };
+        items.extend([Action::new("d", C('d'), "Remove").danger(), Action::new("X", C('X'), "Force remove").danger()]);
+        Some(Menu { title, about, at, items })
     }
 
     fn count(&self) -> Option<usize> {

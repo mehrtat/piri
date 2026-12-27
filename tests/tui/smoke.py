@@ -228,6 +228,20 @@ def main():
         check("WORKLOADS" in screen and len(screen.split("\n")) <= 24, screen)
         print("ok: redrawn at 80x24")
 
+        # A right click, as a terminal sends it, and a click on a line.
+        def click(button, what):
+            lines = tui.screen.text().split("\n")
+            row = next(i for i, line in enumerate(lines) if what in line)
+            tui.keys(f"\x1b[<{button};{lines[row].index(what) + 1};{row + 1}M\x1b[<{button};{lines[row].index(what) + 1};{row + 1}m")
+        click(2, "nightly-job")
+        tui.until("Copy ID")
+        click(0, "Remove")
+        tui.until("y yes")
+        click(0, "Esc no")
+        tui.pump(0.5)
+        check("y yes" not in tui.screen.text(), tui.screen.text())
+        print("ok: a right click opens the menu, Remove asks, and no keeps it")
+
         tui.pump(6)
         idle = tui.pump(6)
         check(idle <= 60, f"{idle} bytes in 6 idle seconds")

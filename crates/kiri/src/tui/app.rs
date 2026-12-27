@@ -10,7 +10,7 @@ use ratatui::style::Style;
 use serde_json::Value;
 
 use super::ctx::{Ctx, External, Field, Output, Request, ToastKind};
-use super::screens::Screen;
+use super::screens::{Menu, Screen};
 use super::text::{self, bytes};
 use super::theme::{Theme, Tone};
 use super::widgets::{self, TextView, panel, put};
@@ -36,6 +36,8 @@ enum Modal {
     Prompt { from: usize, tag: String, title: String, fields: Vec<Field>, at: usize, cursor: usize },
     Palette { query: String, at: usize },
     Help(TextView),
+    /// What can be done with a row of screen `from`.
+    Menu { from: usize, menu: Menu, at: usize },
     /// `q`, while something would end with this UI.
     Quit { title: String, body: Vec<String> },
 }
@@ -83,6 +85,10 @@ pub struct App {
     /// Set once the person has done anything: nothing moves them after that.
     touched: bool,
     sidebar_spots: Vec<(u16, usize)>,
+    /// A menu's lines, or a question's yes (0) and no (1), as last drawn.
+    modal_spots: Vec<(Rect, usize)>,
+    /// The click on a menu line that opened the dialog on screen.
+    clicked: Option<(u16, u16)>,
     content: Rect,
     now: Instant,
 }
@@ -102,6 +108,8 @@ impl App {
             output: Vec::new(),
             touched: false,
             sidebar_spots: Vec::new(),
+            modal_spots: Vec::new(),
+            clicked: None,
             content: Rect::default(),
             now: Instant::now(),
         }
@@ -289,6 +297,9 @@ impl App {
         if self.filtering {
             return self.filter_key(key);
         }
+        if self.focus == Focus::Content && key.code == KeyCode::Enter && self.open_menu(None) {
+            return;
+        }
         if self.focus == Focus::Content {
             let mut used = false;
             self.with(self.current, |s, ctx| used = s.on_key(key, ctx));
@@ -383,23 +394,87 @@ impl App {
     pub fn mouse(&mut self, m: MouseEvent) {
         let click = m.kind == MouseEventKind::Down(MouseButton::Left);
         if self.modal.is_some() {
-            return;
+            return self.modal_mouse(m);
         }
-        if click {
+        let menu = m.kind == MouseEventKind::Down(MouseButton::Right);
+        if click || menu {
             self.touched = true;
         }
         let inside = |r: Rect| m.column >= r.x && m.column < r.right() && m.row >= r.y && m.row < r.bottom();
         if inside(self.content) {
-            if click {
+            if click || menu {
                 self.focus = Focus::Content;
             }
             self.with(self.current, |s, ctx| s.on_mouse(m, ctx));
+            if menu {
+                self.open_menu(Some((m.column, m.row)));
+            }
         } else if click
             && m.column < SIDEBAR
             && let Some(&(_, i)) = self.sidebar_spots.iter().find(|(y, _)| *y == m.row)
         {
             self.show(i);
             self.focus = Focus::Content;
+        }
+    }
+
+    /// Opens the menu of the row under the cursor, or of the one at `click`;
+    /// false when the screen has none there.
+    fn open_menu(&mut self, click: Option<(u16, u16)>) -> bool {
+        let Some(menu) = self.entries[self.current].screen.menu(click) else { return false };
+        self.modal = Some(Modal::Menu { from: self.current, menu, at: 0 });
+        true
+    }
+
+    /// A line of the menu was chosen: the screen gets its key.
+    fn run_menu(&mut self, from: usize, menu: &Menu, line: usize) {
+        let Some(item) = menu.items.get(line) else { return };
+        // The list goes on changing under an open menu.
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        let now = self.entries[from].screen.menu(None).map(|m| sorted(m.about));
+        if from != self.current || now != Some(sorted(menu.about.clone())) {
+            return self.toast(ToastKind::Info, "The list has changed, so nothing was done. Open the menu again.");
+        }
+        let key = KeyEvent::from(item.key);
+        self.with(from, |s, ctx| {
+            s.on_key(key, ctx);
+        });
+    }
+
+    /// The mouse in a menu, and on the yes and no of a question.
+    fn modal_mouse(&mut self, m: MouseEvent) {
+        let cell = (m.column, m.row);
+        let hit = self.modal_spots.iter().find(|(r, _)| r.contains(cell.into())).map(|s| s.1);
+        let click = m.kind == MouseEventKind::Down(MouseButton::Left);
+        // The second half of a double click on a menu line is no answer to
+        // the question that line asked.
+        if click && self.clicked.take() == Some(cell) {
+            return;
+        }
+        match &mut self.modal {
+            Some(Modal::Confirm { .. } | Modal::Quit { .. }) if click => match hit {
+                Some(0) => self.modal_key(KeyEvent::from(KeyCode::Char('y'))),
+                Some(_) => self.modal_key(KeyEvent::from(KeyCode::Esc)),
+                None => {}
+            },
+            Some(Modal::Menu { menu, at, .. }) => match (m.kind, hit) {
+                (MouseEventKind::Moved, Some(line)) => *at = line,
+                (MouseEventKind::ScrollDown, _) => *at = (*at + 1).min(menu.items.len().saturating_sub(1)),
+                (MouseEventKind::ScrollUp, _) => *at = at.saturating_sub(1),
+                (MouseEventKind::Down(MouseButton::Left), Some(line)) => {
+                    *at = line;
+                    self.modal_key(KeyEvent::from(KeyCode::Enter));
+                    if self.modal.is_some() {
+                        self.clicked = Some(cell);
+                    }
+                }
+                (MouseEventKind::Down(_), None) => self.modal = None,
+                _ => {}
+            },
+            _ => {}
         }
     }
 
@@ -509,6 +584,24 @@ impl App {
                     KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         query.push(c);
                         *at = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Menu { from, menu, at } => {
+                let last = menu.items.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('q' | 'h') => return,
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => *at = if *at >= last { 0 } else { *at + 1 },
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => *at = at.checked_sub(1).unwrap_or(last),
+                    KeyCode::Home | KeyCode::PageUp => *at = 0,
+                    KeyCode::End | KeyCode::PageDown => *at = last,
+                    KeyCode::Enter => return self.run_menu(*from, menu, *at),
+                    // The keys beside the lines work here too.
+                    code if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Some(line) = menu.items.iter().position(|i| i.key == code) {
+                            return self.run_menu(*from, menu, line);
+                        }
                     }
                     _ => {}
                 }
@@ -701,6 +794,7 @@ impl App {
 
     fn modal_box(&mut self, area: Rect, buf: &mut Buffer) {
         let t = self.theme;
+        self.modal_spots.clear();
         let Some(mut modal) = self.modal.take() else { return };
         let centred = |w: u16, h: u16| {
             let (w, h) = (w.min(area.width.saturating_sub(2)), h.min(area.height.saturating_sub(2)));
@@ -720,7 +814,12 @@ impl App {
                 if lines.len() > room && room > 0 {
                     put(buf, inside.x + 1, inside.y + room as u16 - 1, inside.width - 2, &format!("and {} more", lines.len() - room + 1), t.fg(Tone::Muted), &t);
                 }
-                put(buf, inside.x + 1, inside.bottom().saturating_sub(1), inside.width - 2, "y yes    n / Esc no", t.bold(Tone::Warn), &t);
+                let (y, mut x) = (inside.bottom().saturating_sub(1), inside.x + 1);
+                for (i, (label, tone)) in [(" y yes ", Tone::Warn), (" n / Esc no ", Tone::Light)].into_iter().enumerate() {
+                    let w = put(buf, x, y, inside.right().saturating_sub(x), label, t.selected(false).patch(t.bold(tone)), &t);
+                    self.modal_spots.push((Rect::new(x, y, w, 1), i));
+                    x += w + 2;
+                }
             }
             Modal::Prompt { title, fields, at, cursor, .. } => {
                 let rect = centred(64, fields.len() as u16 * 2 + 3);
@@ -770,6 +869,32 @@ impl App {
                     put(buf, inside.x + 1, inside.y + 1, inside.width.saturating_sub(2), "No such command", t.fg(Tone::Muted), &t);
                 }
             }
+            Modal::Menu { menu, at, .. } => {
+                let title = text::clean(&menu.title);
+                let widest = menu.items.iter().map(|i| widgets::width(i.label) + widgets::width(i.keys) + 5).max().unwrap_or(0);
+                let w = widest.max(widgets::width(&title) + 4).clamp(24, 48).min(area.width);
+                // Over the status line and the header it would hide the way out.
+                let h = (menu.items.len() as u16 + 2).min(area.height.saturating_sub(2));
+                let x = menu.at.0.min(area.right() - w).max(area.x);
+                let y = menu.at.1.min(area.bottom().saturating_sub(h + 1)).max(area.y + 1);
+                let rect = Rect::new(x, y, w, h);
+                widgets::clear(rect, buf);
+                let inside = panel(rect, buf, &t, &title, true);
+                let top = (*at + 1).saturating_sub(inside.height as usize);
+                for (row, (i, item)) in menu.items.iter().enumerate().skip(top).take(inside.height as usize).enumerate() {
+                    let line = Rect::new(inside.x, inside.y + row as u16, inside.width, 1);
+                    let mut style = if i == *at { t.selected(true) } else { Style::new() };
+                    buf.set_style(line, style);
+                    let keys = if t.ascii { item.keys.replace('→', "Right") } else { item.keys.to_owned() };
+                    let kw = widgets::width(&keys);
+                    put(buf, line.right().saturating_sub(kw + 1), line.y, kw, &keys, style.patch(t.fg(Tone::Faint)), &t);
+                    if item.danger {
+                        style = style.patch(t.fg(Tone::Err));
+                    }
+                    put(buf, line.x + 1, line.y, line.width.saturating_sub(kw + 3), item.label, style, &t);
+                    self.modal_spots.push((line, i));
+                }
+            }
             Modal::Help(view) => {
                 let rect = centred(60, area.height.saturating_sub(2));
                 widgets::clear(rect, buf);
@@ -789,7 +914,7 @@ impl App {
                     ("?", "this help"),
                     ("q, Ctrl-C", "quit"),
                 ] {
-                    let k = if t.ascii { k.replace("↑/↓", "arrows") } else { k.to_owned() };
+                    let k = if t.ascii { k.replace("↑/↓", "arrows").replace('→', "Right") } else { k.to_owned() };
                     rows.push((k, l.to_owned()));
                 }
                 let lines: Vec<ratatui::text::Line<'_>> = rows

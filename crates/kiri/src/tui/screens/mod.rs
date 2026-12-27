@@ -53,16 +53,35 @@ pub struct Action {
     pub keys: &'static str,
     pub label: &'static str,
     pub hint: bool,
+    /// Deletes something: a menu shows it in red.
+    pub danger: bool,
 }
 
 impl Action {
     pub const fn new(keys: &'static str, key: KeyCode, label: &'static str) -> Action {
-        Action { key, keys, label, hint: false }
+        Action { key, keys, label, hint: false, danger: false }
     }
     pub const fn hint(mut self) -> Action {
         self.hint = true;
         self
     }
+    pub const fn danger(mut self) -> Action {
+        self.danger = true;
+        self
+    }
+}
+
+/// What can be done with a row: opened by Enter or a right click on it.
+#[derive(Debug, Clone)]
+pub struct Menu {
+    pub title: String,
+    /// The rows it acts on. The app asks again before it acts: when they are
+    /// others by then, nothing happens.
+    pub about: Vec<String>,
+    /// The cell it opens at.
+    pub at: (u16, u16),
+    /// Each is the key the screen answers.
+    pub items: Vec<Action>,
 }
 
 pub trait Screen {
@@ -101,6 +120,11 @@ pub trait Screen {
 
     fn actions(&self) -> Vec<Action> {
         Vec::new()
+    }
+    /// The menu of the row under the cursor, or with `click`, a cell, only
+    /// if the row is there. A screen that has one gets no Enter in its list.
+    fn menu(&self, _click: Option<(u16, u16)>) -> Option<Menu> {
+        None
     }
     /// What ends with this UI, if anything: `q` then asks first.
     fn on_quit(&self) -> Option<String> {

@@ -84,7 +84,7 @@ fn actions_apply_to_those_they_fit() {
 fn files_are_browsed_by_name_and_only_the_answer_asked_for_is_taken() {
     let mut c = with_one("running");
     let mut out = ctx();
-    c.on_key(KeyEvent::from(KeyCode::Enter), &mut out);
+    c.on_key(KeyEvent::from(KeyCode::Right), &mut out);
     c.on_key(KeyEvent::from(KeyCode::Char('8')), &mut out);
     let asked = format!("{:?}", out.output.last().unwrap());
     assert!(asked.contains("files") && asked.contains("web"), "{asked}");

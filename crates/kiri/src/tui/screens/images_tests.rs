@@ -339,7 +339,7 @@ fn a_full_reference_is_pulled_as_typed_and_a_bad_one_is_refused() {
 fn details_are_asked_of_the_engine_and_secrets_stay_hidden() {
     let mut s = images();
     on(&mut s, "postgres:17");
-    let open = press(&mut s, KeyCode::Enter);
+    let open = press(&mut s, KeyCode::Right);
     assert_eq!(outputs(&open), [json!({"api": "GET /images/postgres:17/json", "body": null, "tag": "images:inspect:postgres:17"})]);
     event(&mut s, json!({"type": "tui-api", "tag": "images:inspect:postgres:17", "ok": true, "body": {
         "Os": "linux", "Architecture": "amd64", "Created": "2026-12-01T00:00:00Z",

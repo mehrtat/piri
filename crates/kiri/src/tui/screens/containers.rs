@@ -11,7 +11,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::{Value, json};
 
-use super::{Action, Ctx, Field, Screen, Theme, ToastKind, Tone};
+use super::{Action, Ctx, Field, Menu, Screen, Theme, ToastKind, Tone};
 use crate::tui::text::{bytes, clean, clean_lines};
 use crate::tui::widgets::{self, Cell, Column, LogView, Row, Table, TextView, gauge, panel, put, sparkline, tabs};
 
@@ -918,7 +918,8 @@ impl Screen for Containers {
         }
         let current = self.table.current_id().map(str::to_owned);
         match key.code {
-            KeyCode::Enter | KeyCode::Char('l') => {
+            // Enter opens the menu (`menu`), whose first line is this.
+            KeyCode::Right | KeyCode::Char('l') => {
                 if let Some(id) = current {
                     let tab = if key.code == KeyCode::Char('l') { LOGS } else { self.detail.as_ref().map_or(0, |d| d.tab) };
                     self.inside = true;
@@ -956,6 +957,9 @@ impl Screen for Containers {
         }
         if inside(self.list_area) {
             let hit = self.table.mouse(m);
+            if hit && m.kind == MouseEventKind::Down(MouseButton::Right) {
+                self.table.mark_follows_cursor();
+            }
             if hit || !click {
                 self.inside = false;
                 self.follow(ctx);
@@ -1047,7 +1051,8 @@ impl Screen for Containers {
             ]
         } else {
             vec![
-                Action::new("Enter", KeyCode::Enter, "details").hint(),
+                Action::new("Enter", KeyCode::Enter, "menu").hint(),
+                Action::new("→", KeyCode::Right, "details"),
                 Action::new("l", C('l'), "logs").hint(),
                 Action::new("e", C('e'), "shell").hint(),
                 Action::new("space", C(' '), "mark"),
@@ -1066,6 +1071,52 @@ impl Screen for Containers {
             Action::new("d", C('d'), "remove").hint(),
         ]);
         all
+    }
+
+    fn menu(&self, click: Option<(u16, u16)>) -> Option<Menu> {
+        use KeyCode::Char as C;
+        if self.inside {
+            return None;
+        }
+        let at = self.table.menu_spot(self.list_area, click)?;
+        let about = self.table.targets();
+        let chosen: Vec<&Item> = about.iter().filter_map(|id| self.get(id)).collect();
+        // Details, logs, a shell and a name are of the row under the cursor.
+        let one = match &chosen[..] {
+            [] => return None,
+            [i] if self.table.current_id() == Some(i.id.as_str()) => Some(*i),
+            _ => None,
+        };
+        let mut items = Vec::new();
+        if let Some(i) = one {
+            items.extend([Action::new("→", KeyCode::Right, "Details"), Action::new("l", C('l'), "Logs")]);
+            if i.running() {
+                items.push(Action::new("e", C('e'), "Shell"));
+            }
+        }
+        if chosen.iter().any(|i| !i.running() && !i.paused()) {
+            items.push(Action::new("s", C('s'), "Start"));
+        }
+        let live = chosen.iter().any(|i| i.running() || i.paused());
+        if live {
+            items.push(Action::new("S", C('S'), "Stop"));
+        }
+        items.push(Action::new("r", C('r'), "Restart"));
+        if live {
+            items.push(Action::new("p", C('p'), if chosen.iter().any(|i| i.paused()) { "Unpause" } else { "Pause" }));
+        }
+        if one.is_some() {
+            items.extend([Action::new("n", C('n'), "Rename"), Action::new("y", C('y'), "Copy ID")]);
+        }
+        if live {
+            items.push(Action::new("K", C('K'), "Kill").danger());
+        }
+        items.push(Action::new("d", C('d'), "Remove").danger());
+        let title = match &chosen[..] {
+            [i] => i.name.clone(),
+            all => format!("{} containers", all.len()),
+        };
+        Some(Menu { title, about, at, items })
     }
 
     fn count(&self) -> Option<usize> {
