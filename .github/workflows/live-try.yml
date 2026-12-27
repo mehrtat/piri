@@ -1,0 +1,30 @@
+# A trial, for its own branch only: the published release on Linux and in WSL 2.
+name: live-try
+on: { push: { branches: [feature/live-try] } }
+permissions: { contents: read }
+env: { WSL_UTF8: "1" }
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: "archlinux:base-devel", runner: ubuntu-24.04 }
+          - { system: "debian:12", runner: ubuntu-24.04 }
+          - { system: "fedora:43", runner: ubuntu-24.04 }
+          - { system: "debian:12", runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -u tests/live-try.py 0.7.1 0.7.0 "${{ matrix.system }}"
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: |
+          wsl --install Ubuntu-24.04 --no-launch
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-live.sh

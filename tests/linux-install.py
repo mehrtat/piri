@@ -41,7 +41,7 @@ SUBNET, HOST = "10.231.0.0/24", "10.231.0.1"
 REGISTRIES = ("public.ecr.aws/docker/library", "mirror.gcr.io/library")
 
 USER = "useradd -m tester && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester"
-APT = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus ca-certificates"
+APT = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus ca-certificates python3"
 # What the image lacks to be a server, who installs Piri there, and with what.
 SYSTEMS = {
     "debian:12": (f"{APT} sudo curl", "tester", "curl -fsSL"),
