@@ -447,7 +447,8 @@ fn enter_opens_a_menu_whose_remove_asks_before_it_removes() {
 fn a_right_click_opens_the_menu_of_its_row_and_the_mouse_can_answer_it_all() {
     let mut app = loaded();
     let (x, y) = place(&mut app, "nginx:alpine");
-    assert!(mouse(&mut app, RIGHT, x, y).is_empty());
+    // The pane under the list follows the cursor, no more than that.
+    assert_eq!(sent(&mouse(&mut app, RIGHT, x, y)), [json!({"cmd": "inspect", "id": "aaa111"})]);
     assert!(screen(&mut app, 100, 30).contains("─ web ─"));
     let (x, y) = place(&mut app, "Remove");
     mouse(&mut app, MouseEventKind::Moved, x, y);
@@ -483,6 +484,50 @@ fn a_double_click_on_a_menu_line_does_not_say_yes() {
     app.modal_spots = vec![(Rect::new(x, y, 1, 1), 0)];
     assert!(mouse(&mut app, LEFT, x, y).is_empty(), "the second half of the double click");
     assert_eq!(sent(&mouse(&mut app, LEFT, x, y)), [json!({"cmd": "container", "action": "remove", "id": "bbb222"})]);
+    // Answered with a key, that click is over: the line works again at once.
+    for _ in 0..2 {
+        press(&mut app, KeyCode::Enter);
+        let (x, y) = place(&mut app, "Remove");
+        mouse(&mut app, LEFT, x, y);
+        assert!(screen(&mut app, 100, 30).contains("y yes"));
+        press(&mut app, KeyCode::Char('n'));
+    }
+}
+
+#[test]
+fn a_click_before_the_question_is_drawn_does_not_answer_it() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Enter);
+    let (x, first) = place(&mut app, "Details");
+    let (_, y) = place(&mut app, "Remove");
+    mouse(&mut app, LEFT, x, y);
+    // Both came at once over a slow line: the second was meant for the menu.
+    assert!(mouse(&mut app, LEFT, x, first).is_empty());
+    assert!(screen(&mut app, 100, 30).contains("y yes"), "still asked");
+}
+
+#[test]
+fn a_menu_names_its_row_in_full() {
+    let mut app = loaded();
+    let mut long = lists();
+    for (i, name) in ["shop-staging-worker-1", "shop-staging-worker-2"].into_iter().enumerate() {
+        long["containers"][i]["Names"] = json!([format!("/{name}")]);
+    }
+    app.event(long);
+    screen(&mut app, 80, 24);
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("─ shop-staging-worker-2 ─"), "{text}");
+}
+
+#[test]
+fn a_click_on_a_row_ends_the_typing_of_a_filter() {
+    let mut app = loaded();
+    let (x, y) = place(&mut app, "nginx:alpine");
+    press(&mut app, KeyCode::Char('/'));
+    mouse(&mut app, RIGHT, x, y);
+    assert_eq!(sent(&press(&mut app, KeyCode::Char('S'))), [json!({"cmd": "container", "action": "stop", "id": "aaa111"})]);
+    assert_eq!(sent(&press(&mut app, KeyCode::Char('r'))), [json!({"cmd": "container", "action": "restart", "id": "aaa111"})], "a key, not a letter of the filter");
 }
 
 #[test]
@@ -494,12 +539,66 @@ fn a_menu_is_of_the_marked_rows_only_when_opened_on_one_of_them() {
     mouse(&mut app, RIGHT, x, y);
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("2 containers") && !text.contains("Rename") && !text.contains("Shell"), "{text}");
-    press(&mut app, KeyCode::Esc);
+    // Enter pressed twice stops nothing: the first line only copies.
+    assert_eq!(press(&mut app, KeyCode::Enter), [Output::Copy("aaa111 bbb222".into())]);
     let (x, y) = place(&mut app, "job");
     mouse(&mut app, RIGHT, x, y);
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("─ job ─") && text.contains("Start") && !text.contains("Kill"), "{text}");
     assert_eq!(sent(&press(&mut app, KeyCode::Char('s'))), [json!({"cmd": "container", "action": "start", "id": "ccc333"})]);
+}
+
+#[test]
+fn letting_go_of_the_button_undoes_nothing() {
+    let mut app = loaded();
+    let (x, y) = place(&mut app, "nginx:alpine");
+    mouse(&mut app, RIGHT, x, y);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Right), x, y);
+    let (x, y) = place(&mut app, "Logs   ");
+    mouse(&mut app, LEFT, x, y);
+    for after in [MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left), MouseEventKind::Moved] {
+        mouse(&mut app, after, x, y);
+    }
+    assert!(screen(&mut app, 100, 30).contains("Esc back"), "still in the logs");
+}
+
+#[test]
+fn a_form_typed_in_is_left_by_a_second_esc() {
+    let mut app = loaded();
+    let ask = |app: &mut App, labels: &[&str]| {
+        let mut ctx = Ctx::default();
+        ctx.prompt("x", "New network", labels.iter().map(|l| Field::new(*l, "")).collect());
+        app.apply(0, ctx);
+    };
+    ask(&mut app, &["Name", "Subnet"]);
+    press(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app, 80, 24).contains("New network"), "nothing typed, nothing lost");
+    ask(&mut app, &["Name", "Subnet"]);
+    chars(&mut app, "ab");
+    press(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app, 80, 24).contains("Esc again: what you typed is lost"));
+    // Any other key goes on with the form.
+    press(&mut app, KeyCode::Tab);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.contains("New network") && !text.contains("Esc again"), "{text}");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app, 80, 24).contains("New network"));
+    ask(&mut app, &["Name"]);
+    chars(&mut app, "ab");
+    press(&mut app, KeyCode::Esc);
+    assert!(!screen(&mut app, 80, 24).contains("New network"), "one line is soon typed again");
+}
+
+#[test]
+fn a_question_that_comes_over_another_is_told() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Enter);
+    let mut ctx = Ctx::default();
+    ctx.prompt("run", "Run nginx", vec![Field::new("Name", "")]);
+    app.apply(1, ctx);
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Copy ID") && text.contains("Run nginx: another dialog was open. Ask again."), "{text}");
 }
 
 #[test]
@@ -515,12 +614,51 @@ fn a_menu_whose_row_is_gone_does_nothing_to_another() {
 }
 
 #[test]
+fn a_menu_line_that_no_longer_holds_does_nothing() {
+    let state = |state: &str, status: &str| {
+        let mut lists = lists();
+        lists["containers"][1]["State"] = json!(state);
+        lists["containers"][1]["Status"] = json!(status);
+        lists
+    };
+    // Unpause must not pause what somebody else has unpaused meanwhile.
+    let mut app = loaded();
+    app.event(state("paused", "Up 3 hours (Paused)"));
+    press(&mut app, KeyCode::Enter);
+    assert!(screen(&mut app, 100, 30).contains("Unpause"));
+    app.event(lists());
+    app.take_output();
+    assert!(sent(&press(&mut app, KeyCode::Char('p'))).is_empty());
+    assert!(screen(&mut app, 100, 30).contains("nothing was done"));
+
+    // db is marked and under the cursor; when it exits the filter hides it and
+    // the cursor is on web, which no line of db's menu may reach.
+    for line in ['e', 'l', 'y'] {
+        let mut app = loaded();
+        chars(&mut app, "/running");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        let text = screen(&mut app, 100, 30);
+        assert!(text.contains("─ db ─") && text.contains("Shell"), "{text}");
+        app.event(state("exited", "Exited (0) 1 second ago"));
+        app.take_output();
+        assert!(press(&mut app, KeyCode::Char(line)).is_empty(), "{line} acted on web");
+    }
+}
+
+#[test]
 fn an_image_has_a_menu_too() {
     let mut app = loaded();
     app.event(image_lists());
     press(&mut app, KeyCode::Char(']'));
     app.take_output();
+    // The heading of a group is no image and has no menu.
     let (x, y) = place(&mut app, "redis");
+    mouse(&mut app, RIGHT, x, y);
+    assert!(!screen(&mut app, 100, 30).contains("Copy name"));
+    let (x, y) = place(&mut app, "bbb");
     mouse(&mut app, RIGHT, x, y);
     let text = screen(&mut app, 100, 30);
     for part in ["─ redis:7 ─", "Details", "Run", "Vulnerability scan", "Inspect", "Tag", "Push", "Copy name", "Remove", "Force remove"] {
@@ -532,6 +670,14 @@ fn an_image_has_a_menu_too() {
     assert!(text.contains("Remove 1 image name") && text.contains("redis:7"), "{text}");
     let out = sent(&press(&mut app, KeyCode::Char('y')));
     assert!(out.iter().any(|c| c["cmd"] == "rmi" && c["name"] == "redis:7"), "{out:?}");
+    // Known by its digest alone: there is no name to push it to.
+    let mut lists = lists();
+    lists["images"] = json!([{"Id": "sha256:ccc", "RepoTags": [], "RepoDigests": [format!("redis@sha256:{}", "c".repeat(64))], "Size": 1000, "Created": 2}]);
+    app.event(lists);
+    app.take_output();
+    press(&mut app, KeyCode::Enter);
+    let text = screen(&mut app, 100, 30);
+    assert!(text.contains("Copy name") && !text.contains("Push"), "{text}");
 }
 
 #[test]
@@ -542,4 +688,14 @@ fn a_menu_fits_a_small_screen_in_ascii() {
     press(&mut app, KeyCode::End);
     let text = screen(&mut app, 40, 10);
     assert!(text.is_ascii() && text.contains("Remove"), "scrolled to the line chosen:\n{text}");
+    press(&mut app, KeyCode::Esc);
+    let details = |text: String| text.lines().find(|l| l.contains("details")).unwrap_or_default().to_owned();
+    press(&mut app, KeyCode::Char('?'));
+    let help = details(screen(&mut app, 80, 40));
+    assert!(help.contains("Right") && !help.contains('?'), "{help}");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "details");
+    let palette = details(screen(&mut app, 80, 40));
+    assert!(palette.contains("details") && screen(&mut app, 80, 40).contains("Right"), "{palette}");
 }

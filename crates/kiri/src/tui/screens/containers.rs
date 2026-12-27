@@ -928,8 +928,9 @@ impl Screen for Containers {
             }
             KeyCode::Char(c @ '1'..='8') if self.wide => self.select_tab(c as usize - '1' as usize, ctx),
             KeyCode::Char('y') => {
-                if let Some(id) = current {
-                    ctx.copy(id);
+                let ids = self.table.targets();
+                if !ids.is_empty() {
+                    ctx.copy(ids.join(" "));
                 }
             }
             _ if self.action_key(key, ctx) => {}
@@ -1081,7 +1082,7 @@ impl Screen for Containers {
         let at = self.table.menu_spot(self.list_area, click)?;
         let about = self.table.targets();
         let chosen: Vec<&Item> = about.iter().filter_map(|id| self.get(id)).collect();
-        // Details, logs, a shell and a name are of the row under the cursor.
+        // Details, logs, a shell and a new name are of the row under the cursor.
         let one = match &chosen[..] {
             [] => return None,
             [i] if self.table.current_id() == Some(i.id.as_str()) => Some(*i),
@@ -1093,6 +1094,9 @@ impl Screen for Containers {
             if i.running() {
                 items.push(Action::new("e", C('e'), "Shell"));
             }
+        } else {
+            // First, so that Enter pressed twice stops nothing.
+            items.push(Action::new("y", C('y'), "Copy IDs"));
         }
         if chosen.iter().any(|i| !i.running() && !i.paused()) {
             items.push(Action::new("s", C('s'), "Start"));

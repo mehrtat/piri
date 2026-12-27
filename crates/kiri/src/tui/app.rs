@@ -33,7 +33,9 @@ struct Entry {
 
 enum Modal {
     Confirm { from: usize, tag: String, title: String, body: Vec<String> },
-    Prompt { from: usize, tag: String, title: String, fields: Vec<Field>, at: usize, cursor: usize },
+    /// `was` is what the fields held at first; `leaving` is after an Esc that
+    /// would lose what was typed since.
+    Prompt { from: usize, tag: String, title: String, fields: Vec<Field>, at: usize, cursor: usize, was: Vec<String>, leaving: bool },
     Palette { query: String, at: usize },
     Help(TextView),
     /// What can be done with a row of screen `from`.
@@ -158,9 +160,10 @@ impl App {
                 Request::Confirm { tag, title, body } if self.modal.is_none() => self.modal = Some(Modal::Confirm { from, tag, title, body }),
                 Request::Prompt { tag, title, fields } if self.modal.is_none() && !fields.is_empty() => {
                     let cursor = fields[0].value.chars().count();
-                    self.modal = Some(Modal::Prompt { from, tag, title, fields, at: 0, cursor });
+                    let was = fields.iter().map(|f| f.value.clone()).collect();
+                    self.modal = Some(Modal::Prompt { from, tag, title, fields, at: 0, cursor, was, leaving: false });
                 }
-                Request::Confirm { .. } | Request::Prompt { .. } => {}
+                Request::Confirm { title, .. } | Request::Prompt { title, .. } => self.toast(ToastKind::Info, &format!("{title}: another dialog was open. Ask again.")),
                 Request::Open(to) => {
                     if let Some(i) = self.index_of(to) {
                         self.show(i);
@@ -286,6 +289,7 @@ impl App {
             return;
         }
         self.touched = true;
+        self.clicked = None;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return self.quit();
         }
@@ -394,6 +398,10 @@ impl App {
         if self.modal.is_some() {
             return self.modal_mouse(m);
         }
+        // Letting go of the button after a menu line would undo what it did.
+        if matches!(m.kind, MouseEventKind::Up(_) | MouseEventKind::Drag(_) | MouseEventKind::Moved) {
+            return;
+        }
         let menu = m.kind == MouseEventKind::Down(MouseButton::Right);
         if click || menu {
             self.touched = true;
@@ -402,6 +410,7 @@ impl App {
         if inside(self.content) {
             if click || menu {
                 self.focus = Focus::Content;
+                self.filtering = false;
             }
             self.with(self.current, |s, ctx| s.on_mouse(m, ctx));
             if menu {
@@ -420,20 +429,25 @@ impl App {
     /// false when the screen has none there.
     fn open_menu(&mut self, click: Option<(u16, u16)>) -> bool {
         let Some(menu) = self.entries[self.current].screen.menu(click) else { return false };
+        self.clicked = None;
         self.modal = Some(Modal::Menu { from: self.current, menu, at: 0 });
         true
     }
 
     /// A line of the menu was chosen: the screen gets its key.
     fn run_menu(&mut self, from: usize, menu: &Menu, line: usize) {
+        // What it opens is not drawn yet: until then no click can answer it.
+        self.modal_spots.clear();
         let Some(item) = menu.items.get(line) else { return };
-        // The list goes on changing under an open menu.
-        let sorted = |mut ids: Vec<String>| {
+        // The list goes on changing under an open menu: the line has to be
+        // there still, by its name, and of the same rows.
+        let sorted = |ids: &[String]| {
+            let mut ids = ids.to_vec();
             ids.sort();
             ids
         };
-        let now = self.entries[from].screen.menu(None).map(|m| sorted(m.about));
-        if from != self.current || now != Some(sorted(menu.about.clone())) {
+        let holds = |now: Menu| sorted(&now.about) == sorted(&menu.about) && now.items.iter().any(|i| (i.key, i.label) == (item.key, item.label));
+        if from != self.current || !self.entries[from].screen.menu(None).is_some_and(holds) {
             return self.toast(ToastKind::Info, "The list has changed, so nothing was done. Open the menu again.");
         }
         let key = KeyEvent::from(item.key);
@@ -527,9 +541,12 @@ impl App {
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => return,
                 _ => {}
             },
-            Modal::Prompt { from, tag, fields, at, cursor, .. } => {
+            Modal::Prompt { from, tag, fields, at, cursor, was, leaving, .. } => {
                 let len = |f: &[Field], at: usize| f[at].value.chars().count();
+                let sure = std::mem::take(leaving);
                 match key.code {
+                    // One line is soon typed again, a form is not.
+                    KeyCode::Esc if !sure && fields.len() > 1 && fields.iter().zip(was.iter()).any(|(f, was)| f.value != *was) => *leaving = true,
                     KeyCode::Esc => return,
                     KeyCode::Enter if *at + 1 == fields.len() => {
                         let (from, tag) = (*from, std::mem::take(tag));
@@ -820,7 +837,7 @@ impl App {
                     x += w + 2;
                 }
             }
-            Modal::Prompt { title, fields, at, cursor, .. } => {
+            Modal::Prompt { title, fields, at, cursor, leaving, .. } => {
                 let rect = centred(64, fields.len() as u16 * 2 + 3);
                 widgets::clear(rect, buf);
                 let inside = panel(rect, buf, &t, &text::clean(title), true);
@@ -847,7 +864,8 @@ impl App {
                         }
                     }
                 }
-                put(buf, inside.x + 1, inside.bottom().saturating_sub(1), inside.width - 2, "Enter send    Tab next    Esc cancel", t.fg(Tone::Faint), &t);
+                let (hint, tone) = if *leaving { ("Esc again: what you typed is lost", Tone::Warn) } else { ("Enter send    Tab next    Esc cancel", Tone::Faint) };
+                put(buf, inside.x + 1, inside.bottom().saturating_sub(1), inside.width - 2, hint, t.fg(tone), &t);
             }
             Modal::Palette { query, at } => {
                 let entries = self.palette_entries(query);
@@ -862,7 +880,7 @@ impl App {
                     let style = if top + row == *at { t.selected(true) } else { Style::new() };
                     buf.set_style(Rect::new(inside.x, y, inside.width, 1), style);
                     put(buf, inside.x + 1, y, inside.width.saturating_sub(12), label, style, &t);
-                    put(buf, inside.right().saturating_sub(8), y, 7, keys, style.patch(t.fg(Tone::Faint)), &t);
+                    put(buf, inside.right().saturating_sub(8), y, 7, &shown(keys, &t), style.patch(t.fg(Tone::Faint)), &t);
                 }
                 if entries.is_empty() {
                     put(buf, inside.x + 1, inside.y + 1, inside.width.saturating_sub(2), "No such command", t.fg(Tone::Muted), &t);
@@ -871,7 +889,7 @@ impl App {
             Modal::Menu { menu, at, .. } => {
                 let title = text::clean(&menu.title);
                 let widest = menu.items.iter().map(|i| widgets::width(i.label) + widgets::width(i.keys) + 5).max().unwrap_or(0);
-                let w = widest.max(widgets::width(&title) + 4).clamp(24, 48).min(area.width);
+                let w = widest.max(widgets::width(&title) + 6).clamp(24, 48).min(area.width);
                 // Over the status line and the header it would hide the way out.
                 let h = (menu.items.len() as u16 + 2).min(area.height.saturating_sub(2));
                 let x = menu.at.0.min(area.right() - w).max(area.x);
@@ -884,7 +902,7 @@ impl App {
                     let line = Rect::new(inside.x, inside.y + row as u16, inside.width, 1);
                     let mut style = if i == *at { t.selected(true) } else { Style::new() };
                     buf.set_style(line, style);
-                    let keys = if t.ascii { item.keys.replace('→', "Right") } else { item.keys.to_owned() };
+                    let keys = shown(item.keys, &t);
                     let kw = widgets::width(&keys);
                     put(buf, line.right().saturating_sub(kw + 1), line.y, kw, &keys, style.patch(t.fg(Tone::Faint)), &t);
                     if item.danger {
@@ -914,8 +932,7 @@ impl App {
                     ("q", "quit, after asking"),
                     ("Ctrl-C", "quit at once"),
                 ] {
-                    let k = if t.ascii { k.replace("↑/↓", "arrows").replace('→', "Right") } else { k.to_owned() };
-                    rows.push((k, l.to_owned()));
+                    rows.push((k.to_owned(), l.to_owned()));
                 }
                 let lines: Vec<ratatui::text::Line<'_>> = rows
                     .iter()
@@ -923,7 +940,7 @@ impl App {
                         if k.is_empty() {
                             ratatui::text::Line::styled(l.clone(), t.bold(Tone::Faint))
                         } else {
-                            ratatui::text::Line::from(vec![ratatui::text::Span::styled(format!("  {k:<12}"), t.bold(Tone::Accent)), ratatui::text::Span::raw(l.clone())])
+                            ratatui::text::Line::from(vec![ratatui::text::Span::styled(format!("  {:<12}", shown(k, &t)), t.bold(Tone::Accent)), ratatui::text::Span::raw(l.clone())])
                         }
                     })
                     .collect();
@@ -932,6 +949,11 @@ impl App {
         }
         self.modal = Some(modal);
     }
+}
+
+/// The keys of an action, as this terminal can show them.
+fn shown(keys: &str, theme: &Theme) -> String {
+    if theme.ascii { keys.replace("↑/↓", "arrows").replace('→', "Right") } else { keys.to_owned() }
 }
 
 /// The one way to the terminal: whatever a screen put in a cell, no control or

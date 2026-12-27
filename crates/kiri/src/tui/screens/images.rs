@@ -847,7 +847,7 @@ impl Screen for Images {
                         Action::new("i", C('i'), "Inspect"),
                         Action::new("t", C('t'), "Tag"),
                     ]);
-                    if !e.untagged {
+                    if !e.untagged && !e.reference.contains('@') {
                         items.push(Action::new("u", C('u'), "Push"));
                     }
                     items.push(Action::new("y", C('y'), "Copy name"));
