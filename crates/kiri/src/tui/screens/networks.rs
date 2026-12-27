@@ -75,6 +75,8 @@ pub struct Networks {
     networks: Vec<Network>,
     holders: Vec<Holder>,
     loaded: bool,
+    /// The engine says it is stopped: what is listed may be old.
+    stopped: bool,
     visible: bool,
     wide: bool,
     inside: bool,
@@ -98,6 +100,7 @@ impl Default for Networks {
             networks: Vec::new(),
             holders: Vec::new(),
             loaded: false,
+            stopped: false,
             visible: false,
             wide: false,
             inside: false,
@@ -405,6 +408,7 @@ impl Screen for Networks {
 
     fn on_event(&mut self, kind: &str, event: &Value, ctx: &mut Ctx) {
         match kind {
+            "state" => self.stopped = event["state"] == "stopped",
             "lists" => {
                 self.holders = holders(event);
                 if let Some(all) = event["networks"].as_array() {
@@ -588,11 +592,14 @@ impl Screen for Networks {
         };
         self.list_area = list;
         let mut title = if self.loaded { format!("Networks {}", self.networks.len()) } else { "Networks".to_owned() };
+        if self.stopped {
+            title += ", engine stopped";
+        }
         if self.table.marked() > 0 {
             title += &format!(", {} marked", self.table.marked());
         }
         let inside = panel(list, buf, theme, &title, focused && !(self.wide && self.inside));
-        let empty = if self.loaded { "No networks. c creates one." } else { "Waiting for the engine…" };
+        let empty = if self.stopped { "The engine is stopped." } else if self.loaded { "No networks. c creates one." } else { "Waiting for the engine…" };
         self.table.render(inside, buf, theme, focused && !self.inside, empty);
         if self.wide {
             let detail = if beside { Rect::new(list.right(), area.y, area.width - list.width, area.height) } else { Rect::new(area.x, list.bottom(), area.width, area.height - list.height) };

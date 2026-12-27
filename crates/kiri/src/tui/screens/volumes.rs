@@ -103,6 +103,8 @@ pub struct Volumes {
     sizes: HashMap<String, i64>,
     measuring: bool,
     loaded: bool,
+    /// The engine says it is stopped: what is listed may be old.
+    stopped: bool,
     visible: bool,
     wide: bool,
     inside: bool,
@@ -129,6 +131,7 @@ impl Default for Volumes {
             sizes: HashMap::new(),
             measuring: false,
             loaded: false,
+            stopped: false,
             visible: false,
             wide: false,
             inside: false,
@@ -425,6 +428,7 @@ impl Screen for Volumes {
 
     fn on_event(&mut self, kind: &str, event: &Value, ctx: &mut Ctx) {
         match kind {
+            "state" => self.stopped = event["state"] == "stopped",
             "lists" => {
                 self.holders = holders(event);
                 if let Some(all) = event["volumes"].as_array() {
@@ -580,6 +584,9 @@ impl Screen for Volumes {
         self.list_area = list;
         let total: i64 = self.volumes.iter().filter_map(|v| self.sizes.get(&v.name)).filter(|n| **n > 0).sum();
         let mut title = if self.loaded { format!("Volumes {}", self.volumes.len()) } else { "Volumes".to_owned() };
+        if self.stopped {
+            title += ", engine stopped";
+        }
         if total > 0 {
             title += &format!(", {}", bytes(total as f64));
         }
@@ -587,7 +594,7 @@ impl Screen for Volumes {
             title += &format!(", {} marked", self.table.marked());
         }
         let inside = panel(list, buf, theme, &title, focused && !(self.wide && self.inside));
-        let empty = if self.loaded { "No volumes. c creates one." } else { "Waiting for the engine…" };
+        let empty = if self.stopped { "The engine is stopped." } else if self.loaded { "No volumes. c creates one." } else { "Waiting for the engine…" };
         self.table.render(inside, buf, theme, focused && !self.inside, empty);
         if self.measuring && inside.height > 2 {
             put(buf, inside.x + 2, inside.bottom() - 1, inside.width - 2, "measuring sizes…", theme.fg(Tone::Faint), theme);

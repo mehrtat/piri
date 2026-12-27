@@ -125,3 +125,14 @@ fn the_screen_holds_at_80x24_and_120x35() {
         assert!(h < 35 || text.contains("Inspect"), "{text}");
     }
 }
+
+#[test]
+fn a_stopped_engine_is_said() {
+    let mut s = networks();
+    event(&mut s, json!({"type": "state", "state": "stopped"}));
+    assert!(drawn(&mut s, 80, 24).contains("engine stopped"));
+    event(&mut s, json!({"type": "lists", "networks": []}));
+    assert!(drawn(&mut s, 80, 24).contains("The engine is stopped."));
+    event(&mut s, json!({"type": "state", "state": "running"}));
+    assert!(!drawn(&mut s, 80, 24).contains("stopped"));
+}

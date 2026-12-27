@@ -225,6 +225,17 @@ fn force_remove_asks_and_goes_to_the_engine() {
 }
 
 #[test]
+fn a_stopped_engine_is_said() {
+    let mut s = images();
+    event(&mut s, json!({"type": "state", "state": "stopped"}));
+    assert!(drawn(&mut s, 80, 24).contains("engine stopped"));
+    event(&mut s, json!({"type": "lists", "images": []}));
+    assert!(drawn(&mut s, 80, 24).contains("The engine is stopped."));
+    event(&mut s, json!({"type": "state", "state": "running"}));
+    assert!(!drawn(&mut s, 80, 24).contains("stopped"));
+}
+
+#[test]
 fn tag_and_push() {
     let mut s = images();
     on(&mut s, "postgres:17");

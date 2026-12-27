@@ -253,6 +253,8 @@ pub struct Images {
     entries: Vec<Entry>,
     holders: Vec<Holder>,
     loaded: bool,
+    /// The engine says it is stopped: what is listed may be old.
+    stopped: bool,
     visible: bool,
     wide: bool,
     /// Keys go to the detail, not the list.
@@ -287,6 +289,7 @@ impl Default for Images {
             entries: Vec::new(),
             holders: Vec::new(),
             loaded: false,
+            stopped: false,
             visible: false,
             wide: false,
             inside: false,
@@ -539,11 +542,14 @@ impl Images {
         let ids: BTreeSet<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
         let total: f64 = ids.iter().filter_map(|id| self.entries.iter().find(|e| e.id == *id)).map(|e| e.size).sum();
         let mut title = if self.loaded { format!("Images {}, {}", ids.len(), bytes(total)) } else { "Images".to_owned() };
+        if self.stopped {
+            title += ", engine stopped";
+        }
         if self.table.marked() > 0 {
             title += &format!(", {} marked", self.table.marked());
         }
         let inside = panel(area, buf, theme, &title, focused);
-        let empty = if self.loaded { "No images. p searches and pulls one." } else { "Waiting for the engine…" };
+        let empty = if self.stopped { "The engine is stopped." } else if self.loaded { "No images. p searches and pulls one." } else { "Waiting for the engine…" };
         self.table.render(inside, buf, theme, focused && !self.inside, empty);
     }
 }
@@ -579,6 +585,7 @@ impl Screen for Images {
 
     fn on_event(&mut self, kind: &str, event: &Value, ctx: &mut Ctx) {
         match kind {
+            "state" => self.stopped = event["state"] == "stopped",
             "lists" => self.lists(event, ctx),
             "tui-api" => self.answer(event, ctx),
             "tui-stream" => self.stream_event(event, ctx),
