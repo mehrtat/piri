@@ -200,7 +200,8 @@ def older(new):
 
 def update(m, new):
     file = f"piri-lite_{OLD}_{DEB_ARCH}.deb" if m.deb else f"piri-lite-{OLD}-1.{platform.machine()}.rpm"
-    tool = "apt-get install -y" if m.deb else "zypper -n install --allow-unsigned-rpm" if "leap" in m.system else "dnf install -y"
+    # openSUSE has shadow, and that rpm asked for shadow-utils.
+    tool = "apt-get install -y" if m.deb else "rpm -i --nodeps" if "leap" in m.system else "dnf install -y"
     m.ok(f"piri-lite {OLD} is here", f"cd /var/tmp && {m.get} {OLD_RELEASE}/{file} > {file} && {tool} ./{file} && kiri host-access {m.who}", user="root")
     before = m.pid()
     if older(new):
