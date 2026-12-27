@@ -276,7 +276,9 @@ def arch(m, new):
     m.ok(f"piri-bin {PKGBUILD_MAKES} is built", made)
     m.ok("and installed", f"pacman -Sy && pacman -U --noconfirm /var/tmp/p/*.pkg.tar.zst && systemctl daemon-reload && systemd-sysusers && kiri host-access {m.who}", user="root")
     before = m.pid()
-    m.ok("with a volume", "docker volume create kept", 0, "kept")
+    # A login's PATH has docker's folder from there.
+    docker_cli = ". /etc/profile.d/kiri.sh && docker"
+    m.ok("with a volume", f"{docker_cli} volume create kept", 0, "kept")
     if older(new):
         m.ok("an older one is not put over it", m.install(m.url, "--yes"), 1, "is not possible")
         return
@@ -286,7 +288,7 @@ def arch(m, new):
     check(m.package("piri-bin") == new, f"{m.name}: piri-bin is {m.package('piri-bin')!r}")
     after = m.pid()
     check(after not in ("", "0", before), f"{m.name}: the engine was not restarted")
-    m.ok("the new engine answers, and the volume is still there", "docker volume ls -q", 0, "kept\n")
+    m.ok("the new engine answers, and the volume is still there", f"{docker_cli} volume ls -q", 0, "kept\n")
     m.ok("piri update finds the package too", piri_update(m, "--yes"), 0, "is installed already (the package piri-bin)")
     check(m.pid() == after, f"{m.name}: that restarted the engine")
 
