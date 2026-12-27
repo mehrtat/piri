@@ -17,7 +17,7 @@
 //! Exit status: 0 done; 10 done, but this system keeps no access lists, so
 //! `user` must log out and back in once before Piri lets them in.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -348,28 +348,49 @@ fn install_from_appimage_at(appdir: &Path, root: &Path) -> io::Result<bool> {
 /// The engine running and answering on its socket; with `restart`, a
 /// running one restarted (on the binary the package installed).
 fn engine(restart: bool) -> io::Result<()> {
-    if answers() && !restart {
-        return Ok(());
+    // One that listens may still be starting (a package's update has just
+    // restarted it): it is waited for, not restarted.
+    if restart || UnixStream::connect(SOCKET).is_err() {
+        let systemctl = find_tool("systemctl").ok_or_else(|| io::Error::other("systemctl not found in system directories"))?;
+        if systemd_says(&systemctl, "is-active") {
+            must(tool_cmd(&systemctl).args(["restart", "kiri"]), "systemctl restart kiri")?;
+        } else {
+            must(tool_cmd(&systemctl).args(["enable", "--now", "kiri"]), "systemctl enable --now kiri")?;
+        }
     }
-    let systemctl = find_tool("systemctl").ok_or_else(|| io::Error::other("systemctl not found in system directories"))?;
-    let active = tool_cmd(&systemctl).args(["is-active", "--quiet", "kiri"]).stdin(Stdio::null()).status().is_ok_and(|s| s.success());
-    if active {
-        must(tool_cmd(&systemctl).args(["restart", "kiri"]), "systemctl restart kiri")?;
-    } else {
-        must(tool_cmd(&systemctl).args(["enable", "--now", "kiri"]), "systemctl enable --now kiri")?;
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // The first start of a new version may have records to move.
+    let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
-        if answers() {
+        if answers(Path::new(SOCKET), Duration::from_secs(2)) {
             return Ok(());
+        }
+        // Not between two of systemd's tries, only after the last.
+        if find_tool("systemctl").is_some_and(|s| systemd_says(&s, "is-failed")) {
+            break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     Err(io::Error::other("Piri's engine didn't start: journalctl -u kiri says why"))
 }
 
-fn answers() -> bool {
-    UnixStream::connect(SOCKET).is_ok()
+fn systemd_says(systemctl: &Path, question: &str) -> bool {
+    tool_cmd(systemctl).args([question, "--quiet", "kiri"]).stdin(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Whether an engine answers a request. It listens from before it opens its
+/// data, so a connection alone is also there for one that is about to give up.
+/// Any status counts: one that waits for its data folder answers too.
+fn answers(socket: &Path, wait: Duration) -> bool {
+    let ask = || -> io::Result<bool> {
+        let mut conn = UnixStream::connect(socket)?;
+        conn.set_read_timeout(Some(wait))?;
+        conn.set_write_timeout(Some(wait))?;
+        conn.write_all(b"GET /_ping HTTP/1.0\r\n\r\n")?;
+        let mut start = [0; 7];
+        conn.read_exact(&mut start)?;
+        Ok(&start == b"HTTP/1.")
+    };
+    ask().unwrap_or(false)
 }
 
 pub(crate) fn must(cmd: &mut Command, what: &str) -> io::Result<()> {
@@ -401,6 +422,37 @@ mod tests {
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    #[test]
+    fn an_engine_that_only_listens_does_not_answer() {
+        use std::os::unix::net::UnixListener;
+        let dir = make_temp_dir("answers");
+        let socket = dir.join("s");
+        let wait = Duration::from_millis(200);
+        assert!(!answers(&socket, wait), "nothing there");
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(UnixStream::connect(&socket).is_ok());
+        assert!(!answers(&socket, wait), "still opening its data");
+        drop(listener);
+        assert!(!answers(&socket, wait), "gave up");
+
+        std::fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let engine = std::thread::spawn(move || {
+            for reply in ["HTTP/1.1 200 OK\r\n\r\nOK", "HTTP/1.1 503 Service Unavailable\r\n\r\n"] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut ask = [0; 64];
+                let n = conn.read(&mut ask).unwrap();
+                assert!(ask[..n].starts_with(b"GET /_ping HTTP/1.0\r\n"));
+                conn.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        assert!(answers(&socket, Duration::from_secs(10)));
+        assert!(answers(&socket, Duration::from_secs(10)), "waits for its data folder");
+        engine.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
