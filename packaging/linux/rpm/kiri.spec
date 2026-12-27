@@ -286,6 +286,15 @@ exit 0
 # Piri's link goes and Docker's copy is used. In %posttrans because an
 # upgrade from a Piri that put real files there erases them only after %post;
 # again whenever another package changes Docker's plugin folders.
+# docker itself too, as in %post: the package this one takes the place of
+# (kiri) withdraws it after %post.
+free=1
+if [ -e /usr/bin/docker ] || [ -L /usr/bin/docker ]; then
+  case "$(readlink /usr/bin/docker 2>/dev/null)" in /etc/alternatives/*) ;; *) free=0 ;; esac
+fi
+if [ "$free" = 1 ]; then
+  %{_sbindir}/update-alternatives --install /usr/bin/docker docker /usr/libexec/kiri/docker 10 || :
+fi
 mkdir -p /usr/lib/docker/cli-plugins
 for p in docker-compose docker-buildx; do
   l=/usr/lib/docker/cli-plugins/$p

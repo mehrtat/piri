@@ -29,23 +29,33 @@ permissions:
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish == true }}
+  # Every job builds the same commit, also when the branch moves on meanwhile.
+  SOURCE: ${{ (!inputs.tag || inputs.tag == github.ref_name) && github.sha || inputs.tag }}
+  # A tag that is pushed publishes; a run by hand does only when it says so.
+  PUBLISH: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true }}
   GH_TOKEN: ${{ github.token }}
   CARGO_TERM_COLOR: never
 
 jobs:
   release:
     name: GitHub release
-    if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish == true }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SOURCE }}
       - name: Create the release, with the version's notes, if it isn't there
         run: |
           v=${TAG#v}
-          gh release view "$TAG" >/dev/null 2>&1 && exit 0
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Files are replaced one by one, and install.sh's address leads here.
+            if [ "$(gh release view --json tagName -q .tagName)" = "$TAG" ]; then
+              echo "::error::$TAG is the latest release: people install from it. Make another one the latest first (gh release edit vX.Y.Z --latest)"
+              exit 1
+            fi
+            exit 0
+          fi
           notes=docs/releases/$v.md
           [ -f "$notes" ] || notes=/dev/null
           gh release create "$TAG" --title "Piri $v" --notes-file "$notes" --verify-tag --latest=false
@@ -56,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SOURCE }}
       - name: Version from the tag
         run: |
           v=${TAG##*/}
@@ -80,7 +90,7 @@ jobs:
   msi:
     name: Windows installer (x86-64)
     needs: [release, engine]
-    if: ${{ always() && needs.engine.result == 'success' && needs.release.result != 'failure' }}
+    if: ${{ !cancelled() && needs.engine.result == 'success' && needs.release.result != 'failure' }}
     runs-on: windows-2022
     defaults:
       run:
@@ -88,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SOURCE }}
       - name: Version from the tag
         run: |
           v=${TAG##*/}
@@ -141,12 +151,12 @@ jobs:
   linux:
     name: Linux packages
     needs: release
-    if: ${{ always() && needs.release.result != 'failure' }}
+    if: ${{ !cancelled() && needs.release.result != 'failure' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SOURCE }}
       - name: Version from the tag
         run: |
           v=${TAG##*/}
@@ -176,7 +186,7 @@ jobs:
   linux-install:
     name: Linux install (${{ matrix.arch }})
     needs: linux
-    if: ${{ always() && needs.linux.result == 'success' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -185,10 +195,16 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    # It runs other people's images with all rights on the runner.
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ""
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: linux-packages
@@ -199,7 +215,7 @@ jobs:
   linux-upload:
     name: Linux packages on the release
     needs: linux-install
-    if: ${{ always() && needs.linux-install.result == 'success' && (startsWith(github.ref, 'refs/tags/') || inputs.publish == true) }}
+    if: ${{ !cancelled() && needs.linux-install.result == 'success' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -211,11 +227,14 @@ jobs:
   latest:
     name: The latest release
     needs: [msi, linux-upload]
-    if: ${{ always() && needs.msi.result == 'success' && needs.linux-upload.result == 'success' }}
+    if: ${{ !cancelled() && needs.msi.result == 'success' && needs.linux-upload.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Mark it, unless a newer version is out
+      - name: Mark it, unless a newer version is
+        shell: bash
         run: |
-          newest=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName -q '.[].tagName' | sort -V | tail -n 1)
-          echo "newest: $newest"
+          now=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          echo "the latest now: $now"
+          [ -n "$now" ]
+          newest=$(printf '%s\n' "$now" "$TAG" | sort -V | tail -n 1)
           [ "$newest" != "$TAG" ] || gh release edit "$TAG" --latest -R "$GITHUB_REPOSITORY"

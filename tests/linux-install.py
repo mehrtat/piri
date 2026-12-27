@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs packaging/linux/install.sh the way its readers do, `curl … | sh`, on
 the systems it is for, each a privileged container whose first process is
-systemd: once where there is no Piri, and once over an older piri-lite.
+systemd: once where there is no Piri, once over an older piri-lite, and once
+over a kiri from before the rebrand.
 
     python3 tests/linux-install.py DIR [SYSTEM ...]
     python3 tests/linux-install.py DIR here
@@ -29,6 +30,8 @@ from smoke import Tui, check, fail  # noqa: E402
 
 OLD = "0.6.5"
 OLD_RELEASE = f"https://github.com/mehrtat/piri/releases/download/v{OLD}"
+# The last one with the old names.
+KIRI = "0.6.3"
 NETWORK = "piri-install"
 # Not Docker's own range, which Piri's networks inside may take as well.
 SUBNET, HOST = "10.231.0.0/24", "10.231.0.1"
@@ -181,7 +184,7 @@ def fresh(m, new):
 
     # As Piri for Windows does to a WSL 2 distribution.
     other = "systemctl stop kiri && systemd-run -q --unit other -E HOME=/var/lib/kiri-daemon -E KIRI_SOCKET=/run/other.sock /usr/bin/kiri daemon"
-    m.ok("another engine starts", f"{other} && until grep -q '0100007F:B91F 00000000:0000 0A' /proc/net/tcp; do systemctl is-active -q other || exit 1; sleep 0.2; done", user="root")
+    m.ok("another engine starts", f"{other} && timeout 30 sh -c \"until grep -q '0100007F:B91F 00000000:0000 0A' /proc/net/tcp; do sleep 0.2; done\"", user="root")
     m.ok("beside another engine it says so", m.install(m.url), 1, "another Piri engine is running on this machine")
     m.ok("that one stops", "systemctl stop other", user="root")
     m.ok("and then the engine is started again", m.install(m.url), 0, f"Piri {new} is ready.")
@@ -190,13 +193,17 @@ def fresh(m, new):
     m.ok("and its data stays", "! command -v piri && ! systemctl is-active kiri && test -d /var/lib/kiri-daemon", user="root")
 
 
+def older(new):
+    """A trial build of a branch is 0.0.0-dev.N, and is not put over a release."""
+    return [int(n) for n in re.findall(r"\d+", new)[:3]] < [int(n) for n in OLD.split(".")]
+
+
 def update(m, new):
     file = f"piri-lite_{OLD}_{DEB_ARCH}.deb" if m.deb else f"piri-lite-{OLD}-1.{platform.machine()}.rpm"
     tool = "apt-get install -y" if m.deb else "zypper -n install --allow-unsigned-rpm" if "leap" in m.system else "dnf install -y"
     m.ok(f"piri-lite {OLD} is here", f"cd /var/tmp && {m.get} {OLD_RELEASE}/{file} > {file} && {tool} ./{file} && kiri host-access {m.who}", user="root")
     before = m.pid()
-    if [int(n) for n in re.findall(r"\d+", new)[:3]] < [int(n) for n in OLD.split(".")]:
-        # A trial build of a branch is 0.0.0-dev.N.
+    if older(new):
         m.ok("an older one is not put over it", m.install(m.url, "--yes"), 1, f"Going back to {new} is not possible")
         check(m.pid() == before, f"{m.name}: the engine was restarted")
         return
@@ -207,6 +214,30 @@ def update(m, new):
     check(m.package("piri-lite") == new, f"{m.name}: piri-lite is {m.package('piri-lite')!r}")
     check(m.pid() not in ("", "0", before), f"{m.name}: the engine was not restarted")
     m.ok("it stays piri-lite, and there is no way back", m.install(OLD_RELEASE, "--yes"), 1, f"Going back to {OLD} is not possible")
+
+
+def rename(m, new):
+    """kiri becomes piri, with everything that was in it."""
+    file = f"kiri_{KIRI}_{DEB_ARCH}.deb" if m.deb else f"kiri-{KIRI}-1.{platform.machine()}.rpm"
+    tool = "apt-get install -y --no-install-recommends" if m.deb else "dnf install -y --setopt=install_weak_deps=False"
+    release = f"https://github.com/mehrtat/piri/releases/download/v{KIRI}"
+    m.ok(f"kiri {KIRI} is here", f"cd /var/tmp && {m.get} {release}/{file} > {file} && {tool} ./{file} && kiri host-access {m.who}", user="root")
+    m.ok("with a volume", "docker volume create kept", 0, "kept")
+    out = m.ok("it becomes piri", m.install(m.url, "--yes"), 0, f"Piri {new} is ready.")
+    check(m.package("piri") == new, f"{m.name}: piri is {m.package('piri')!r}")
+    m.ok("docker is still there, and so is the volume", "docker volume ls -q && docker compose version", 0, "kept\n")
+    m.ok("the engine runs, now and at every boot", "systemctl is-active kiri && systemctl is-enabled kiri")
+    if not m.deb:
+        return
+    # What is left of kiri would delete everything on purge.
+    away = re.search(r"do not purge the old package kiri:.*\n.*without that: +(.+)", out)
+    check(away, f"{m.name}: nothing said about purging kiri:\n{out}")
+    m.ok("kiri is cleared away as it says", away.group(1).replace("sudo ", ""), user="root")
+    m.ok("piri-tui takes piri's place", f"cd /var/tmp && {m.get} {m.url}/piri-tui_{new}_{DEB_ARCH}.deb > tui.deb && {tool} ./tui.deb", user="root")
+    m.ok("piri can be purged then", "dpkg --purge piri", 0, "another Piri package uses them", user="root")
+    m.ok("the engine starts again", f"kiri host-access {m.who}", user="root")
+    m.ok("and the volume is still there", "docker volume ls -q", 0, "kept\n")
+    m.ok("purging the last one deletes the data", "dpkg --purge piri-tui && ! ls -d /var/lib/kiri-daemon", user="root")
 
 
 def on(m, test, url, new):
@@ -223,11 +254,14 @@ def on(m, test, url, new):
 
 
 def one(system, url, new):
-    """Both machines of a system."""
+    """The machines of a system, one after the other."""
     m = Machine(system, "fresh")
     m.build()
     on(m, fresh, url, new)
     on(Machine(system, "update"), update, url, new)
+    # openSUSE could not install that kiri.
+    if not older(new) and "leap" not in system:
+        on(Machine(system, "rename"), rename, url, new)
 
 
 def cut_off(script):

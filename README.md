@@ -176,8 +176,13 @@ run containers as root, as with the `docker` group.
 
 - **Update:** run the same line again. While the engine runs it asks first,
   because an update stops the containers (those with a restart policy start
-  again). In a script, end the line with `| sh -s -- --yes`.
+  again). In a script, where a failed download must not pass for success:
+  `curl -fsSLO https://github.com/mehrtat/piri/releases/latest/download/install.sh && sh install.sh --yes`
 - **One release in particular:** end it with `| sh -s -- --version 0.7.0`.
+- **Beside a web server:** Piri uses ports 80 and 443 of `127.0.0.1` for
+  [container domains](docs/features.md#local-domains) where they are free, and a
+  web server you install later may then not start. Give Piri other ports first:
+  `piri domains set --http 8080 --https 8443`.
 - **Remove:** `sudo apt remove piri-tui`, or `sudo rpm -e piri-tui`. Images,
   containers and volumes stay on the disk.
 

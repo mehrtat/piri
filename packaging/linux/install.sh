@@ -15,6 +15,8 @@
 # Everything is in functions and the last line calls them, so a download that
 # was cut short runs nothing.
 set -eu
+# Nobody else may write what root installs, whatever the caller's umask is.
+umask 022
 
 REPO=https://github.com/mehrtat/piri
 
@@ -57,13 +59,15 @@ package_format() {
   fi >/dev/null 2>&1
 }
 
-# "NAME VERSION" of the Piri package that is installed. The names without the
-# "p" are from before the rebrand.
+# "NAME VERSION" of the Piri package that is installed, and its state where a
+# .deb's installation broke off. The names without the "p" are from before the
+# rebrand.
 installed() {
   for p in piri piri-tui piri-lite kiri kiri-lite; do
     if [ "$format" = deb ]; then
       # shellcheck disable=SC2016 # dpkg-query's own fields
-      dpkg-query -W -f '${db:Status-Status} ${Package} ${Version}\n' "$p" 2>/dev/null | sed -n 's/^installed //p'
+      dpkg-query -W -f '${Package} ${Version} ${db:Status-Status}\n' "$p" 2>/dev/null |
+        sed -e '/ not-installed$/d' -e '/ config-files$/d' -e 's/ installed$//'
     elif rpm -q "$p" >/dev/null 2>&1; then
       rpm -q --qf '%{NAME} %{VERSION}\n' "$p"
     fi
@@ -71,14 +75,16 @@ installed() {
 }
 
 fetch() { # url file [quiet]
-  if have curl; then
+  # The snap's curl can't write to /tmp.
+  case $(command -v curl || :) in /snap/*) can_curl='' ;; '') can_curl='' ;; *) can_curl=1 ;; esac
+  if [ -n "$can_curl" ]; then
     if [ -z "${3:-}" ] && [ -t 2 ]; then show=--progress-bar; else show=-sS; fi
     # A download that stands still for a minute begins again.
     curl -fL "$show" --retry 3 --connect-timeout 20 --speed-limit 1 --speed-time 60 --proto-redir '=https' -o "$2" "$1"
   elif have wget; then
     wget -q --tries=3 --timeout=60 -O "$2" "$1"
   else
-    die "this needs curl or wget"
+    die "this needs curl (not the snap) or wget"
   fi
 }
 
@@ -133,15 +139,15 @@ systemd=true" ;;
     die "Piri's engine is a systemd service, and systemd is not running here"
   fi
   # One engine to a network, and all WSL 2 distributions share theirs. It has
-  # port 47391 (B91F) of the loopback from its start, and this socket from its
-  # first container.
-  if { grep -q ' 0100007F:B91F 00000000:0000 0A ' /proc/net/tcp || grep -q '@kiri-engine-netns' /proc/net/unix; } &&
-    ! systemctl is-active --quiet kiri; then
-    die "another Piri engine is running on this machine (in WSL 2: Piri for Windows, or one in another distribution), and there can be only one. Stop it, then run this again"
+  # port 47391 (B91F) of the loopback from its start. Only root's counts (the
+  # 0 after the timers): another user's program there is no engine.
+  if grep -Eq ' 0100007F:B91F 00000000:0000 0A [^ ]+ [^ ]+ [^ ]+ +0 ' /proc/net/tcp && ! systemctl is-active --quiet kiri; then
+    die "another Piri engine is running on this machine (in WSL 2: Piri for Windows, or one in another distribution), and there can be only one. Stop it, then run this again. (It has port 47391 of 127.0.0.1.)"
   fi
 
   here=$(installed)
   old=${here#* }
+  old=${old%% *}
   case ${here%% *} in
     '') name=piri-tui ;;
     kiri) name=piri ;;
@@ -174,7 +180,7 @@ systemd=true" ;;
     say "Piri $new is installed already (the package $name)."
   else
     # The engine's records only move forward.
-    if [ -n "$old" ] && [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$old" ]; then
+    if [ -n "$old" ] && [ "$old" != "$new" ] && [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$old" ]; then
       die "Piri $old is installed. Going back to $new is not possible: an older engine can't read its data"
     fi
     if [ -n "$here" ]; then say "Updating $here to $new."; else say "Installing Piri $new (the package $name)."; fi
@@ -189,8 +195,11 @@ systemd=true" ;;
     # A first install also takes what the package recommends (AppArmor's or
     # SELinux's part), or does without, as when the system's list of packages is
     # too old to find it. An update brings in nothing that was left out before.
-    { [ -z "$old" ] && install_package "$tmp/$file"; } || install_package "$tmp/$file" alone ||
-      die "$file was not installed: the lines above say why"
+    # What is installed then decides, not the exit status: that can be about
+    # another package, or say that a restart is due.
+    if [ -z "$old" ]; then install_package "$tmp/$file" || :; fi
+    [ "$(installed)" = "$name $new" ] || install_package "$tmp/$file" alone || :
+    [ "$(installed)" = "$name $new" ] || die "$file was not installed: the lines above say why"
   fi
 
   # The kiri group, the engine now and at every boot, and access without
@@ -203,7 +212,7 @@ systemd=true" ;;
     *)
       say "" "The last lines of the engine's log (${sudo:+sudo }journalctl -u kiri):"
       $sudo journalctl -u kiri -n 8 --no-pager -o cat </dev/null || :
-      die "Piri $new is installed, but its engine did not start"
+      die "Piri $new is installed, but not set up: the error above says why. Then run this again"
       ;;
   esac
   say "  Manage it:  piri tui" "  Update it:  run this again"
