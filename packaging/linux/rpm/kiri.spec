@@ -1,5 +1,5 @@
-# Piri on a Linux host as an RPM: `piri` (engine + docker CLI, Compose,
-# buildx) or `piri-lite` (engine only), chosen by packaging/linux/build.sh
+# Piri on a Linux host as an RPM: `piri` and `piri-tui` (engine + docker CLI,
+# Compose, buildx) or `piri-lite` (engine only), chosen by packaging/linux/build.sh
 # through kiri_name and with_cli. Static (musl) binaries: no runtime
 # dependencies, no debuginfo. With with_window, `piri` also carries the
 # window (kiri built against GTK 3 and WebKitGTK 4.1) and recommends those.
@@ -30,6 +30,11 @@ Source7:        docker-buildx
 Source8:        docker-wrapper
 Conflicts:      piri-lite
 Conflicts:      kiri-lite
+%if "%{kiri_name}" == "piri"
+Conflicts:      piri-tui
+%else
+Conflicts:      piri
+%endif
 Obsoletes:      kiri < %{version}
 Provides:       kiri = %{version}
 %if 0%{?with_window}
@@ -54,6 +59,7 @@ Recommends:     polkit
 %endif
 %else
 Conflicts:      piri
+Conflicts:      piri-tui
 Conflicts:      kiri
 Obsoletes:      kiri-lite < %{version}
 Provides:       kiri-lite = %{version}
@@ -66,7 +72,8 @@ AutoReq:        no
 # container-selinux provides container_t and container_file_t.
 Suggests:       apparmor-parser
 Recommends:     container-selinux
-Requires(pre):  shadow-utils
+# groupadd's package: openSUSE calls it shadow.
+Requires(pre):  (shadow-utils or shadow)
 %if 0%{?with_cli}
 Requires(post): %{_sbindir}/update-alternatives
 Requires(preun): %{_sbindir}/update-alternatives
@@ -85,6 +92,9 @@ does on the Mac: `docker run` works right after installing. A docker CLI from
 another package keeps precedence on PATH.
 %if 0%{?with_window}
 Piri's window is in the app menu, or: kiri ui
+%endif
+%if "%{kiri_name}" == "piri-tui"
+It has no window: manage it in the terminal with  piri tui
 %endif
 %else
 Engine only: point any docker CLI at it with
@@ -276,6 +286,15 @@ exit 0
 # Piri's link goes and Docker's copy is used. In %posttrans because an
 # upgrade from a Piri that put real files there erases them only after %post;
 # again whenever another package changes Docker's plugin folders.
+# docker itself too, as in %post: the package this one takes the place of
+# (kiri) withdraws it after %post.
+free=1
+if [ -e /usr/bin/docker ] || [ -L /usr/bin/docker ]; then
+  case "$(readlink /usr/bin/docker 2>/dev/null)" in /etc/alternatives/*) ;; *) free=0 ;; esac
+fi
+if [ "$free" = 1 ]; then
+  %{_sbindir}/update-alternatives --install /usr/bin/docker docker /usr/libexec/kiri/docker 10 || :
+fi
 mkdir -p /usr/lib/docker/cli-plugins
 for p in docker-compose docker-buildx; do
   l=/usr/lib/docker/cli-plugins/$p

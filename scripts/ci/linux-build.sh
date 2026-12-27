@@ -1,5 +1,5 @@
 #!/bin/sh
-# Kiri's eight Linux packages from this checkout, on any Debian or Ubuntu
+# Piri's twelve Linux packages from this checkout, on any Debian or Ubuntu
 # with Rust, python3-venv, rpm and dpkg-deb: the release build's Ubuntu, WSL's
 # Ubuntu on a Windows PC, or the container linux-packages.sh starts on a Mac.
 # - the static engine for x86-64 and arm64 (scripts/windows-engine.sh, zig
@@ -11,18 +11,20 @@
 #   packages bundle the same build engine as the Mac and Windows ones
 # - the window (kiri --features window, against this machine's glibc, GTK
 #   and WebKitGTK) for this machine's own architecture, when
-#   libwebkit2gtk-4.1-dev is installed; it goes in the full kiri package
-# - kiri and kiri-lite as .deb and .rpm for each (packaging/linux/build.sh)
+#   libwebkit2gtk-4.1-dev is installed; it goes in the piri package
+# - piri, piri-tui and piri-lite as .deb and .rpm for each
+#   (packaging/linux/build.sh)
 #
 #   scripts/ci/linux-build.sh
 #
-# Leaves them and SHA256SUMS-linux in target/packages. zig, the crates and
-# the build stay in ~/.cache between runs.
+# Leaves them, SHA256SUMS-linux and the install.sh that reads it in
+# target/packages. zig, the crates and the build stay in ~/.cache between runs.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 rm -rf target/packages
 mkdir -p target/packages
+cp packaging/linux/install.sh target/packages/
 # The other architecture's .rpm is built here too: its contents are static
 # binaries, so nothing is compiled for it, but rpmbuild has to be told it may.
 grep -qs "^buildarch_compat: $(uname -m):" "$HOME/.rpmrc" || echo "buildarch_compat: $(uname -m): x86_64 aarch64 noarch" >> "$HOME/.rpmrc"
