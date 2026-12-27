@@ -17,6 +17,11 @@ pub enum Output {
     Api { method: &'static str, path: String, body: Option<Value>, tag: String },
     /// One stats sample of each of these containers, as `tui-stats` events.
     Stats(Vec<String>),
+    /// A program run off the screen for what it prints, for what neither the
+    /// backend nor the engine's API answers (`piri doctor --json`). The answer
+    /// comes back as the event `{"type":"tui-cmd","tag":…,"ok":…,"code":…,
+    /// "out":…,"err":…}`.
+    Capture { argv: Vec<String>, tag: String },
     Copy(String),
     External(External),
     Quit,
@@ -92,6 +97,10 @@ impl Ctx {
 
     pub fn api(&mut self, method: &'static str, path: impl Into<String>, body: Option<Value>, tag: impl Into<String>) {
         self.output.push(Output::Api { method, path: path.into(), body, tag: tag.into() });
+    }
+
+    pub fn capture(&mut self, argv: Vec<String>, tag: impl Into<String>) {
+        self.output.push(Output::Capture { argv, tag: tag.into() });
     }
 
     pub fn stats(&mut self, ids: Vec<String>) {

@@ -34,6 +34,8 @@ mod kubernetes;
 mod machines;
 mod mcp;
 mod networks;
+/// What the SYSTEM screens share.
+mod page;
 mod plugins;
 mod registries;
 mod settings;
