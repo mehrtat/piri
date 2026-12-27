@@ -20,14 +20,21 @@ mod mac;
 mod macsetup;
 #[cfg(target_os = "macos")]
 use mac as window;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "window"))]
 mod gtk;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "window"))]
 mod linux_activation;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", feature = "window"), all(test, not(target_os = "linux"))))]
 mod sni;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "window"))]
 use gtk as window;
+// Without the window, the front end is the terminal's (`piri tui`).
+#[cfg(all(target_os = "linux", not(feature = "window")))]
+use crate::tui::host as window;
+#[cfg(all(target_os = "linux", not(feature = "window")))]
+#[path = "../tui/bridge.rs"]
+pub(crate) mod bridge;
+#[cfg(any(target_os = "macos", feature = "window"))]
 pub use window::run;
 #[cfg(target_os = "macos")]
 use crate::{import, setup, update};
@@ -37,11 +44,17 @@ mod linux;
 use linux::{import, setup, update};
 
 mod announce;
+#[cfg(any(feature = "window", not(target_os = "linux"), test))]
 mod assemble;
 // Linux's window never updates itself: only untouched (fresh) is used there.
 // update.rs's tests check the file `kiri update --when-away` makes with it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod away;
+#[cfg(any(feature = "window", not(target_os = "linux"), test))]
+mod lang;
+// The engine's binary carries no translations (and no page).
+#[cfg(all(target_os = "linux", not(feature = "window"), not(test)))]
+#[path = "../tui/lang_en.rs"]
 mod lang;
 #[cfg(unix)]
 mod term;
@@ -68,6 +81,7 @@ mod usage;
 use crate::client;
 use crate::diag;
 
+#[cfg(any(feature = "window", not(target_os = "linux"), test))]
 const PAGE: &str = include_str!("index.html");
 
 /// How often the VM panel's figures refresh. The lists refresh on events.
@@ -2756,7 +2770,9 @@ static STORAGE_RO_SHOWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::ne
 fn vm_panel(connected: &mut bool) {
     match client::get_background("/info") {
         Ok(info) => {
-            if !*connected {
+            // Not from the terminal UI: opening it must not write this SSH
+            // user's choice over the server's.
+            if !*connected && cfg!(any(feature = "window", not(target_os = "linux"))) {
                 sync_update_auto_pref();
             }
             *connected = true;
@@ -3545,6 +3561,7 @@ mod tests {
         assert!(!parse(true, "", "Piri"));
     }
 
+    #[cfg(any(feature = "window", not(target_os = "linux")))] // the terminal UI has no fonts
     #[test]
     fn lists_installed_fonts() {
         let all = super::window::font_families(false);
@@ -3561,6 +3578,7 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0].to_lowercase() < w[1].to_lowercase()));
     }
 
+    #[cfg(any(feature = "window", not(target_os = "linux")))] // the terminal UI has no fonts
     #[test]
     fn fonts_are_listed_once() {
         let first = super::fonts_event();

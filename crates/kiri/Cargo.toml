@@ -86,6 +86,8 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std"
 gtk = { version = "0.18", optional = true }
 webkit2gtk = { version = "2.0", optional = true, features = ["v2_40"] }
 javascriptcore-rs = { version = "1", optional = true }
+# The terminal UI (`kiri tui`, src/tui/), in the build without the window.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 
 # Built-in `docker-credential-wincred` multicall helper (credhelper.rs).
 [target.'cfg(windows)'.dependencies]

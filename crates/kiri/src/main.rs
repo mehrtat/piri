@@ -64,7 +64,7 @@ mod daemon {
 mod diag;
 #[cfg(any(unix, windows))]
 mod docker;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows, test))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 #[cfg_attr(not(any(target_os = "macos", all(target_os = "linux", feature = "window"))), allow(dead_code))]
 mod dockerctx;
 // `kiri doctor`: whether this installation works (Windows: docker here, the engine in WSL).
@@ -152,12 +152,20 @@ mod vm_cli;
 mod wsl;
 #[cfg(any(unix, windows))]
 mod share;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+// Without the window, the backend runs under `piri tui`, which uses a part of it.
+#[cfg_attr(all(target_os = "linux", not(feature = "window")), allow(dead_code, unused_imports))]
 mod ui;
+// `piri tui`: the terminal front end of the same backend, in the engine's binary.
+#[cfg(all(target_os = "linux", not(feature = "window")))]
+mod tui;
+// The window's build has no `piri tui`; without this cargo calls the crate unused there.
+#[cfg(all(target_os = "linux", feature = "window"))]
+use ratatui as _;
 // The window's ask for a GitHub star (ui/ on the Mac and Linux, kiri-win on
 // Windows), and `kiri star-prompt` on every system.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window"), windows))]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg_attr(any(windows, all(target_os = "linux", not(feature = "window"))), allow(dead_code))]
 mod star;
 #[allow(dead_code)]
 mod weburl;
@@ -182,6 +190,8 @@ const USAGE_LINES: &[&str] = &[
     "       piri bridge [--socket PATH]   (WSL2: the end of kiri-win.exe)",
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     "       piri ui [--start] [--view containers|images|volumes|networks|builds]",
+    #[cfg(target_os = "linux")]
+    "       piri tui [--ascii] [--no-mouse]   manage Piri in the terminal, for a server over SSH",
     #[cfg(target_os = "macos")]
     "       piri setup [--use] [--no-agent] [--no-profiles] | kiri setup --uninstall",
     #[cfg(windows)]
@@ -374,6 +384,9 @@ enum Command<'a> {
     /// `kiri star-prompt off|on`: whether the window may ask for a star.
     StarPrompt(bool),
     StarPromptInvalid,
+    /// `kiri tui`: the terminal UI (tui/).
+    #[cfg(target_os = "linux")]
+    Tui(&'a [String]),
 }
 
 impl<'a> Command<'a> {
@@ -464,6 +477,8 @@ impl<'a> Command<'a> {
             },
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some("ui") => Some(Command::Ui(args)),
+            #[cfg(target_os = "linux")]
+            Some("tui") => Some(Command::Tui(&args[1..])),
             // The native builder first, BuildKit for what it does not cover.
             #[cfg(any(unix, windows))]
             Some("build") => Some(Command::Build(args)),
@@ -719,6 +734,14 @@ fn main() -> ExitCode {
         Some(Command::Update(rest)) => update::run(rest),
         #[cfg(unix)]
         Some(Command::Diag(rest)) => diag::run(rest),
+        #[cfg(all(target_os = "linux", not(feature = "window")))]
+        Some(Command::Tui(rest)) => {
+            daemon::raise_open_files();
+            tui::run(rest)
+        }
+        // The window's build is the window: `piri tui` is the engine's binary.
+        #[cfg(all(target_os = "linux", feature = "window"))]
+        Some(Command::Tui(_)) => Err(std::io::Error::other("`piri tui` is part of the `piri` command, not of the window's program")),
         #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "window")))]
         Some(Command::Ui(all)) => match parse_ui_args(&all[1..]) {
             Ok(None) => {
@@ -842,7 +865,7 @@ fn missing_shared_libs(trace: &str) -> Vec<String> {
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 fn missing_window_binary_message() -> &'static str {
     "this Piri has no window. It comes with the piri package for x86-64 (Debian, Ubuntu, Fedora); \
-     piri-lite and the ARM packages are the engine and CLI only"
+     piri-lite and the ARM packages are the engine and CLI only. To manage it in the terminal, run `piri tui`"
 }
 
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
@@ -957,6 +980,10 @@ mod tests {
                 "unix help missing `piri ui` views (including builds):\n{help}"
             );
         }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(cmds.contains(&"tui"), "Linux help missing `piri tui`:\n{help}");
+        }
         #[cfg(target_os = "macos")]
         {
             for mac_cmd in ["setup", "update", "vm", "import", "bench", "boot"] {
@@ -995,7 +1022,7 @@ mod tests {
                 help.contains("piri import [desktop-linux] [--images] [--volumes] [--containers]"),
                 "Windows help missing `piri import [desktop-linux] [--images] [--volumes] [--containers]`:\n{help}"
             );
-            for unix_or_mac in ["daemon", "bridge", "ui", "vm", "bench", "boot", "raw"] {
+            for unix_or_mac in ["daemon", "bridge", "ui", "tui", "vm", "bench", "boot", "raw"] {
                 assert!(!cmds.contains(&unix_or_mac), "Windows help must not list `{unix_or_mac}`:\n{help}");
             }
         }
@@ -1103,7 +1130,7 @@ mod tests {
         assert!(err.to_string().contains("kiri image import"), "{err}");
         #[cfg(windows)]
         {
-            for unix_cmd in ["bridge", "ui", "vm", "bench", "boot", "raw"] {
+            for unix_cmd in ["bridge", "ui", "tui", "vm", "bench", "boot", "raw"] {
                 assert!(parse(&[unix_cmd]).is_none(), "`kiri {unix_cmd}` should not dispatch on Windows");
             }
             for win_cmd in ["setup", "build-with", "forge", "import", "update"] {
@@ -1224,6 +1251,10 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             subcommands.push(&["ui"]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            subcommands.push(&["tui"]);
         }
         #[cfg(any(unix, windows))]
         {
@@ -1369,6 +1400,14 @@ mod tests {
         let msg = super::missing_window_binary_message();
         assert!(msg.contains("the piri package"), "{msg}");
         assert!(msg.contains("piri-lite"), "{msg}");
+        assert!(msg.contains("`piri tui`"), "{msg}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tui_takes_the_words_after_it() {
+        let words = ["tui".to_owned(), "--ascii".to_owned()];
+        assert_eq!(super::Command::parse(&words), Some(super::Command::Tui(&words[1..])));
     }
 
     #[test]
