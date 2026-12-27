@@ -92,11 +92,11 @@ t("a picture that is not a checked data: picture is not shown; nothing drawable 
   eq(sent.some((m) => m.cmd === "setpref" && m.name === "announceSeen"), true, "remembered all the same");
   prefs.announceSeen = null;
 });
-t("an offered release with a wide announcement opens once by itself, with Later and Download", () => {
+t("an offered release with a wide announcement opens once by itself, with Later and the update's button", () => {
   const r = release("wide"); r.version = "0.4.0";
   kiri.on({ type: "update", release: r, current: "0.3.0", manual: false });
   eq(!!q(".wn-dialog.wn-wide"), true, "opened");
-  eq([...document.querySelectorAll(".wn-foot .btn")].map((b) => b.textContent.trim()), ["Later", "Download"], "buttons");
+  eq([...document.querySelectorAll(".wn-foot .btn")].map((b) => b.textContent.trim()), ["Later", window.KIRI_OS === "linux" ? "Restart to update" : "Download"], "buttons");
   click(q('.wn-foot [data-wn="close"]'));
   eq(!!document.querySelector("#updcard [data-upd='notes']"), true, "What's new stays on the card");
 });

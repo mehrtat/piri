@@ -126,32 +126,40 @@ pub mod setup {
 
 pub mod update {
     use std::io;
-    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
 
-    const BY_APT: &str = "on Linux, Piri updates with your other packages (apt or dnf)";
-    const BY_APPIMAGE: &str = "on Linux, update the AppImage with AppImageUpdate or download the latest release from runkiri.com";
+    const BY_HAND: &str = "this Piri is of no package: download the new one from https://github.com/mehrtat/piri/releases/latest";
+    /// The package's, whatever else is on the PATH.
+    const KIRI: &str = "/usr/bin/kiri";
 
-    fn guidance() -> &'static str {
-        if crate::hostaccess::appdir().is_some() { BY_APPIMAGE } else { BY_APT }
-    }
-
+    pub(crate) use crate::update::linux::packaged;
     pub use crate::update::{Release, UpdateClient, is_test_build, latest_with_role, newer};
 
+    /// Never asked for: the installer downloads it (install_staged).
     pub fn download(_: &Release, _: &mut dyn FnMut(u64, Option<u64>), _: &AtomicBool) -> io::Result<()> {
-        Err(io::Error::other(guidance()))
+        Err(io::Error::other(BY_HAND))
     }
 
     pub fn staged() -> Option<String> {
         None
     }
 
+    /// `piri update --yes` behind one password prompt: it downloads the
+    /// newest release's package, checks it, installs it and restarts the
+    /// engine on it. The version that is installed then.
     pub fn install_staged() -> io::Result<String> {
-        Err(io::Error::other(guidance()))
-    }
-
-    pub fn app() -> io::Result<PathBuf> {
-        std::env::current_exe()
+        if !packaged() {
+            return Err(io::Error::other(BY_HAND));
+        }
+        crate::diag::info!("updating Piri with its package");
+        super::onboarding::pkexec(std::path::Path::new(KIRI), &["update".into(), "--yes".into()], "piri update failed")?;
+        let out = std::process::Command::new(KIRI).arg("--version").output()?;
+        let version = String::from_utf8_lossy(&out.stdout);
+        let version = version.split_whitespace().last().unwrap_or("").to_owned();
+        if !newer(&version, env!("CARGO_PKG_VERSION")) {
+            return Err(io::Error::other(format!("Piri is still {version}: in a terminal, `piri update` says why")));
+        }
+        Ok(version)
     }
 
     /// The engine is the `kiri` system service, so restarting it is root's:

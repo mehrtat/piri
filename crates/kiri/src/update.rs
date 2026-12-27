@@ -1029,7 +1029,7 @@ const USAGE: &str = "usage: piri update [--check] [--forge [-y|--yes]] | --when-
 #[cfg(windows)]
 const USAGE: &str = "usage: piri update --check | --forge [-y|--yes] | --when-away [on|off]";
 #[cfg(target_os = "linux")]
-const USAGE: &str = "usage: piri update --check | --forge [-y|--yes]";
+const USAGE: &str = "usage: piri update [--check | -y|--yes] | --forge [-y|--yes]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ForgeStatus {
@@ -1344,7 +1344,7 @@ fn run_release(
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    writeln!(out, "download the new .deb or .rpm from {RELEASES_URL} and install it as before")?;
+    linux::offer(flags, &release.version, out)?;
     #[cfg(windows)]
     writeln!(out, "update from Piri's window, or download the new installer from {RELEASES_URL}")?;
     #[cfg(target_os = "macos")]
@@ -1364,6 +1364,55 @@ fn run_release(
         report_forge_status(out, &status)?;
     }
     Ok(())
+}
+
+/// On Linux a package put Piri here, and the release's install.sh replaces it:
+/// it finds which package that is, checks the new one's SHA-256, asks before
+/// it stops a running engine, and has the package manager install it. The
+/// copy inside this program runs, never one from the network.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux {
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    use super::{CliFlags, RELEASES_URL};
+
+    const INSTALLER: &str = include_str!("../../../packaging/linux/install.sh");
+
+    /// Whether this program came with a package, so that `piri update` can
+    /// replace it: not an AppImage, nor a binary someone copied.
+    pub(crate) fn packaged() -> bool {
+        crate::hostaccess::appdir().is_none() && std::env::current_exe().is_ok_and(|exe| in_a_package(&exe))
+    }
+
+    pub(super) fn in_a_package(exe: &Path) -> bool {
+        exe.starts_with("/usr/bin") || exe.starts_with("/usr/lib/kiri")
+    }
+
+    /// What `sh` gets to install release `version`.
+    pub(super) fn installer(version: &str, yes: bool) -> Vec<&str> {
+        let mut argv = vec!["-c", INSTALLER, "piri", "--update", "--version", version];
+        if yes {
+            argv.push("--yes");
+        }
+        argv
+    }
+
+    pub(super) fn offer(flags: CliFlags, version: &str, out: &mut dyn Write) -> io::Result<()> {
+        if !packaged() {
+            return writeln!(out, "this one is of no package: download the new one from {RELEASES_URL} and put it in its place");
+        }
+        if flags.check {
+            return writeln!(out, "Run `piri update` to install it.");
+        }
+        out.flush()?;
+        let status = std::process::Command::new("sh").args(installer(version, flags.yes)).status()?;
+        if !status.success() {
+            // It has said why.
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Ok(())
+    }
 }
 
 /// `CFBundleShortVersionString` from an Info.plist: the key, then the next
@@ -1410,7 +1459,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(USAGE, "usage: piri update --check | --forge [-y|--yes] | --when-away [on|off]");
         #[cfg(target_os = "linux")]
-        assert_eq!(USAGE, "usage: piri update --check | --forge [-y|--yes]");
+        assert_eq!(USAGE, "usage: piri update [--check | -y|--yes] | --forge [-y|--yes]");
 
         for dev in [false, true] {
             for (args, help) in [
@@ -1538,7 +1587,8 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with(&format!("Piri 99.0.0 is available (this is {})\n", env!("CARGO_PKG_VERSION"))), "got {text:?}");
         if cfg!(target_os = "linux") {
-            assert!(text.contains("download the new .deb or .rpm from https://github.com/mehrtat/piri/releases/latest and install it as before\n"), "got {text:?}");
+            // The test itself is a binary of no package.
+            assert!(text.contains("of no package: download the new one from https://github.com/mehrtat/piri/releases/latest and put it in its place\n"), "got {text:?}");
             let url = serve_feed("200 OK", r#"{"version":"99.0.0","url":"https://runkiri.com/download","sha256":""}"#);
             let mut bare_out = Vec::new();
             run_with(&[], &url, env!("CARGO_PKG_VERSION"), &mut bare_out).unwrap();
@@ -1551,6 +1601,31 @@ mod tests {
             run_with(&[], &url, env!("CARGO_PKG_VERSION"), &mut bare_out).unwrap();
             assert_eq!(String::from_utf8(bare_out).unwrap(), text);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_package_is_updated_by_the_installer_inside() {
+        use super::linux::{in_a_package, installer};
+        use std::path::Path;
+
+        for (exe, packaged) in [
+            ("/usr/bin/kiri", true),
+            ("/usr/lib/kiri/kiri-window", true),
+            // The package manager has replaced it since it started.
+            ("/usr/bin/kiri (deleted)", true),
+            ("/usr/local/bin/kiri", false),
+            ("/home/a/piri/target/release/kiri", false),
+        ] {
+            assert_eq!(in_a_package(Path::new(exe)), packaged, "{exe}");
+        }
+        assert_eq!(installer("0.7.1", false)[2..], ["piri", "--update", "--version", "0.7.1"]);
+        assert_eq!(installer("0.7.1", true).last(), Some(&"--yes"));
+        // It is the script itself, whole, and it takes these options.
+        let run = |args: &[&str]| std::process::Command::new("sh").args(&installer("0.7.1", false)[..3]).args(args).output().unwrap();
+        let help = run(&["--update", "--yes", "--help"]);
+        assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--update"), "{help:?}");
+        assert_eq!(run(&["--no-such-option"]).status.code(), Some(2));
     }
 
     #[test]

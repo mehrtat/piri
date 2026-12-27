@@ -1,6 +1,5 @@
 //! Updates: what runs, what the latest release is, and the commands that
-//! install it for the way Piri was installed (deb, rpm, Arch, or a copied
-//! binary); Forge's own check and update. Releases are this fork's, on
+//! install it for the way Piri was installed (a package, or a copied binary); Forge's own check and update. Releases are this fork's, on
 //! github.com/mehrtat/piri, and nothing is installed without a yes.
 
 use ratatui::buffer::Buffer;
@@ -15,6 +14,9 @@ use crate::tui::text::{bytes, clean, clean_lines};
 use crate::tui::widgets::TextView;
 
 const REPO: &str = "https://github.com/mehrtat/piri";
+
+/// The package's own command, whatever else is on the PATH.
+const UPDATE: &str = "/usr/bin/kiri update";
 
 /// Says how the running program was installed: `deb|rpm|arch <package>` or
 /// `static <path>`.
@@ -88,9 +90,9 @@ fn install_script(package: &Package, v: &str, arch: &str) -> Result<String, &'st
     if !valid_version(v) {
         return Err("The release's version is not one Piri can put in a command");
     }
-    let (deb, rpm) = match arch {
-        "x86_64" => ("amd64", "x86_64"),
-        "aarch64" => ("arm64", "aarch64"),
+    let deb = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
         _ => return Err("There is no release for this processor"),
     };
     let fetch = |file: &str| {
@@ -99,16 +101,9 @@ fn install_script(package: &Package, v: &str, arch: &str) -> Result<String, &'st
         )
     };
     Ok(match package {
-        Package::Deb(name) => {
-            let file = format!("{name}_{v}_{deb}.deb");
-            format!("{}sudo apt-get install ./{file}", fetch(&file))
-        }
-        Package::Rpm(name) => {
-            let file = format!("{name}-{v}-1.{rpm}.rpm");
-            format!("{}sudo rpm -Uvh ./{file}", fetch(&file))
-        }
-        // The PKGBUILD on the default branch is updated after each release.
-        Package::Arch => format!("set -e\nd=$(mktemp -d)\ngit clone --depth 1 {REPO} \"$d/piri\"\ncd \"$d/piri/contrib/linux/arch\"\nmakepkg -si"),
+        // The installer inside the program: it finds the package, checks the
+        // new one and restarts the engine. The yes was given here.
+        Package::Deb(_) | Package::Rpm(_) | Package::Arch => format!("{UPDATE} --yes"),
         Package::Static { dir } => {
             let file = format!("piri-lite_{v}_{deb}.deb");
             format!(
@@ -183,9 +178,6 @@ impl Updates {
                     lines.push(page::heading(theme, "To install it (i runs this here)"));
                     lines.extend(clean_lines(&script).into_iter().map(Line::raw));
                     lines.push(page::note(theme, "Upgrading restarts a running engine: containers stop, and those with a restart policy start again."));
-                    if self.package == Some(Package::Arch) {
-                        lines.push(page::note(theme, "The package is built from the newest PKGBUILD, which can trail the release by a little. makepkg refuses to run as root."));
-                    }
                 }
                 Some(Err(why)) => lines.push(Line::styled(why, theme.fg(Tone::Warn))),
                 None => lines.push(page::note(theme, "Working out how Piri was installed…")),
@@ -308,7 +300,7 @@ impl Screen for Updates {
                 Some(Ok(script)) => {
                     let version = clean(self.newer().unwrap_or(""));
                     let mut body = vec![format!("Runs the commands on this screen, in this terminal, to install Piri {version}.")];
-                    body.extend(script.lines().filter(|l| l.starts_with("sudo") || l.starts_with("makepkg")).map(clean));
+                    body.extend(script.lines().filter(|l| l.starts_with("sudo") || l.starts_with(UPDATE)).map(clean));
                     body.push("A running engine restarts: containers stop; those with a restart policy start again.".to_owned());
                     ctx.confirm("install", "Install the update", body);
                 }

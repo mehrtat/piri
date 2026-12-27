@@ -8,7 +8,11 @@
 # packages, on x86-64 and arm64. It downloads one package (piri-tui) of the
 # release, checks its SHA-256, gives it to the system's package manager, starts
 # the engine, and lets whoever ran it use the engine. A Piri package that is
-# here already is updated and stays the one it is.
+# here already is updated and stays the one it is. On Arch Linux it only updates
+# piri-bin, which is first built from its PKGBUILD.
+#
+# `piri update` runs this file too, from inside the program (crates/kiri/src/
+# update.rs), with --update.
 #
 # Options go after `sh -s --`; `--help` lists them.
 #
@@ -28,6 +32,7 @@ Installs Piri without a window, or updates it:
 
   --version X.Y.Z  that release instead of the newest
   --yes            update a running engine without asking (its containers stop)
+  --update         only update a Piri package that is here
   --help           this text
 
 PIRI_RELEASE_URL names another place that has the release's files.
@@ -41,7 +46,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # This script is what stdin holds, so an answer comes from the terminal.
 ask() {
   [ -z "$yes" ] || return 0
-  (exec </dev/tty) 2>/dev/null || die "nothing was changed: there is no terminal to ask on. To go on without asking, add --yes: … | sh -s -- --yes"
+  if [ -n "$update" ]; then again="piri update --yes"; else again="… | sh -s -- --yes"; fi
+  (exec </dev/tty) 2>/dev/null || die "nothing was changed: there is no terminal to ask on. To go on without asking, add --yes: $again"
   printf '%s [y/N] ' "$1" >/dev/tty
   answer=
   read -r answer </dev/tty || :
@@ -63,6 +69,10 @@ package_format() {
 # .deb's installation broke off. The names without the "p" are from before the
 # rebrand.
 installed() {
+  if [ "$format" = arch ]; then
+    pacman -Q piri-bin 2>/dev/null | sed 's/-[^-]*$//'
+    return
+  fi
   for p in piri piri-tui piri-lite kiri kiri-lite; do
     if [ "$format" = deb ]; then
       # shellcheck disable=SC2016 # dpkg-query's own fields
@@ -92,6 +102,8 @@ install_package() { # file [alone: without what the package recommends]
   if [ "$format" = deb ]; then
     # A new server may be busy with its first updates: wait for them.
     $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=600 ${2:+--no-install-recommends} "$1"
+  elif [ "$format" = arch ]; then
+    $sudo pacman -U --noconfirm "$1"
   elif have dnf; then
     $sudo dnf install -y ${2:+--setopt=install_weak_deps=False} "$1"
   elif have zypper; then
@@ -102,12 +114,13 @@ install_package() { # file [alone: without what the package recommends]
 }
 
 main() {
-  version='' yes=''
+  version='' yes='' update=''
   while [ $# -gt 0 ]; do
     case $1 in
       --version) [ $# -gt 1 ] || die "--version needs one, such as 0.7.0"; version=$2; shift ;;
       --version=*) version=${1#*=} ;;
       -y | --yes) yes=1 ;;
+      --update) update=1 ;;
       -h | --help) usage; return 0 ;;
       *) usage >&2; return 2 ;;
     esac
@@ -118,7 +131,10 @@ main() {
 
   [ "$(uname -s)" = Linux ] || die "this is for Linux. For other systems see $REPO"
   sudo='' user=$(id -un)
-  if [ "$(id -u)" = 0 ]; then user=${SUDO_USER:-$user}
+  if [ "$(id -u)" = 0 ]; then
+    # The window asks for the password with pkexec, which leaves a number.
+    if [ -n "${PKEXEC_UID:-}" ]; then user=$(getent passwd "$PKEXEC_UID" | cut -d: -f1); fi
+    user=${SUDO_USER:-$user}
   elif have sudo; then sudo=sudo
   else die "run this as root: there is no sudo here"
   fi
@@ -126,8 +142,7 @@ main() {
   package_format
   case $format in
     deb) arch=$(dpkg --print-architecture) ;;
-    rpm) arch=$(uname -m) ;;
-    arch) die "on Arch Linux Piri is built from a PKGBUILD: $REPO#arch-linux" ;;
+    rpm | arch) arch=$(uname -m) ;;
     *) die "Piri comes as a .deb or an .rpm, and this system takes neither: $REPO/releases" ;;
   esac
   if [ ! -d /run/systemd/system ]; then
@@ -146,6 +161,10 @@ systemd=true" ;;
   fi
 
   here=$(installed)
+  if [ -z "$here" ]; then
+    [ "$format" != arch ] || die "piri-bin is not installed. On Arch Linux it is first built from its PKGBUILD: $REPO#arch-linux"
+    [ -z "$update" ] || die "no Piri package is installed here, so there is none to update. The releases are at $REPO/releases"
+  fi
   old=${here#* }
   old=${old%% *}
   case ${here%% *} in
@@ -168,14 +187,16 @@ systemd=true" ;;
   fetch "$from/SHA256SUMS-linux" "$tmp/sums" quiet ||
     die "no list of packages at $from. The releases are at $REPO/releases"
   if [ "$format" = deb ]; then file="${name}_[0-9][0-9A-Za-z.~+-]*_$arch\\.deb"
+  elif [ "$format" = arch ]; then file="$name-[0-9][0-9A-Za-z._]*-[0-9][0-9.]*-$arch\\.pkg\\.tar\\.zst"
   else file="$name-[0-9][0-9A-Za-z.~+]*-[0-9][0-9A-Za-z.]*\\.$arch\\.rpm"
   fi
   line=$(grep -E "^[0-9a-f]{64}  $file\$" "$tmp/sums" | head -n 1)
-  [ -n "$line" ] || die "that release has no $name package for $arch (piri-tui came with 0.7.0)"
+  [ -n "$line" ] || die "that release has no $name package for $arch (piri-tui came with 0.7.0, piri-bin with 0.7.1)"
   file=${line#*  }
   new=${file#"$name"?}
   new=${new%%[_-]*}
 
+  restart=''
   if [ "$here" = "$name $new" ]; then
     say "Piri $new is installed already (the package $name)."
   else
@@ -188,6 +209,8 @@ systemd=true" ;;
       say "Piri's engine is running, and an update restarts it: containers stop, and those with a" \
         "restart policy start again. Going back to an older version afterwards is not possible."
       ask "Go on?" || die "nothing was changed"
+      # The .deb and the .rpm restart it themselves; a pacman package doesn't.
+      if [ "$format" = arch ]; then restart=--restart; fi
     fi
     fetch "$from/$file" "$tmp/$file" || die "couldn't download $from/$file: nothing was installed"
     (cd "$tmp" && printf '%s\n' "$line" | sha256sum -c -) >/dev/null 2>&1 ||
@@ -205,7 +228,8 @@ systemd=true" ;;
   # The kiri group, the engine now and at every boot, and access without
   # logging in again; 10 says that this system can't do the last.
   code=0
-  $sudo /usr/bin/kiri host-access "$user" </dev/null || code=$?
+  [ -z "$restart" ] || $sudo systemctl daemon-reload
+  $sudo /usr/bin/kiri host-access ${restart:+"$restart"} "$user" </dev/null || code=$?
   case $code in
     0) say "" "Piri $new is ready." ;;
     10) say "" "Piri $new is ready. Log out and in once, so that $user may use it." ;;
@@ -215,8 +239,8 @@ systemd=true" ;;
       die "Piri $new is installed, but not set up: the error above says why. Then run this again"
       ;;
   esac
-  say "  Manage it:  piri tui" "  Update it:  run this again"
-  if [ "$format" = deb ]; then remove="apt-get remove"; else remove="rpm -e"; fi
+  say "  Manage it:  piri tui" "  Update it:  piri update"
+  case $format in deb) remove="apt-get remove" ;; arch) remove="pacman -R" ;; *) remove="rpm -e" ;; esac
   say "  Remove it:  ${sudo:+sudo }$remove $name"
 }
 

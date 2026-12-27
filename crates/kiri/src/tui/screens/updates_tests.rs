@@ -41,15 +41,14 @@ fn the_package_is_read_and_each_gets_its_own_commands() {
     assert_eq!(parse_package("arch piri-bin"), Some(Package::Arch));
     assert_eq!(parse_package("static /usr/local/bin/kiri"), Some(Package::Static { dir: "/usr/local/bin".into() }));
     let script = |p: &str| install_script(&parse_package(p).unwrap(), "0.7.0", "x86_64").unwrap();
-    let deb = script("deb piri");
-    assert!(deb.contains("https://github.com/mehrtat/piri/releases/download/v0.7.0") && deb.ends_with("sudo apt-get install ./piri_0.7.0_amd64.deb"), "{deb}");
-    assert!(deb.find("sha256sum -c").unwrap() < deb.find("sudo").unwrap());
-    assert!(script("rpm piri-lite").ends_with("sudo rpm -Uvh ./piri-lite-0.7.0-1.x86_64.rpm"));
-    // The one without a window stays the one without a window.
-    assert!(script("deb piri-tui").ends_with("sudo apt-get install ./piri-tui_0.7.0_amd64.deb"));
-    assert!(script("rpm piri-tui").ends_with("sudo rpm -Uvh ./piri-tui-0.7.0-1.x86_64.rpm"));
-    assert!(script("arch piri-bin").contains("makepkg -si"));
-    assert!(script("static /opt/it's/kiri").contains(r"usr/bin/kiri-init '/opt/it'\''s/'"));
+    // A package's own updater knows which package it is, and checks the new one.
+    for p in ["deb piri", "deb piri-tui", "rpm piri-lite", "arch piri-bin"] {
+        assert_eq!(script(p), "/usr/bin/kiri update --yes", "{p}");
+    }
+    let copied = script("static /opt/it's/kiri");
+    assert!(copied.contains("https://github.com/mehrtat/piri/releases/download/v0.7.0") && copied.contains("ar x piri-lite_0.7.0_amd64.deb"), "{copied}");
+    assert!(copied.find("sha256sum -c").unwrap() < copied.find("sudo").unwrap());
+    assert!(copied.contains(r"usr/bin/kiri-init '/opt/it'\''s/'"));
     assert!(install_script(&Package::Arch, "0.7.0", "riscv64").is_err());
 }
 
@@ -69,14 +68,14 @@ fn a_version_that_is_not_one_never_reaches_a_command() {
 fn the_commands_are_shown_copied_and_run_only_after_a_yes() {
     let mut u = loaded("deb piri");
     let text = render(&mut u, 103, 33);
-    assert!(text.contains("0.7.0") && text.contains("releases/tag/v0.7.0") && text.contains("sudo apt-get install"), "{text}");
+    assert!(text.contains("0.7.0") && text.contains("releases/tag/v0.7.0") && text.contains("/usr/bin/kiri update --yes"), "{text}");
     let out = key(&mut u, 'y').output;
-    assert!(matches!(&out[..], [Output::Copy(s)] if s.starts_with("set -e\n")), "{out:?}");
+    assert!(matches!(&out[..], [Output::Copy(s)] if s == "/usr/bin/kiri update --yes"), "{out:?}");
     let ctx = key(&mut u, 'i');
     assert!(ctx.output.is_empty());
-    assert!(asked(&ctx).1.contains("sudo apt-get install ./piri_0.7.0_amd64.deb"), "{ctx:?}");
+    assert!(asked(&ctx).1.contains("/usr/bin/kiri update --yes"), "{ctx:?}");
     let ran = confirmed(&mut u, "install").output;
-    assert!(matches!(&ran[..], [Output::External(External::Run { argv })] if argv[..2] == ["sh", "-c"] && argv[2].contains("sha256sum")), "{ran:?}");
+    assert!(matches!(&ran[..], [Output::External(External::Run { argv })] if argv[..] == ["sh", "-c", "/usr/bin/kiri update --yes"]), "{ran:?}");
 }
 
 #[test]
@@ -86,7 +85,7 @@ fn up_to_date_failed_and_development_builds_offer_nothing() {
         event(&mut u, e);
         assert!(key(&mut u, 'i').output.is_empty() && confirmed(&mut u, "install").output.is_empty());
         let text = render(&mut u, 80, 24);
-        assert!(!text.contains("apt-get") && !text.contains('\u{7}'), "{text}");
+        assert!(!text.contains("kiri update") && !text.contains('\u{7}'), "{text}");
     }
 }
 

@@ -9094,11 +9094,17 @@ function updateChip() {
   return "";
 }
 
+/* On Linux the package is downloaded and installed in one go, behind the
+   system's password prompt, so its one button says what that does. */
+const updGo = (u) => LINUX
+  ? btn(u.error ? tr("Try again") : tr("Restart to update"), 'data-upd="restart"', "primary")
+  : btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary");
+
 /* About's update row: this version and what the last check found
-   ("updatestate"), or the card's download as it goes (ui.upd). Linux's
-   kiri is a .deb or .rpm installed by hand (there's no apt or dnf repository
-   yet), so it links to the releases page; test builds and Piri Dev don't
-   update themselves, so those say so instead of offering a download. */
+   ("updatestate"), or the card's download as it goes (ui.upd). A Linux kiri
+   that no package brought can't replace itself, so it links to the releases
+   page; test builds and Piri Dev don't update themselves, so those say so
+   instead of offering a download. */
 function aboutUpdate(version) {
   const u = ui.upd, s = ui.updState, v = esc(s?.current || version || "");
   const check = s?.checking ? `<span class="faint">${tr("Checking…")}</span>` : `<button class="linkbtn" data-updcheck>${tr("Check now")}</button>`;
@@ -9110,7 +9116,7 @@ function aboutUpdate(version) {
     row = `<span>${tr("Piri {version} is downloaded", { version: esc(u.version) })}</span>${btn(tr("Restart to update"), 'data-upd="restart"', "primary")}`;
   } else if (u?.phase === "available") {
     const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? `<button class="linkbtn" data-upd="notes">${tr("What's new")}</button>` : "";
-    row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(u.version) })}</span>${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}${whatsNew}`;
+    row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(u.version) })}</span>${updGo(u)}${whatsNew}`;
   } else if (s?.state === "available") {
     row = `<span>${tr("Version {version}", { version: v })}</span><span class="updpill new">${tr("{version} available", { version: esc(s.latest) })}</span>${btn(tr("Show"), "data-updcheck", "primary")}`;
   } else if (s?.state === "package") {
@@ -9159,10 +9165,10 @@ function renderUpdate() {
     el.innerHTML = card("ok", tr("Piri Forge updated to {version}", { version: ui.forgeJustUpdated.version }), tr("Already in use. No restart needed."), 'data-forgeupd="dismiss"', "");
   } else if (u && !u.hidden && u.phase === "available") {
     const whatsNew = (u.notes || "").trim() || NOTES_URL.test(u.notesUrl) || annParts(u.announce).any ? ` · <button data-upd="notes">${tr("What's new")}</button>` : "";
-    const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${u.error ? `<div class="err">${tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
+    const sub = `${tr("You have {version}", { version: esc(u.current || "") })}${whatsNew}${LINUX ? `<div>${tr("Restart Piri to finish. Running containers stop, and those with a restart policy start again.")}</div>` : ""}${u.error ? `<div class="err">${LINUX ? esc(u.error) : tr("Couldn't download it: {error}", { error: esc(u.error) })}</div>` : ""}`;
     const dual = forgeWanted ? `<div class="dual-sep"><span>${tr("Forge {version} is also out (no restart)", { version: esc(fs.avail) })}</span>${btn(tr("Update Forge only"), "data-forgeupdate", "")}</div>` : "";
     el.innerHTML = card("up", tr("Piri {version} is available", { version: u.version }), sub, 'data-upd="hide"', `<div class="row">
-      ${btn(u.error ? tr("Try again") : tr("Download"), 'data-upd="download"', "primary")}
+      ${updGo(u)}
       ${u.snoozing ? `<span class="snooze">${btn(tr("Tomorrow"), 'data-upd="snooze1"')}${btn(tr("In a week"), 'data-upd="snooze7"')}</span>` : btn(tr("Snooze ▾"), 'data-upd="snooze" aria-haspopup="true"')}
       <button class="skip" data-upd="skip">${tr("Skip this version")}</button></div>${dual}`);
   } else if (u && !u.hidden && u.phase === "ready" && !u.gate) {
@@ -9260,7 +9266,7 @@ function updateAction(a) {
     case "snooze7": snooze(7); break;
     case "skip": setPref("updateSkip", u.version); ui.upd = null; break;
     case "notes": if ((u?.notes || "").trim() || annParts(u?.announce).any) openNotes("app"); else send("updatenotes", { name: u?.notesUrl || "" }); break;
-    case "restart": startRestartOverlay("update", tr("Finish updating to Piri {version}", { version: esc(u?.version || "") }), tr("Restarting…")); send("updaterestart"); break;
+    case "restart": startRestartOverlay("update", tr("Finish updating to Piri {version}", { version: esc(u?.version || "") }), LINUX ? tr("Installing…") : tr("Restarting…")); send("updaterestart"); break;
     case "engine": startRestartOverlay("engine", tr("Finish updating to Piri {version}", { version: esc(ui.status?.version || "") }), tr("Restarting engine…")); send("restartengine"); ui.engineStale = null; break;
     case "enginelater": ui.staleHidden = true; break;
     case "showengine": ui.staleHidden = false; break;
@@ -9276,7 +9282,7 @@ function updateAction(a) {
    (GATE_STALL_MS) or runs past 90 seconds overall (GATE_MAX_MS) also lets go by itself (gateLetGo)
    and carries on in the status bar, so a bad or trickling network never holds the window. Leaving
    the screen leaves it for the rest of this page's life; a failure drops it back to the card.
-   Linux's window is updated by its package manager and never asks. */
+   Linux's window never asks: its update is a package, with a password prompt. */
 const UG_MASC = `<svg class="masc" viewBox="0 8 64 48" aria-hidden="true"><defs><linearGradient id="ug-bx" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#EDC23A"/><stop offset="1" stop-color="#CC9A0C"/></linearGradient>
   <clipPath id="ug-ic"><rect x="22" y="12" width="34" height="40" rx="10"/></clipPath></defs>
   <g class="ln" fill="currentColor"><rect x="5" y="21.5" width="13" height="5" rx="2.5"/><rect x="1" y="32" width="15" height="5" rx="2.5"/><rect x="7" y="42.5" width="7" height="5" rx="2.5"/></g>
@@ -9509,6 +9515,7 @@ function notesGo() {
   const u = ui.upd;
   return u?.phase === "ready" ? btn(tr("Restart now"), 'data-wn="restart"', "primary")
     : u?.phase === "downloading" ? btn(tr("Downloading…"), "disabled", "primary")
+    : LINUX ? btn(tr("Restart to update"), 'data-wn="restart"', "primary")
     : btn(tr("Download"), 'data-wn="download"', "primary");
 }
 function escNotes(ev) { if (ev.key === "Escape") closeNotes(); }
