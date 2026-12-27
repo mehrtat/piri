@@ -18,7 +18,9 @@ from smoke import Tui, check, fail
 
 NAME = "piri-tui-live"
 VOLUME = "piri-tui-live-data"
-IMAGE = (os.environ.get("KIRI_TEST_REGISTRY") or "public.ecr.aws/docker/library") + "/alpine:latest"
+# The second is asked when the first answers "too many requests" (429), as it
+# does to a runner whose address has pulled a lot: that is not the UI failing.
+REGISTRIES = [os.environ.get("KIRI_TEST_REGISTRY") or "public.ecr.aws/docker/library", "mirror.gcr.io/library"]
 
 
 def docker(*args):
@@ -62,7 +64,10 @@ def cost():
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true":
         fail("for a CI runner: it runs and removes things on this machine's engine")
-    code, out = docker("pull", "-q", IMAGE)
+    for registry in REGISTRIES:
+        code, out = docker("pull", "-q", f"{registry}/alpine:latest")
+        if code == 0 or "429" not in out:
+            break
     check(code == 0, f"pull: {out}")
 
     env = {k: os.environ[k] for k in ("HOME", "PATH", "USER") if k in os.environ}
