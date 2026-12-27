@@ -181,7 +181,7 @@ def fresh(m, new):
 
     # As Piri for Windows does to a WSL 2 distribution.
     other = "systemctl stop kiri && systemd-run -q --unit other -E HOME=/var/lib/kiri-daemon -E KIRI_SOCKET=/run/other.sock /usr/bin/kiri daemon"
-    m.ok("another engine starts", f"{other} && until grep -q '0100007F:B91F 00000000:0000 0A' /proc/net/tcp; do systemctl is-active -q other || exit 1; sleep 0.2; done", user="root")
+    m.ok("another engine starts", f"{other} && timeout 30 sh -c \"until grep -q '0100007F:B91F 00000000:0000 0A' /proc/net/tcp; do sleep 0.2; done\"", user="root")
     m.ok("beside another engine it says so", m.install(m.url), 1, "another Piri engine is running on this machine")
     m.ok("that one stops", "systemctl stop other", user="root")
     m.ok("and then the engine is started again", m.install(m.url), 0, f"Piri {new} is ready.")
