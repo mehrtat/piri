@@ -4,11 +4,13 @@ the systems it is for, each a privileged container whose first process is
 systemd: once where there is no Piri, and once over an older piri-lite.
 
     python3 tests/linux-install.py DIR [SYSTEM ...]
+    python3 tests/linux-install.py DIR here
 
 DIR has what a release has: the packages, SHA256SUMS-linux and install.sh.
 SYSTEM is one of SYSTEMS below, such as debian:12; without one all of them run,
 side by side. For a CI runner with Docker, never a machine whose engine is in
-use: the containers are privileged."""
+use: the containers are privileged. `here` is the machine it runs on itself, as
+root: a WSL 2 distribution on a runner, whose kernel no container has."""
 
 import glob
 import multiprocessing
@@ -33,6 +35,7 @@ SUBNET, HOST = "10.231.0.0/24", "10.231.0.1"
 # The second is asked when the first says no, as with "too many requests".
 REGISTRIES = ("public.ecr.aws/docker/library", "mirror.gcr.io/library")
 
+USER = "useradd -m tester && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester"
 APT = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus ca-certificates"
 # What the image lacks to be a server, who installs Piri there, and with what.
 SYSTEMS = {
@@ -45,9 +48,13 @@ SYSTEMS = {
 DEB_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 
 
-def docker(*args, **more):
-    out = subprocess.run(["docker", *args], capture_output=True, text=True, **more)
+def run(*argv, **more):
+    out = subprocess.run(argv, capture_output=True, text=True, **more)
     return out.returncode, out.stdout + out.stderr
+
+
+def docker(*args, **more):
+    return run("docker", *args, **more)
 
 
 class Machine:
@@ -60,32 +67,43 @@ class Machine:
 
     def build(self):
         froms = ("registry.opensuse.org", "mirror.gcr.io") if "/" in self.system else REGISTRIES
-        user = "useradd -m tester && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester" if self.who == "tester" else "true"
+        user = USER if self.who == "tester" else "true"
         for place in froms * 2:
             code, out = docker("build", "-t", self.image, "-", input=f"FROM {place}/{self.system}\nRUN {self.setup}\nRUN {user}\n", timeout=900)
             if code == 0:
                 return
         fail(f"{self.system}: no image:\n{out[-3000:]}")
 
-    def boot(self):
+    def start(self):
         docker("rm", "-fv", self.name)
         code, out = docker(
             "run", "-d", "--name", self.name, "--network", NETWORK, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/tmp",
             "-v", "/var/lib/kiri", "-e", "container=docker", self.image, "/usr/lib/systemd/systemd",
         )
         check(code == 0, f"{self.name}: {out}")
+
+    def stop(self):
+        docker("rm", "-fv", self.name)
+
+    def boot(self):
+        self.start()
         end = time.monotonic() + 90
         while self.sh("systemctl is-system-running", "root")[1].strip() not in ("running", "degraded"):
             check(time.monotonic() < end, f"{self.name}: systemd did not start:\n{docker('logs', self.name)[1][-2000:]}")
             time.sleep(0.5)
 
-    def exec(self, user, *options):
+    def env(self, user):
         # The PATH of a login: a user's has no sbin on Debian.
         path = "/usr/local/bin:/usr/bin:/bin" if user != "root" else "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        return ["exec", *options, "-u", user, "-e", f"PATH={path}", "-e", "TERM=xterm-256color", "-e", "LANG=C.UTF-8", self.name]
+        return [f"PATH={path}", "TERM=xterm-256color", "LANG=C.UTF-8"]
+
+    def argv(self, user, *command, tty=False):
+        """What runs `command` on the machine, as `user`."""
+        env = [part for e in self.env(user) for part in ("-e", e)]
+        return ["docker", "exec", *(["-it"] if tty else []), "-u", user, *env, self.name, *command]
 
     def sh(self, command, user=None):
-        return docker(*self.exec(user or self.who), "sh", "-c", command, timeout=900)
+        return run(*self.argv(user or self.who, "sh", "-c", command), timeout=900)
 
     def said(self, what, got, out, code, says):
         check(got == code and says in out, f"{self.name}: {what}: exit {got} (wanted {code}, and {says!r}):\n{out}")
@@ -101,7 +119,7 @@ class Machine:
 
     def answer(self, what, key, code, says):
         """The same line in a terminal, where it asks."""
-        tui = Tui(None, dict(os.environ), argv=["docker", *self.exec(self.who, "-it"), "sh", "-c", self.install(self.url)])
+        tui = Tui(None, dict(os.environ), argv=self.argv(self.who, "sh", "-c", self.install(self.url), tty=True))
         tui.until("Go on? [y/N]", 120)
         tui.keys(key + "\r")
         end = time.monotonic() + 300
@@ -118,6 +136,22 @@ class Machine:
         return self.sh(f"{query} {name}", "root")[1].strip()
 
 
+class Here(Machine):
+    def __init__(self):
+        self.system = self.name = "here"
+        self.who, self.get, self.deb = "tester", "curl -fsSL", os.path.exists("/etc/debian_version")
+
+    def start(self):
+        code, out = run("sh", "-c", USER)
+        check(code == 0, out)
+
+    def stop(self):
+        pass
+
+    def argv(self, user, *command, tty=False):
+        return ["setpriv", f"--reuid={user}", f"--regid={user}", "--init-groups", "--reset-env", "env", *self.env(user), *command]
+
+
 def fresh(m, new):
     m.ok("a file that is not the one the release lists is refused", m.install(m.url + "/bad"), 1, "its SHA-256 differs")
     m.ok("so is a release that has no piri-tui", m.install(OLD_RELEASE), 1, "has no piri-tui package")
@@ -128,11 +162,11 @@ def fresh(m, new):
     check(m.package("piri-tui") == new, f"{m.name}: piri-tui is {m.package('piri-tui')!r}")
     m.ok("the engine runs, now and at every boot", "systemctl is-active kiri && systemctl is-enabled kiri")
     m.ok("no window and no GTK came with it", "! [ -e /usr/lib/kiri/kiri-window ] && ! ldconfig -p | grep -iE 'libgtk|webkit'", user="root")
-    run = " || ".join(f"docker run --rm {place}/busybox sh -c 'echo in-$((40+2))'" for place in REGISTRIES)
-    m.ok("its docker runs a container", run, 0, "in-42")
+    hello = " || ".join(f"docker run --rm {place}/busybox sh -c 'echo in-$((40+2))'" for place in REGISTRIES)
+    m.ok("its docker runs a container", hello, 0, "in-42")
     m.ok("with Compose and buildx", "docker compose version && docker buildx version")
 
-    tui = Tui(None, dict(os.environ), argv=["docker", *m.exec(m.who, "-it"), "piri", "tui"])
+    tui = Tui(None, dict(os.environ), argv=m.argv(m.who, "piri", "tui", tty=True))
     tui.until("╭─ Containers", 40)
     tui.until("● running", 40)
     tui.leave()
@@ -141,6 +175,14 @@ def fresh(m, new):
     before = m.pid()
     m.ok("run again, it finds nothing to do", m.install(m.url), 0, "is installed already")
     check(m.pid() == before, f"{m.name}: running it again restarted the engine")
+
+    # As Piri for Windows does to a WSL 2 distribution.
+    other = "systemctl stop kiri && systemd-run -q --unit other -E HOME=/var/lib/kiri-daemon -E KIRI_SOCKET=/run/other.sock /usr/bin/kiri daemon"
+    m.ok("another engine takes the network", f"{other} && until grep -q @kiri-engine-netns /proc/net/unix; do systemctl is-active -q other || exit 1; sleep 0.2; done", user="root")
+    m.ok("beside another engine it says so", m.install(m.url), 1, "another Piri engine is running on this machine")
+    m.ok("that one stops", "systemctl stop other", user="root")
+    m.ok("and then the engine is started again", m.install(m.url), 0, f"Piri {new} is ready.")
+
     m.ok("the line it gives to remove it works", "yes | " + re.search(r"Remove it: +(.+)", out).group(1))
     m.ok("and its data stays", "! command -v piri && ! systemctl is-active kiri && test -d /var/lib/kiri-daemon", user="root")
 
@@ -164,21 +206,25 @@ def update(m, new):
     m.ok("it stays piri-lite, and there is no way back", m.install(OLD_RELEASE, "--yes"), 1, f"Going back to {OLD} is not possible")
 
 
+def on(m, test, url, new):
+    m.url = url
+    try:
+        m.boot()
+        test(m, new)
+    except BaseException:
+        # What the engine said.
+        print(f"{m.name}: the engine's log:\n{m.sh('systemctl status kiri --no-pager; journalctl -u kiri -n 40 --no-pager', 'root')[1]}", file=sys.stderr, flush=True)
+        raise
+    finally:
+        m.stop()
+
+
 def one(system, url, new):
-    """Both machines of a system; what the engine said, when one fails."""
-    for kind, test in (("fresh", fresh), ("update", update)):
-        m = Machine(system, kind)
-        m.url = url
-        if kind == "fresh":
-            m.build()
-        try:
-            m.boot()
-            test(m, new)
-        except BaseException:
-            print(f"{m.name}: the engine's log:\n{m.sh('systemctl status kiri --no-pager; journalctl -u kiri -n 40 --no-pager', 'root')[1]}", file=sys.stderr, flush=True)
-            raise
-        finally:
-            docker("rm", "-fv", m.name)
+    """Both machines of a system."""
+    m = Machine(system, "fresh")
+    m.build()
+    on(m, fresh, url, new)
+    on(Machine(system, "update"), update, url, new)
 
 
 def cut_off(script):
@@ -204,8 +250,9 @@ class Quiet(SimpleHTTPRequestHandler):
 
 
 def main():
-    if len(sys.argv) < 2 or not set(sys.argv[2:]) <= set(SYSTEMS):
-        fail(f"usage: linux-install.py DIR [{'|'.join(SYSTEMS)} ...]")
+    here = sys.argv[2:] == ["here"]
+    if len(sys.argv) < 2 or not (here or set(sys.argv[2:]) <= set(SYSTEMS)):
+        fail(f"usage: linux-install.py DIR [here | {'|'.join(SYSTEMS)} ...]")
     files = os.path.abspath(sys.argv[1])
     packages = glob.glob(f"{files}/piri-tui_*_{DEB_ARCH}.deb")
     check(len(packages) == 1, f"piri-tui's .deb in {files}: {packages}")
@@ -223,16 +270,20 @@ def main():
             bad.write(re.sub(r"(?m)^[0-9a-f]{64}", "0" * 64, good.read()))
         server = ThreadingHTTPServer(("0.0.0.0", 0), partial(Quiet, directory=www))
         fork.Process(target=server.serve_forever, daemon=True).start()
+        if here:
+            on(Here(), fresh, f"http://127.0.0.1:{server.server_address[1]}", new)
+            print(f"PASS: Piri {new} on this {platform.machine()} machine ({platform.release()})")
+            return
         code, out = docker("network", "create", "--subnet", SUBNET, NETWORK)
         check(code == 0 or "already exists" in out, out)
         url = f"http://{HOST}:{server.server_address[1]}"
         runs = {s: fork.Process(target=one, args=(s, url, new)) for s in sys.argv[2:] or SYSTEMS}
-        for run in runs.values():
-            run.start()
-        for run in runs.values():
-            run.join()
+        for process in runs.values():
+            process.start()
+        for process in runs.values():
+            process.join()
         docker("network", "rm", NETWORK)
-    broken = [s for s, run in runs.items() if run.exitcode != 0]
+    broken = [s for s, process in runs.items() if process.exitcode != 0]
     check(not broken, f"Piri {new} on {platform.machine()}: {', '.join(broken)}")
     print(f"PASS: Piri {new} on {platform.machine()}: {', '.join(runs)}")
 

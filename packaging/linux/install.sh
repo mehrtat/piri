@@ -124,7 +124,19 @@ main() {
     arch) die "on Arch Linux Piri is built from a PKGBUILD: $REPO#arch-linux" ;;
     *) die "Piri comes as a .deb or an .rpm, and this system takes neither: $REPO/releases" ;;
   esac
-  [ -d /run/systemd/system ] || die "Piri's engine is a systemd service, and systemd is not running here"
+  if [ ! -d /run/systemd/system ]; then
+    case $(uname -r) in
+      *microsoft*) die "Piri's engine is a systemd service, and this WSL 2 distribution runs without systemd. Put these two lines in its /etc/wsl.conf, run  wsl --shutdown  in Windows, and try again:
+[boot]
+systemd=true" ;;
+    esac
+    die "Piri's engine is a systemd service, and systemd is not running here"
+  fi
+  # One engine to a network, which it marks with this socket; all WSL 2
+  # distributions share theirs.
+  if grep -q '@kiri-engine-netns' /proc/net/unix && ! systemctl is-active --quiet kiri; then
+    die "another Piri engine is running on this machine (in WSL 2: Piri for Windows, or one in another distribution), and there can be only one. Stop it, then run this again"
+  fi
 
   here=$(installed)
   old=${here#* }
@@ -186,7 +198,11 @@ main() {
   case $code in
     0) say "" "Piri $new is ready." ;;
     10) say "" "Piri $new is ready. Log out and in once, so that $user may use it." ;;
-    *) die "Piri $new is installed, but its engine is not ready. To see why: ${sudo:+sudo }journalctl -u kiri" ;;
+    *)
+      say "" "The last lines of the engine's log (${sudo:+sudo }journalctl -u kiri):"
+      $sudo journalctl -u kiri -n 8 --no-pager -o cat </dev/null || :
+      die "Piri $new is installed, but its engine did not start"
+      ;;
   esac
   say "  Manage it:  piri tui" "  Update it:  run this again"
   if [ "$format" = deb ]; then remove="apt-get remove"; else remove="rpm -e"; fi
