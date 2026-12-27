@@ -1,0 +1,13 @@
+# Throwaway: the Arch part of tests/linux-install.py with the packages of a finished trial run.
+name: arch-try
+on: { push: { branches: [feature/arch-try] } }
+permissions: { contents: read, actions: read }
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: linux-packages, path: target/packages, run-id: 52135113844, github-token: "${{ github.token }}" }
+      - run: python3 tests/linux-install.py target/packages archlinux:base-devel
