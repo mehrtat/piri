@@ -192,6 +192,12 @@ fn pkexec_host_access(flags: &[&str]) -> io::Result<()> {
         flags,
         &user,
     );
+    pkexec(&prog, &args, "kiri host-access failed")
+}
+
+/// Runs `prog` as root behind the system's password prompt. What it said last
+/// is the error, or `failed` when it said nothing.
+pub(crate) fn pkexec(prog: &Path, args: &[std::ffi::OsString], failed: &str) -> io::Result<()> {
     if which("pkexec").is_none() {
         let cmdline: Vec<_> = std::iter::once(prog.to_string_lossy().into_owned())
             .chain(args.iter().map(|a| a.to_string_lossy().into_owned()))
@@ -201,14 +207,14 @@ fn pkexec_host_access(flags: &[&str]) -> io::Result<()> {
             cmdline.join(" ")
         )));
     }
-    let out = Command::new("pkexec").arg(&prog).args(&args).stdin(Stdio::null()).output()?;
+    let out = Command::new("pkexec").arg(prog).args(args).stdin(Stdio::null()).output()?;
     match out.status.code() {
         Some(0) | Some(10) => Ok(()),
         // pkexec: 126 the dialog was dismissed or the password refused, 127 not allowed.
         Some(126) | Some(127) => Err(io::Error::other("Not changed: the password prompt was cancelled")),
         _ => {
             let why = String::from_utf8_lossy(&out.stderr);
-            let why = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("kiri host-access failed").trim_start_matches("kiri: ");
+            let why = why.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(failed).trim_start_matches("kiri: ").trim_start_matches("piri: ");
             Err(io::Error::other(why.to_owned()))
         }
     }

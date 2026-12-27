@@ -219,7 +219,9 @@ const USAGE_LINES: &[&str] = &[
     "       piri plugin ls | install PATH | rm | on | off | show | set | activity | check | new | NAME CMD",
     #[cfg(target_os = "macos")]
     "       piri update [--check] [--forge] [-y|--yes]   update Piri or Forge (with a container: docker's update)",
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(target_os = "linux")]
+    "       piri update [--check | -y|--yes] | --forge [-y|--yes]   update Piri or Forge, or only check (with a container: docker's update)",
+    #[cfg(windows)]
     "       piri update --check | --forge [-y|--yes]   check for a newer Piri or update Forge (with a container: docker's update)",
     #[cfg(any(target_os = "macos", windows))]
     "       piri update --when-away [on|off]   after 14 days unopened, Piri downloads the newest version as it opens (asks before restarting)",
@@ -1001,7 +1003,7 @@ mod tests {
         {
             assert!(cmds.contains(&"bridge"), "Linux help missing `bridge`:\n{help}");
             assert!(cmds.contains(&"update"), "Linux help missing `update`:\n{help}");
-            assert!(help.contains("piri update --check"), "Linux help missing `piri update --check`:\n{help}");
+            assert!(help.contains("piri update [--check | -y|--yes]"), "Linux help missing `piri update [--check | -y|--yes]`:\n{help}");
             assert!(!help.contains("piri update [--check]"), "Linux help must not list macOS `kiri update [--check]`:\n{help}");
             assert!(!help.contains("--when-away"), "Linux's package manager updates Piri: no `--when-away`:\n{help}");
             // `kiri setup` on Linux is the first-run checklist (onboarding.rs).

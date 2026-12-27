@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Runs packaging/linux/install.sh the way its readers do, `curl … | sh`, on
 the systems it is for, each a privileged container whose first process is
-systemd: once where there is no Piri, once over an older piri-lite, and once
-over a kiri from before the rebrand.
+systemd: once where there is no Piri, once over an older piri-lite, once over a
+kiri from before the rebrand, and once as `piri update`. Arch Linux, whose
+package is built from a PKGBUILD first, is only updated.
 
     python3 tests/linux-install.py DIR [SYSTEM ...]
     python3 tests/linux-install.py DIR here
@@ -14,6 +15,7 @@ use: the containers are privileged. `here` is the machine it runs on itself, as
 root: a WSL 2 distribution on a runner, whose kernel no container has."""
 
 import glob
+import json
 import multiprocessing
 import os
 import platform
@@ -48,6 +50,11 @@ SYSTEMS = {
     "almalinux:9": ("dnf install -y -q systemd", "root", "curl -fsSL"),
     "opensuse/leap:15.6": ("zypper -nq install systemd shadow sudo curl", "tester", "curl -fsSL"),
 }
+# An image of its own, for x86-64 only; the PKGBUILD in that release's tree is
+# the one of the release before it.
+ARCH = "archlinux:base-devel"
+SYSTEMS[ARCH] = ("true", "tester", "curl -fsSL")
+PKGBUILD, PKGBUILD_MAKES = "https://raw.githubusercontent.com/mehrtat/piri/v0.7.0/contrib/linux/arch/PKGBUILD", "0.6.4"
 DEB_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 
 
@@ -69,7 +76,7 @@ class Machine:
         self.name = f"{self.image}-{kind}"
 
     def build(self):
-        froms = ("registry.opensuse.org", "mirror.gcr.io") if "/" in self.system else REGISTRIES
+        froms = ("ghcr.io/archlinux",) if self.system == ARCH else ("registry.opensuse.org", "mirror.gcr.io") if "/" in self.system else REGISTRIES
         user = USER if self.who == "tester" else "true"
         for place in froms * 2:
             code, out = docker("build", "-t", self.image, "-", input=f"FROM {place}/{self.system}\nRUN {self.setup}\nRUN {user}\n", timeout=900)
@@ -120,9 +127,9 @@ class Machine:
     def install(self, release, options=""):
         return f"{self.get} {self.url}/install.sh | PIRI_RELEASE_URL={release} sh{' -s -- ' + options if options else ''}"
 
-    def answer(self, what, key, code, says):
+    def answer(self, what, key, code, says, command=None):
         """The same line in a terminal, where it asks."""
-        tui = Tui(None, dict(os.environ), argv=self.argv(self.who, "sh", "-c", self.install(self.url), tty=True))
+        tui = Tui(None, dict(os.environ), argv=self.argv(self.who, "sh", "-c", command or self.install(self.url), tty=True))
         tui.until("Go on? [y/N]", 120)
         tui.keys(key + "\r")
         end = time.monotonic() + 300
@@ -135,6 +142,8 @@ class Machine:
         return self.sh("systemctl show -p MainPID --value kiri", "root")[1].strip()
 
     def package(self, name):
+        if self.system == ARCH:
+            return self.sh(f"pacman -Q {name} | sed 's/.* //; s/-[^-]*$//'", "root")[1].strip()
         query = "dpkg-query -W -f '${Version}'" if self.deb else "rpm -q --qf '%{VERSION}'"
         return self.sh(f"{query} {name}", "root")[1].strip()
 
@@ -241,6 +250,47 @@ def rename(m, new):
     m.ok("purging the last one deletes the data", "dpkg --purge piri-tui && ! ls -d /var/lib/kiri-daemon && ! ls -A /var/lib/kiri | grep .", user="root")
 
 
+def piri_update(m, options=""):
+    """`piri update`, for which a much newer release is out: these packages."""
+    return f"KIRI_UPDATE_URL={m.url}/feed.json PIRI_RELEASE_URL={m.url} piri update {options}"
+
+
+def itself(m, new):
+    """The program updates its own package: this build's, in the place of an older one's."""
+    file, deb = f"piri-lite_{OLD}_{DEB_ARCH}.deb", f"piri-lite_{new}_{DEB_ARCH}.deb"
+    m.ok(f"piri-lite {OLD} is here", f"cd /var/tmp && {m.get} {OLD_RELEASE}/{file} > {file} && apt-get install -y ./{file} && kiri host-access {m.who}", user="root")
+    m.ok("with this build's program", f"cd /var/tmp && {m.get} {m.url}/{deb} > new.deb && dpkg-deb -x new.deb new && install new/usr/bin/kiri /usr/bin/kiri", user="root")
+    before = m.pid()
+    m.ok("piri update --check only says so", piri_update(m, "--check"), 0, "Run `piri update` to install it.")
+    m.ok("piri update has to ask", piri_update(m), 1, "add --yes: piri update --yes")
+    check((m.package("piri-lite"), m.pid()) == (OLD, before), f"{m.name}: something was changed without a yes")
+    m.ok("a copied binary is not updated", f"cp /usr/bin/kiri /var/tmp/kiri && {piri_update(m).replace('piri update', '/var/tmp/kiri update')}", 0, "of no package")
+    m.answer("piri update installs it after a yes", "y", 0, f"Piri {new} is ready.", piri_update(m))
+    check(m.package("piri-lite") == new, f"{m.name}: piri-lite is {m.package('piri-lite')!r}")
+    check(m.pid() not in ("", "0", before), f"{m.name}: the engine was not restarted")
+
+
+def arch(m, new):
+    m.ok("without piri-bin it names the PKGBUILD", m.install(m.url), 1, "first built from its PKGBUILD")
+    made = f"mkdir -p /var/tmp/p && cd /var/tmp/p && {m.get} {PKGBUILD} > PKGBUILD && makepkg --nodeps --noconfirm"
+    m.ok(f"piri-bin {PKGBUILD_MAKES} is built", made)
+    m.ok("and installed", f"pacman -Sy && pacman -U --noconfirm /var/tmp/p/*.pkg.tar.zst && systemctl daemon-reload && systemd-sysusers && kiri host-access {m.who}", user="root")
+    before = m.pid()
+    m.ok("with a volume", "docker volume create kept", 0, "kept")
+    if older(new):
+        m.ok("an older one is not put over it", m.install(m.url, "--yes"), 1, "is not possible")
+        return
+    m.answer("nothing changes after a no", "n", 1, "nothing was changed")
+    check((m.package("piri-bin"), m.pid()) == (PKGBUILD_MAKES, before), f"{m.name}: something was changed without a yes")
+    m.answer("a yes updates it", "y", 0, f"Piri {new} is ready.")
+    check(m.package("piri-bin") == new, f"{m.name}: piri-bin is {m.package('piri-bin')!r}")
+    after = m.pid()
+    check(after not in ("", "0", before), f"{m.name}: the engine was not restarted")
+    m.ok("the new engine answers, and the volume is still there", "docker volume ls -q", 0, "kept\n")
+    m.ok("piri update finds the package too", piri_update(m, "--yes"), 0, "is installed already (the package piri-bin)")
+    check(m.pid() == after, f"{m.name}: that restarted the engine")
+
+
 def on(m, test, url, new):
     m.url = url
     try:
@@ -258,11 +308,16 @@ def one(system, url, new):
     """The machines of a system, one after the other."""
     m = Machine(system, "fresh")
     m.build()
+    if system == ARCH:
+        on(m, arch, url, new)
+        return
     on(m, fresh, url, new)
     on(Machine(system, "update"), update, url, new)
     # The others have no WebKitGTK 4.1 or no shadow-utils, which that kiri's rpm asked for.
     if not older(new) and system in ("debian:12", "ubuntu:24.04", "fedora:43"):
         on(Machine(system, "rename"), rename, url, new)
+    if not older(new) and m.deb:
+        on(Machine(system, "itself"), itself, url, new)
 
 
 def cut_off(script):
@@ -306,6 +361,8 @@ def main():
                 os.symlink(f"{files}/{f}", f"{www}/bad/{f}")
         with open(f"{files}/SHA256SUMS-linux") as good, open(f"{www}/bad/SHA256SUMS-linux", "w") as bad:
             bad.write(re.sub(r"(?m)^[0-9a-f]{64}", "0" * 64, good.read()))
+        with open(f"{www}/feed.json", "w") as feed:
+            json.dump({"version": new if older(new) else "99.0.0", "url": "", "sha256": ""}, feed)
         server = ThreadingHTTPServer(("0.0.0.0", 0), partial(Quiet, directory=www))
         fork.Process(target=server.serve_forever, daemon=True).start()
         if here:
@@ -315,7 +372,7 @@ def main():
         code, out = docker("network", "create", "--subnet", SUBNET, NETWORK)
         check(code == 0 or "already exists" in out, out)
         url = f"http://{HOST}:{server.server_address[1]}"
-        runs = {s: fork.Process(target=one, args=(s, url, new)) for s in sys.argv[2:] or SYSTEMS}
+        runs = {s: fork.Process(target=one, args=(s, url, new)) for s in sys.argv[2:] or SYSTEMS if s != ARCH or platform.machine() == "x86_64"}
         for process in runs.values():
             process.start()
         for process in runs.values():

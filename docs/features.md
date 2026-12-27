@@ -583,8 +583,8 @@ File names include the architecture:
 - **macOS**: the app and DMGs are signed with a Developer ID and notarized.
   `kiri update` verifies the SHA-256 and signature of a release, then installs it.
 - **Windows**: updates are installed from the Piri window.
-- **Linux**: `kiri update --check` reports new versions. Install the new package to
-  update.
+- **Linux**: `kiri update` installs the new version of the package Piri came with
+  and restarts the engine on it, after a yes. `kiri update --check` only reports it.
 - **After 14 days without opening the window** (macOS and Windows): Piri downloads
   the newest release at the next launch and requests confirmation before
   restarting. Disable this in Settings › About, or with
