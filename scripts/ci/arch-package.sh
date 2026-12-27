@@ -20,11 +20,12 @@ cp "$deb" "$work/piri_${version}_amd64.deb"
 sed -e "s/^pkgver=.*/pkgver=$version/" -e "s/^sha256sums=.*/sha256sums=('$(sha256sum "$deb" | cut -d' ' -f1)')/" \
   "$root/contrib/linux/arch/PKGBUILD" > "$work/PKGBUILD"
 chmod -R a+rwX "$work"
-# --nodeps: it is only packed here, so GTK and WebKitGTK aren't needed.
+# --nodeps: it is only packed here, so GTK and WebKitGTK aren't needed. The
+# build stays in the container: this user couldn't delete the builder's files.
 docker run --rm -v "$work:/work" -w /work ghcr.io/archlinux/archlinux:base-devel sh -ec '
   useradd -m builder
-  su builder -c "makepkg --nodeps --noconfirm"
-  chmod a+r ./*.pkg.tar.zst'
+  su builder -c "BUILDDIR=/tmp/build PKGDEST=/tmp makepkg --nodeps --noconfirm"
+  install -m 666 /tmp/*.pkg.tar.zst .'
 cp "$work/piri-bin-$version-1-x86_64.pkg.tar.zst" "$packages/"
 cd "$packages"
 sha256sum "piri-bin-$version-1-x86_64.pkg.tar.zst" | tee -a SHA256SUMS-linux
