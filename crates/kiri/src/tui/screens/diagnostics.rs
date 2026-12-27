@@ -16,7 +16,6 @@ use crate::tui::widgets::{Cell, Column, LogView, Row, Table, TextView};
 const TABS: [&str; 3] = ["Doctor", "Logs", "Crashes and reports"];
 const DOCTOR: usize = 0;
 const LOGS: usize = 1;
-const CRASHES: usize = 2;
 
 /// The parts that keep logs: as asked for, and as shown.
 const PARTS: [(&str, &str); 4] = [("", "everything"), ("daemon", "engine"), ("ui", "app"), ("cli", "command line")];

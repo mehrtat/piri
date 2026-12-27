@@ -6,7 +6,8 @@ quiet while idle, and leaves the terminal as it found it.
     python3 tests/tui/smoke.py target/debug/kiri
 
 Nothing outside a temporary directory is read or written, and only the fake
-engine is spoken to (HOME, KIRI_SOCKET, DOCKER_HOST and PATH are all set)."""
+engine is spoken to (HOME, KIRI_SOCKET, DOCKER_HOST and PATH are all set), but
+for Updates, which asks GitHub for the latest release where there is a network."""
 
 import codecs
 import fcntl
@@ -253,6 +254,28 @@ def main():
         tui.keys("q")
         tui.finish()
         print("ok: without an engine the setup screen explains")
+
+        # Every screen opens and draws with whatever the engine answers, at the
+        # smallest size, and opening one changes nothing.
+        env["KIRI_SOCKET"] = sock
+        for name in ("KIRI_SHARE_CONFIG", "KIRI_SHARE_CONNECT"):
+            del env[name]
+        engine.requests.clear()
+        tui = Tui(binary, env)
+        tui.until("nightly-job")
+        tui.resize(24, 80)
+        titles = ["Images", "Volumes", "Networks", "Compose", "Builds", "Kubernetes", "Share", "Machines", "Registries",
+                  "Plugins", "GPU", "Storage", "MCP", "Settings", "Diagnostics", "Updates", "Setup"]
+        for title in titles:
+            tui.keys("]")
+            tui.until("╭─ " + title)
+            tui.pump(0.5)
+            check(tui.process.poll() is None, f"{title} ended the program")
+        writes = sorted({(m, t) for m, t in engine.requests if m != "GET"})
+        check(not writes, f"opening a screen changed something: {writes}")
+        tui.keys("q")
+        tui.finish()
+        print(f"ok: {len(titles)} more screens open at 80x24 and change nothing")
 
         out = subprocess.run([binary, "tui"], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=10)
         check(out.returncode != 0 and b"ssh -t" in out.stderr, f"without a terminal: {out.returncode} {out.stderr!r}")

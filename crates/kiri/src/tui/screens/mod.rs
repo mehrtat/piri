@@ -22,7 +22,6 @@ use serde_json::Value;
 
 pub use super::ctx::{Ctx, Field, ToastKind};
 pub use super::theme::{Theme, Tone};
-use super::widgets;
 
 mod builds;
 mod compose;
@@ -139,12 +138,4 @@ pub fn registry() -> Vec<(&'static str, Box<dyn Screen>)> {
         (SYSTEM, Box::new(updates::Updates::default())),
         (SYSTEM, Box::new(setup::Setup::default())),
     ]
-}
-
-/// What a screen not written yet shows.
-fn placeholder(area: Rect, buf: &mut Buffer, theme: &Theme, focused: bool, title: &str) {
-    let inside = widgets::panel(area, buf, theme, title, focused);
-    for (i, line) in [format!("{title} is not in the terminal UI yet."), "Use the `piri` command for it (piri --help).".to_owned()].iter().enumerate() {
-        widgets::put(buf, inside.x + 2, inside.y + 1 + i as u16, inside.width.saturating_sub(2), line, theme.fg(Tone::Muted), theme);
-    }
 }

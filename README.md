@@ -227,6 +227,18 @@ piri mcp token                      # the bearer token it asks for (made on firs
 
 It binds to the loopback only, wants `Authorization: Bearer <token>` on every request, and refuses a request whose `Host` or `Origin` isn't its own (a web page can't drive it). There is no TLS: to reach it from another machine, use `ssh -L 8765:127.0.0.1:8765 user@host`, or put a TLS proxy in front and name its host with `--allow-host`. `--allow-remote` binds to another address, and sends the token in the clear: only on a network that is yours. Anything that can call `container_run` or `container_exec` can do on this machine what the docker CLI does, so treat the token like a password.
 
+### Manage a server in the terminal
+
+On Linux, `piri tui` manages Piri without a window, made for a server you reach over SSH:
+
+```sh
+ssh -t user@server piri tui
+```
+
+It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
+
+It is in the `piri` and `piri-lite` packages. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
+
 ### Check that it works
 
 ```sh
@@ -374,6 +386,7 @@ Piri-specific commands:
 
 | Command | Description |
 |---------|-------------|
+| `piri tui [--ascii] [--no-mouse]` | Manage Piri in the terminal (Linux) |
 | `kiri start` | Start Piri after it was stopped |
 | `kiri engine start \| stop \| restart \| status [--json]` | Control or inspect the engine |
 | `kiri vm [status \| set OPTIONS]` | Show or change the macOS VM settings: `--vmm auto\|hvf\|vz` (unreleased), `--shared-nat on\|off`, `--userspace-nat on\|off`, `--nested-virtualization on\|off`, `--fast-cores on\|off` (unreleased) |

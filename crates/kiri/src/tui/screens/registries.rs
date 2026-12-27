@@ -22,7 +22,6 @@ use crate::tui::widgets::{Cell, Column, Row, Table, TextView};
 const TABS: [&str; 3] = ["Hub mirrors", "Logins", "Private registries"];
 const HUB_MIRRORS: usize = 0;
 const LOGINS: usize = 1;
-const PRIVATE: usize = 2;
 
 /// Docker Hub's key in the sign-ins (ui/logins.rs).
 const HUB_KEY: &str = "https://index.docker.io/v1/";
