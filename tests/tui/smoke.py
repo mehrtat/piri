@@ -8,6 +8,7 @@ quiet while idle, and leaves the terminal as it found it.
 Nothing outside a temporary directory is read or written, and only the fake
 engine is spoken to (HOME, KIRI_SOCKET, DOCKER_HOST and PATH are all set)."""
 
+import codecs
 import fcntl
 import os
 import pty
@@ -51,7 +52,8 @@ class Screen:
                     self._csi(m.group(1), m.group(2))
                     i = m.end()
                     continue
-                if len(data) - i < 16:
+                # Cut in two by the read: wait for the rest.
+                if len(data) - i < 64:
                     self.pending = data[i:]
                     return
                 i += 2
@@ -86,6 +88,7 @@ class Tui:
     def __init__(self, binary, env, rows=30, cols=120):
         self.master, self.slave = pty.openpty()
         self.screen = Screen(rows, cols)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.raw = b""
         self._size(rows, cols)
         self.before = termios.tcgetattr(self.slave)
@@ -123,7 +126,7 @@ class Tui:
                     return got
                 got += len(data)
                 self.raw += data
-                self.screen.feed(data.decode("utf-8", "replace"))
+                self.screen.feed(self.decoder.decode(data))
 
     def until(self, what, timeout=15.0):
         end = time.monotonic() + timeout

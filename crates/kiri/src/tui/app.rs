@@ -383,11 +383,12 @@ impl App {
                 self.focus = Focus::Content;
             }
             self.with(self.current, |s, ctx| s.on_mouse(m, ctx));
-        } else if click && m.column < SIDEBAR {
-            if let Some(&(_, i)) = self.sidebar_spots.iter().find(|(y, _)| *y == m.row) {
-                self.show(i);
-                self.focus = Focus::Content;
-            }
+        } else if click
+            && m.column < SIDEBAR
+            && let Some(&(_, i)) = self.sidebar_spots.iter().find(|(y, _)| *y == m.row)
+        {
+            self.show(i);
+            self.focus = Focus::Content;
         }
     }
 

@@ -15,8 +15,10 @@ use super::{Action, Ctx, Field, Screen, Theme, ToastKind, Tone};
 use crate::tui::text::{bytes, clean, clean_lines};
 use crate::tui::widgets::{self, Cell, Column, LogView, Row, Table, TextView, gauge, panel, put, sparkline, tabs};
 
-/// From this width the detail sits beside the list; below, over it.
-const WIDE: u16 = 100;
+/// From this width the detail is beside the list and both are whole; below
+/// it, from this height, under the list; else it opens over the list.
+const WIDE: u16 = 120;
+const TALL: u16 = 28;
 /// Seconds between CPU and memory samples of the list.
 const POLL: u8 = 2;
 /// The most containers sampled in one round.
@@ -251,11 +253,11 @@ impl Containers {
         Containers {
             table: Table::new(vec![
                 Column::new("", 1),
-                Column::new("NAME", 10).grow(3),
-                Column::new("IMAGE", 10).grow(2).optional(3),
+                Column::new("NAME", 12).grow(2),
+                Column::new("IMAGE", 10).grow(4).optional(3),
                 Column::new("UPTIME", 7).optional(4),
-                Column::new("PORTS", 9).grow(1).optional(5),
-                Column::new("CPU", 10).optional(2),
+                Column::new("PORTS", 8).grow(1).optional(5),
+                Column::new("CPU", 9).optional(2),
                 Column::new("MEM", 7).right().optional(1),
             ]),
             items: Vec::new(),
@@ -288,7 +290,7 @@ impl Containers {
                 let (cpu, mem) = match usage {
                     Some(u) => {
                         let now = u.cpu.back().copied();
-                        let cpu = now.map_or_else(String::new, |v| format!("{} {v:>3.0}%", sparkline(&u.cpu, 5, 100.0, theme)));
+                        let cpu = now.map_or_else(String::new, |v| format!("{} {v:>3.0}%", sparkline(&u.cpu, 4, 100.0, theme)));
                         (Cell::new(cpu).tone(Tone::Light).number(now.unwrap_or(0.0)), Cell::new(if u.mem > 0.0 { bytes(u.mem) } else { String::new() }).number(u.mem))
                     }
                     None => (Cell::new("").number(-1.0), Cell::new("").number(-1.0)),
@@ -997,14 +999,23 @@ impl Screen for Containers {
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, focused: bool) {
-        self.wide = area.width >= WIDE;
+        let beside = area.width >= WIDE;
+        // Whether the detail is on screen with the list.
+        self.wide = beside || (area.height >= TALL && area.width >= 60);
         self.tab_spots.clear();
         self.list_area = Rect::default();
         if !self.wide && self.inside {
             self.render_detail(area, buf, theme, focused);
             return;
         }
-        let list = if self.wide { Rect::new(area.x, area.y, (area.width * 11 / 20).max(54), area.height) } else { area };
+        // Beside it, the detail has room for its tabs and the list keeps the rest.
+        let list = if beside {
+            Rect::new(area.x, area.y, area.width - (area.width * 2 / 5).max(54), area.height)
+        } else if self.wide {
+            Rect::new(area.x, area.y, area.width, area.height * 2 / 5)
+        } else {
+            area
+        };
         self.list_area = list;
         let running = self.items.iter().filter(|i| i.running()).count();
         let mut title = format!("Containers {running}/{} running", self.items.len());
@@ -1015,7 +1026,7 @@ impl Screen for Containers {
         let empty = if self.loaded { "No containers. Run one with: piri run -d nginx" } else { "Waiting for the engine…" };
         self.table.render(inside, buf, theme, focused && !self.inside, empty);
         if self.wide {
-            let detail = Rect::new(list.right(), area.y, area.width - list.width, area.height);
+            let detail = if beside { Rect::new(list.right(), area.y, area.width - list.width, area.height) } else { Rect::new(area.x, list.bottom(), area.width, area.height - list.height) };
             self.render_detail(detail, buf, theme, focused && self.inside);
         }
     }

@@ -76,35 +76,40 @@ pub fn clear(area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// A name per tab, the active one marked; narrow panes scroll to keep it.
+/// A name per tab, the active one marked. A narrow pane closes the gaps, then
+/// scrolls to keep the active one, with a mark on the side that has more.
 /// Returns where each drawn tab is, for the mouse.
 pub fn tabs(area: Rect, buf: &mut Buffer, theme: &Theme, names: &[&str], active: usize, focused: bool) -> Vec<(Rect, usize)> {
-    // Cut off: a cell each side says there are more.
-    let cut = names.iter().map(|n| width(n) + 2).sum::<u16>() > area.width;
+    let total = |pad: u16| names.iter().map(|n| width(n) + pad).sum::<u16>();
+    // Spaced out if that fits, else one cell between names.
+    let spaced = total(2) <= area.width;
+    let pad = if spaced { 2 } else { 1 };
+    let cut = !spaced && total(1).saturating_sub(1) > area.width;
     let room = area.width.saturating_sub(if cut { 2 } else { 0 });
     let mut first = 0;
-    let upto = |first: usize| names[first..=active.min(names.len().saturating_sub(1))].iter().map(|n| width(n) + 2).sum::<u16>();
-    while first < active && upto(first) > room {
+    let upto = |first: usize| names[first..=active.min(names.len().saturating_sub(1))].iter().map(|n| width(n) + pad).sum::<u16>();
+    while first < active && upto(first).saturating_sub(u16::from(!spaced)) > room {
         first += 1;
     }
     let mut x = area.x + u16::from(cut);
     let end = x + room;
     let mut spots = Vec::new();
     for (i, name) in names.iter().enumerate().skip(first) {
-        let w = width(name) + 2;
+        let w = width(name) + if spaced { 2 } else { 0 };
         if x + w > end {
             break;
         }
         let style = if i == active { theme.selected(focused) } else { theme.fg(Tone::Muted) };
-        put(buf, x, area.y, w, &format!(" {name} "), style, theme);
+        let text = if spaced { format!(" {name} ") } else { (*name).to_owned() };
+        put(buf, x, area.y, w, &text, style, theme);
         spots.push((Rect::new(x, area.y, w, 1), i));
-        x += w;
+        x += w + u16::from(!spaced);
     }
     if cut && first > 0 {
         put(buf, area.x, area.y, 1, theme.glyph("‹", "<"), theme.bold(Tone::Accent), theme);
     }
     if cut && spots.last().is_some_and(|&(_, i)| i + 1 < names.len()) {
-        put(buf, end, area.y, 1, theme.glyph("›", ">"), theme.bold(Tone::Accent), theme);
+        put(buf, area.right() - 1, area.y, 1, theme.glyph("›", ">"), theme.bold(Tone::Accent), theme);
     }
     spots
 }
@@ -749,7 +754,13 @@ impl Table {
         }
         let spare = cells.saturating_sub(need(&shown));
         let weights: u16 = shown.iter().map(|&i| self.columns[i].weight).sum();
-        shown.iter().map(|&i| (i, self.columns[i].min + (spare * self.columns[i].weight).checked_div(weights).unwrap_or(0))).collect()
+        let mut out: Vec<(usize, u16)> = shown.iter().map(|&i| (i, self.columns[i].min + (spare * self.columns[i].weight).checked_div(weights).unwrap_or(0))).collect();
+        // What the division left over goes to the first column that grows.
+        let used: u16 = out.iter().map(|&(i, w)| w - self.columns[i].min).sum();
+        if let Some(first) = out.iter_mut().find(|&&mut (i, _)| self.columns[i].weight > 0) {
+            first.1 += spare - used;
+        }
+        out
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme, focused: bool, empty: &str) {

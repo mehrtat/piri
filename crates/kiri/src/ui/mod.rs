@@ -2770,7 +2770,9 @@ static STORAGE_RO_SHOWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::ne
 fn vm_panel(connected: &mut bool) {
     match client::get_background("/info") {
         Ok(info) => {
-            if !*connected {
+            // Not from the terminal UI: opening it must not write this SSH
+            // user's choice over the server's.
+            if !*connected && cfg!(any(feature = "window", not(target_os = "linux"))) {
                 sync_update_auto_pref();
             }
             *connected = true;

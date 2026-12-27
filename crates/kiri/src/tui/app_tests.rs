@@ -244,6 +244,9 @@ fn nothing_from_the_engine_drives_the_terminal() {
 #[test]
 fn the_same_events_draw_the_same_frame() {
     let mut app = loaded();
+    // The first frame finds the room for the detail; the tick fills it.
+    screen(&mut app, 100, 30);
+    app.tick(Instant::now());
     let before = screen(&mut app, 100, 30);
     // The engine thread repeats these every two seconds.
     app.event(json!({"type": "vm", "running": 2, "used_mib": 1200, "ceiling_mib": 8000}));
@@ -286,11 +289,37 @@ fn a_wide_terminal_shows_the_detail_beside_the_list() {
     app.tick(Instant::now());
     assert_eq!(sent(&app.take_output()), [json!({"cmd": "inspect", "id": "bbb222"})]);
     let text = screen(&mut app, 140, 40);
-    // The tabs that do not fit are announced.
-    for part in ["Overview", "postgres:17", "nginx:alpine", "NAME", "IMAGE", "UPTIME", "3h", "exit 0", "›"] {
+    // All eight tabs, their gaps closed to fit.
+    for part in ["Overview Logs Stats Inspect Env Ports Mounts Files", "postgres:17", "nginx:alpine", "NAME", "IMAGE", "UPTIME", "3h", "exit 0"] {
         assert!(text.contains(part), "no {part}:\n{text}");
     }
     assert_eq!(sent(&press(&mut app, KeyCode::Char('j'))), [json!({"cmd": "inspect", "id": "aaa111"})], "the pane follows the cursor");
+}
+
+#[test]
+fn a_tall_terminal_shows_the_detail_under_the_list() {
+    let mut app = loaded();
+    screen(&mut app, 120, 35);
+    app.tick(Instant::now());
+    assert_eq!(sent(&app.take_output()), [json!({"cmd": "inspect", "id": "bbb222"})]);
+    let text = screen(&mut app, 120, 35);
+    // Every column, whole, and every tab.
+    for part in ["IMAGE", "UPTIME", "PORTS", "8080→80", "nginx:alpine", "Overview  Logs  Stats  Inspect  Env  Ports  Mounts  Files"] {
+        assert!(text.contains(part), "no {part}:\n{text}");
+    }
+    let row = |what: &str| text.lines().position(|l| l.contains(what)).unwrap();
+    assert!(row("Overview") > row("alpine "), "{text}");
+}
+
+#[test]
+fn tabs_that_do_not_fit_scroll_and_say_so() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Enter);
+    let at_first = screen(&mut app, 60, 24);
+    assert!(at_first.contains("Overview") && at_first.contains('›') && !at_first.contains("Files"), "{at_first}");
+    press(&mut app, KeyCode::Char('8'));
+    let at_last = screen(&mut app, 60, 24);
+    assert!(at_last.contains("Files") && at_last.contains('‹') && !at_last.contains("Overview"), "{at_last}");
 }
 
 #[test]
