@@ -207,6 +207,11 @@ fn down_asks_first_and_says_what_is_lost() {
     let asked = key(&mut c, 'd');
     assert!(sent(&asked).is_empty());
     assert_eq!(sent(&yes(&mut c, &asked)), [json!({"cmd": "container", "action": "remove", "id": "d1"})]);
+    // An edit goes with the project.
+    let mut c = opened();
+    c.on_edited("file:shop", "services: {}\n".into(), &mut Ctx::default());
+    press(&mut c, KeyCode::Esc);
+    assert!(question(&key(&mut c, 'd')).contains("The edit not applied yet is lost."));
 }
 
 #[test]
@@ -235,6 +240,11 @@ fn pull_asks_the_engine_for_each_image_and_follows_it() {
     press(&mut c, KeyCode::Enter);
     event(&mut c, json!({"type": "pull", "state": "progress", "name": "postgres:17", "got": 45, "total": 100}));
     assert!(draw(&mut c, 103, 33).contains("pulling 45%"));
+    assert_eq!(c.on_quit().unwrap(), "The pull of nginx:alpine, postgres:17 is not finished: it stops.");
+    let asked = key(&mut c, 'c');
+    assert!(sent(&asked).is_empty() && question(&asked).contains("postgres:17"));
+    event(&mut c, json!({"type": "pull", "state": "done", "name": "nginx:alpine"}));
+    assert_eq!(sent(&yes(&mut c, &asked)), [json!({"cmd": "cancelpull", "name": "postgres:17"})], "the other is done by now");
     let ctx = event(&mut c, json!({"type": "pull", "state": "done", "name": "postgres:17", "error": "not found"}));
     assert!(toasts(&ctx).contains("not found"));
     assert!(!draw(&mut c, 103, 33).contains("pulling 45%"));
@@ -296,7 +306,9 @@ fn an_edit_is_planned_shown_and_applied() {
     let text = draw(&mut c, 103, 33);
     assert!(text.contains("Applying") && text.contains("recreating") && !text.contains('\u{1b}'), "{text}");
     assert_eq!(c.on_quit().unwrap(), "The Apply of shop is not finished: it may stop half-way.");
-    assert_eq!(sent(&key(&mut c, 'c')), [json!({"cmd": "composecancel", "name": "shop"})]);
+    let asked = key(&mut c, 'c');
+    assert!(sent(&asked).is_empty() && question(&asked).contains("stays changed"));
+    assert_eq!(sent(&yes(&mut c, &asked)), [json!({"cmd": "composecancel", "name": "shop"})]);
     let ctx = event(&mut c, json!({"type": "composeapply", "name": "shop", "done": true, "ok": true, "failed": [], "hash": "h2"}));
     assert!(toasts(&ctx).contains("Applied shop"));
     assert!(sent(&ctx).contains(&json!({"cmd": "composefile", "name": "shop"})));
@@ -368,6 +380,7 @@ fn an_edit_outlives_opening_another_project() {
     key(&mut c, 'j');
     press(&mut c, KeyCode::Enter);
     assert!(c.open.as_ref().unwrap().name != "shop" && c.open.as_ref().unwrap().draft.is_none());
+    assert_eq!(c.on_quit().unwrap(), "The edit of shop is not applied: it is lost.");
     press(&mut c, KeyCode::Esc);
     key(&mut c, 'k');
     press(&mut c, KeyCode::Enter);
@@ -376,6 +389,7 @@ fn an_edit_outlives_opening_another_project() {
     assert!(question(&asked).contains("lost"));
     yes(&mut c, &asked);
     assert!(c.open.as_ref().unwrap().draft.is_none());
+    assert_eq!(c.on_quit(), None);
 }
 
 #[test]
@@ -427,9 +441,14 @@ fn variables_are_masked_edited_and_saved_after_a_yes() {
     assert!(sent(&asked).is_empty());
     let q = question(&asked);
     assert!(q.contains("plain text") && q.contains("Deleted: REGION"), "{q}");
+    // Not saved after all: the editor opens on what was typed.
+    assert!(matches!(&key(&mut c, 'e').output[0], Output::External(External::Edit { text, .. }) if text == edited));
+    let mut asked = Ctx::default();
+    c.on_edited("vars:shop", edited.into(), &mut asked);
     assert_eq!(sent(&yes(&mut c, &asked)), [json!({"cmd": "composevars", "name": "shop", "value": {"vars": {"DB_PASSWORD": "pw 2"}, "text": edited}})]);
     let ctx = event(&mut c, vars(json!({"DB_PASSWORD": "pw 2"})));
     assert!(toasts(&ctx).contains("Variables saved"));
+    assert!(c.open.as_ref().unwrap().typed_vars.is_none());
 }
 
 #[test]

@@ -39,6 +39,7 @@ const KEPT_LOGS: usize = 2000;
 /// Progress lines of an Apply kept and shown.
 const KEPT_PROGRESS: usize = 200;
 const NO_CLI: &str = "No docker CLI here (piri-lite): planning, applying, down and combined logs need docker with its compose plugin.";
+const EDIT_LOST: &str = "The edit not applied yet is lost.";
 const PROJECT_LABEL: &str = "com.docker.compose.project";
 const ENV_LABEL: &str = "com.docker.compose.project.environment_file";
 
@@ -175,6 +176,8 @@ struct Open {
     vars: Option<Variables>,
     vars_error: String,
     saving_vars: bool,
+    /// What was typed as its variables and is not saved: the editor opens on it.
+    typed_vars: Option<String>,
     text: TextView,
     /// Scroll the file to the plan's error line at the next draw.
     jump: Option<usize>,
@@ -216,6 +219,7 @@ impl Open {
             vars: None,
             vars_error: String::new(),
             saving_vars: false,
+            typed_vars: None,
             text: TextView::default(),
             jump: None,
         }
@@ -241,6 +245,10 @@ enum Pending {
     Apply(String),
     Restore(String),
     Discard(String),
+    /// The Apply of this project.
+    Cancel(String),
+    /// The pulls of these images.
+    CancelPulls(Vec<String>),
     Variables { name: String, vars: Value, text: String },
     Remove(Vec<String>),
     Run(Vec<String>),
@@ -870,12 +878,18 @@ impl Compose {
         if self.need_cli(ctx) {
             return;
         }
-        let body = vec![
+        let mut body = vec![
             format!("Removes its {} container(s) and its network.", p.members.len()),
             "Their logs and what was written inside them are lost.".to_owned(),
             "Volumes and the compose file stay. The variables saved for it are deleted.".to_owned(),
         ];
+        body.extend(self.edited(&p.name).then(|| EDIT_LOST.to_owned()));
         self.confirm(Pending::Down(p.name.clone()), format!("Down {}?", clean(&p.name)), body, ctx);
+    }
+
+    /// Whether it has an edit that no Apply has written.
+    fn edited(&self, name: &str) -> bool {
+        self.drafts.contains_key(name) || self.open.as_ref().is_some_and(|o| o.name == name && o.draft.is_some())
     }
 
     fn forget(&mut self, ctx: &mut Ctx) {
@@ -884,7 +898,8 @@ impl Compose {
             return ctx.toast(ToastKind::Info, "It still has containers: d takes it down");
         }
         let (name, file) = (p.name.clone(), p.files.first().map(|f| clean(f)).unwrap_or_default());
-        let body = vec!["Takes it off the list and deletes the variables saved for it.".to_owned(), format!("The file stays: {file}")];
+        let mut body = vec!["Takes it off the list and deletes the variables saved for it.".to_owned(), format!("The file stays: {file}")];
+        body.extend(self.edited(&name).then(|| EDIT_LOST.to_owned()));
         self.confirm(Pending::Forget(name.clone()), format!("Forget {}?", clean(&name)), body, ctx);
     }
 
@@ -932,7 +947,7 @@ impl Compose {
     fn edit_vars(&mut self, ctx: &mut Ctx) {
         let Some(o) = &self.open else { return };
         let Some(v) = &o.vars else { return ctx.toast(ToastKind::Info, "Still reading the variables") };
-        let mut text = v.text.clone().unwrap_or_else(|| v.values.iter().map(|(k, v)| format!("{k}={v}\n")).collect());
+        let mut text = o.typed_vars.clone().or_else(|| v.text.clone()).unwrap_or_else(|| v.values.iter().map(|(k, v)| format!("{k}={v}\n")).collect());
         if text.trim().is_empty() {
             text = "# One NAME=value per line. Lines starting with # are comments.\n".to_owned();
             text.extend(v.used.iter().map(|(n, ..)| format!("# {}=\n", clean(n))));
@@ -1138,18 +1153,19 @@ impl Compose {
                 self.select_tab(FILE, ctx);
                 self.edit(ctx);
             }
-            KeyCode::Char('c') => match self.applies.get_mut(&name) {
-                Some(a) if a.running => {
-                    a.cancelling = true;
-                    ctx.send("composecancel", json!({"name": name}));
+            KeyCode::Char('c') => {
+                if self.applies.get(&name).is_some_and(|a| a.running) {
+                    let body = vec!["What it has changed so far stays changed, the rest is not done.".to_owned()];
+                    self.confirm(Pending::Cancel(name.clone()), format!("Stop the Apply of {}?", clean(&name)), body, ctx);
+                } else if self.pulls.is_empty() {
+                    ctx.toast(ToastKind::Info, "Nothing to cancel");
+                } else {
+                    let mut images: Vec<String> = self.pulls.keys().cloned().collect();
+                    images.sort_unstable();
+                    let body = images.iter().map(|i| clean(i)).collect();
+                    self.confirm(Pending::CancelPulls(images), "Stop these pulls?".to_owned(), body, ctx);
                 }
-                _ => {
-                    let images: Vec<String> = self.pulls.keys().cloned().collect();
-                    for image in images {
-                        ctx.send("cancelpull", json!({"name": image}));
-                    }
-                }
-            },
+            }
             KeyCode::Char('X') if o.draft.is_some() => {
                 let body = vec!["The text you edited is lost. The file is not touched.".to_owned()];
                 self.confirm(Pending::Discard(name), "Discard your edit?".to_owned(), body, ctx);
@@ -1165,7 +1181,7 @@ impl Compose {
                 Some(f) => {
                     let mut body = vec![format!("Writes {}", clean(&f.path)), "It gets the text it had before Piri's last save.".to_owned()];
                     if o.draft.is_some() {
-                        body.push("The edit not applied yet is lost.".to_owned());
+                        body.push(EDIT_LOST.to_owned());
                     }
                     self.confirm(Pending::Restore(name), "Put the previous file back?".to_owned(), body, ctx);
                 }
@@ -1331,6 +1347,7 @@ impl Compose {
             text: event["text"].as_str().map(str::to_owned),
         });
         if saving {
+            o.typed_vars = None;
             ctx.toast(ToastKind::Ok, "Variables saved");
             // They change what up would do.
             o.plan = None;
@@ -1826,6 +1843,17 @@ impl Screen for Compose {
                     }
                 }
             }
+            Pending::Cancel(name) => {
+                if let Some(a) = self.applies.get_mut(&name).filter(|a| a.running) {
+                    a.cancelling = true;
+                    ctx.send("composecancel", json!({"name": name}));
+                }
+            }
+            Pending::CancelPulls(images) => {
+                for image in images.into_iter().filter(|i| self.pulls.contains_key(i)) {
+                    ctx.send("cancelpull", json!({"name": image}));
+                }
+            }
             Pending::Variables { name, vars, text } => {
                 if let Some(o) = self.open.as_mut().filter(|o| o.name == name) {
                     o.saving_vars = true;
@@ -1873,6 +1901,7 @@ impl Screen for Compose {
                 let new = parse_env(&text);
                 // A file of comments only, opened and closed, is no change.
                 if new == old.values && (old.text.as_deref() == Some(text.as_str()) || old.values.is_empty()) {
+                    o.typed_vars = None;
                     return ctx.toast(ToastKind::Info, "No changes");
                 }
                 let gone: Vec<String> = old.values.keys().filter(|k| !new.contains_key(*k)).map(|k| clean(k)).collect();
@@ -1880,6 +1909,7 @@ impl Screen for Compose {
                 if !gone.is_empty() {
                     body.push(format!("Deleted: {}", gone.join(", ")));
                 }
+                o.typed_vars = Some(text.clone());
                 let (name, vars) = (o.name.clone(), json!(new));
                 self.confirm(Pending::Variables { name: name.clone(), vars, text }, format!("Save the variables of {}?", clean(&name)), body, ctx);
             }
@@ -1981,10 +2011,24 @@ impl Screen for Compose {
     }
 
     fn on_quit(&self) -> Option<String> {
-        // `docker compose up` loses whoever reads its output.
-        let mut names: Vec<&str> = self.applies.iter().filter(|(_, a)| a.running).map(|(name, _)| name.as_str()).collect();
-        names.sort_unstable();
-        (!names.is_empty()).then(|| format!("The Apply of {} is not finished: it may stop half-way.", names.join(", ")))
+        let list = |mut names: Vec<&str>| {
+            names.sort_unstable();
+            names.dedup();
+            (!names.is_empty()).then(|| names.join(", "))
+        };
+        // `docker compose up` loses whoever reads its output, and an edit is
+        // kept nowhere but here.
+        let applying = list(self.applies.iter().filter(|(_, a)| a.running).map(|(name, _)| name.as_str()).collect());
+        let open = self.open.iter().filter(|o| o.draft.is_some()).map(|o| o.name.as_str());
+        let edited = list(self.drafts.keys().map(String::as_str).chain(open).collect());
+        let pulling = list(self.pulls.keys().map(String::as_str).collect());
+        let said = [
+            applying.map(|n| format!("The Apply of {n} is not finished: it may stop half-way.")),
+            edited.map(|n| format!("The edit of {n} is not applied: it is lost.")),
+            pulling.map(|n| format!("The pull of {n} is not finished: it stops.")),
+        ];
+        let said: Vec<String> = said.into_iter().flatten().collect();
+        (!said.is_empty()).then(|| said.join(" "))
     }
 
     fn count(&self) -> Option<usize> {

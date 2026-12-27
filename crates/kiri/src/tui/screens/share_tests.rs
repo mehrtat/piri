@@ -146,7 +146,11 @@ fn a_link_shows_its_address_and_hides_the_password() {
     assert_eq!(press(&mut s, KeyCode::Char('Y')).output, [Output::Copy("hunter2".into())]);
     assert_eq!(press(&mut s, KeyCode::Char('u')).output, [Output::Copy("https://a.example.net".into())]);
 
-    assert_eq!(sent(&press(&mut s, KeyCode::Char('d'))), [json!({"cmd": "unshare", "id": "3"})]);
+    let ctx = press(&mut s, KeyCode::Char('d'));
+    assert!(ctx.output.is_empty(), "nothing closes before the answer");
+    let (tag, body) = confirm(&ctx);
+    assert_eq!(body, "Close https://a.example.net?\nVisitors lose it at once.");
+    assert_eq!(yes(&mut s, &tag), [json!({"cmd": "unshare", "id": "3"})]);
     feed(&mut s, json!({"type": "share", "id": 3, "state": "ended", "reason": "stopped", "error": false}));
     assert_eq!(s.count(), None);
     assert!(s.links.is_empty() && s.codes.is_empty());

@@ -235,6 +235,8 @@ enum Pending {
     Force(Vec<String>),
     /// Repository and tag.
     Push(String, String),
+    /// The stream of a pull or push.
+    Cancel(String),
     Tag(String),
     /// The image and the scan whose SBOM is to be saved.
     Sbom(String, u64),
@@ -697,6 +699,7 @@ impl Screen for Images {
                 self.table.clear_marks();
             }
             ("push", Pending::Push(repo, image_tag)) => self.start_push(&repo, &image_tag, ctx),
+            ("cancel", Pending::Cancel(stream)) => self.cancel(&stream, ctx),
             ("prune-dangling" | "prune-all", _) => {
                 let filters = if tag == "prune-all" { r#"{"dangling":["false"]}"# } else { r#"{"dangling":["true"]}"# };
                 ctx.api("POST", format!("/images/prune?filters={}", encode(filters)), None, "images:prune");

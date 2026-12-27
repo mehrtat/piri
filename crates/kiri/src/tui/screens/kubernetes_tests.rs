@@ -175,7 +175,11 @@ fn publishing_follows_the_windows_rules_and_asks() {
     feed(&mut s, json!({"type": "share", "id": 4, "state": "live", "url": "https://w.example.net"}));
     assert!(draw(&mut s, 103, 33).contains("public"));
     assert_eq!(press(&mut s, KeyCode::Char('u')).output, [Output::Copy("https://w.example.net".into())]);
-    assert_eq!(sent(&press(&mut s, KeyCode::Char('p'))), [json!({"cmd": "unshare", "id": "4"})]);
+    let ctx = press(&mut s, KeyCode::Char('p'));
+    assert!(ctx.output.is_empty(), "nothing closes before the answer");
+    let (tag, body) = confirm(&ctx);
+    assert_eq!(body, "https://w.example.net\nVisitors lose it at once.");
+    assert_eq!(yes(&mut s, &tag), [json!({"cmd": "unshare", "id": "4"})]);
 
     let mut s = Kubernetes::default();
     feed(&mut s, cluster());

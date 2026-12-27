@@ -408,8 +408,16 @@ impl Images {
         self.begin(true, &name, &registry, path, repo.to_owned(), ctx);
     }
 
-    fn cancel(&mut self, i: usize, ctx: &mut Ctx) {
-        if let Some(t) = self.transfers.get_mut(i).filter(|t| t.outcome.is_none() && !t.cancelling) {
+    fn ask_cancel(&mut self, i: usize, ctx: &mut Ctx) {
+        if let Some(t) = self.transfers.get(i).filter(|t| t.outcome.is_none() && !t.cancelling) {
+            let what = if t.push { "push" } else { "pull" };
+            ctx.confirm("cancel", format!("Stop the {what}"), vec![format!("Stop the {what} of {}?", t.name), "It is not finished.".to_owned()]);
+            self.pending = Pending::Cancel(t.tag.clone());
+        }
+    }
+
+    pub(super) fn cancel(&mut self, stream: &str, ctx: &mut Ctx) {
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.tag == stream && t.outcome.is_none() && !t.cancelling) {
             t.cancelling = true;
             ctx.stream_stop(t.tag.clone());
         }
@@ -428,7 +436,7 @@ impl Images {
 
     pub(super) fn cancel_latest(&mut self, ctx: &mut Ctx) {
         match self.transfers.iter().rposition(|t| t.outcome.is_none() && !t.push) {
-            Some(i) => self.cancel(i, ctx),
+            Some(i) => self.ask_cancel(i, ctx),
             None => ctx.toast(ToastKind::Info, "Nothing is being pulled"),
         }
     }
@@ -464,7 +472,7 @@ impl Images {
             KeyCode::Up | KeyCode::Char('k') => self.watching = Some(at.saturating_sub(1)),
             KeyCode::Char('x' | 'c') => {
                 if self.transfers.get(at).is_some_and(|t| t.outcome.is_none()) {
-                    self.cancel(at, ctx);
+                    self.ask_cancel(at, ctx);
                 } else if at < self.transfers.len() {
                     self.transfers.remove(at);
                     self.watching = (!self.transfers.is_empty()).then(|| at.min(self.transfers.len() - 1));

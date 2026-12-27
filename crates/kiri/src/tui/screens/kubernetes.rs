@@ -72,6 +72,8 @@ pub struct Kubernetes {
     publish: Option<Publish>,
     /// The pod a confirm is about: (namespace, name).
     deleting: Option<(String, String)>,
+    /// The links a confirm is about.
+    closing: Vec<u64>,
     /// The settings a confirm is about.
     setting: Option<Value>,
     stopped: bool,
@@ -117,6 +119,7 @@ impl Default for Kubernetes {
             cluster_view: TextView::wrapped(),
             publish: None,
             deleting: None,
+            closing: Vec::new(),
             setting: None,
             stopped: false,
             visible: false,
@@ -446,16 +449,15 @@ impl Kubernetes {
         self.deleting = Some((ns, name));
     }
 
-    /// p: closes the link there is, else asks what to publish.
+    /// p: asks to close the link there is, else what to publish.
     fn publish(&mut self, ctx: &mut Ctx) {
         let kind = if self.tab == SERVICES { "service" } else { "pod" };
         let Some(v) = self.selected() else { return };
-        let ids: Vec<u64> = self.links_of(kind, &key_of(&v)).map(|(id, _)| id).collect();
+        let (ids, mut body): (Vec<u64>, Vec<String>) = self.links_of(kind, &key_of(&v)).map(|(id, l)| (id, clean(if l.url.is_empty() { &l.source } else { &l.url }))).unzip();
         if !ids.is_empty() {
-            for id in ids {
-                ctx.send("unshare", json!({"id": id.to_string()}));
-            }
-            return;
+            body.push("Visitors lose it at once.".to_owned());
+            self.closing = ids;
+            return ctx.confirm("unshare", "Stop sharing", body);
         }
         if !self.signed_in {
             return ctx.toast(ToastKind::Info, "Sign in on the Share screen first");
@@ -925,6 +927,11 @@ impl Screen for Kubernetes {
             "delete" => {
                 if let Some((ns, pod)) = self.deleting.take() {
                     Self::k8s(ctx, "delete", json!({"ns": ns, "pod": pod}));
+                }
+            }
+            "unshare" => {
+                for id in std::mem::take(&mut self.closing) {
+                    ctx.send("unshare", json!({"id": id.to_string()}));
                 }
             }
             "set" => {

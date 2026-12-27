@@ -433,7 +433,12 @@ impl Share {
                 self.links.remove(&id);
                 self.redraw(&ctx.theme);
             }
-            Some(Picked::Link(id, _)) => ctx.send("unshare", json!({"id": id.to_string()})),
+            Some(Picked::Link(id, l)) => {
+                let body = vec![format!("Close {}?", if l.url.is_empty() { &l.source } else { &l.url }), "Visitors lose it at once.".to_owned()];
+                self.stop_links = vec![id];
+                self.stop_tunnels.clear();
+                ctx.confirm("stop", "Stop share", body);
+            }
             Some(Picked::Tunnel(t)) => {
                 let name = t["name"].as_str().unwrap_or("").to_owned();
                 let whose = if t["where"] == "here" { "a `piri share` on this server".to_owned() } else { format!("run by {}", text_of(&t["host"])) };
