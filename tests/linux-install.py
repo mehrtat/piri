@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Runs packaging/linux/install.sh the way its readers do, `curl … | sh`, on
+the systems it is for, each a privileged container whose first process is
+systemd: once where there is no Piri, and once over an older piri-lite.
+
+    python3 tests/linux-install.py DIR [SYSTEM ...]
+
+DIR has what a release has: the packages, SHA256SUMS-linux and install.sh.
+SYSTEM is one of SYSTEMS below, such as debian:12; without one all of them run,
+side by side. For a CI runner with Docker, never a machine whose engine is in
+use: the containers are privileged."""
+
+import glob
+import multiprocessing
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tui"))
+from smoke import Tui, check, fail  # noqa: E402
+
+OLD = "0.6.5"
+OLD_RELEASE = f"https://github.com/mehrtat/piri/releases/download/v{OLD}"
+NETWORK = "piri-install"
+# Not Docker's own range, which Piri's networks inside may take as well.
+SUBNET, HOST = "10.231.0.0/24", "10.231.0.1"
+# The second is asked when the first says no, as with "too many requests".
+REGISTRIES = ("public.ecr.aws/docker/library", "mirror.gcr.io/library")
+
+APT = "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends systemd systemd-sysv dbus ca-certificates"
+# What the image lacks to be a server, who installs Piri there, and with what.
+SYSTEMS = {
+    "debian:12": (f"{APT} sudo curl", "tester", "curl -fsSL"),
+    "ubuntu:24.04": (f"{APT} sudo wget", "tester", "wget -qO-"),
+    "fedora:43": ("dnf install -y -q systemd sudo", "tester", "curl -fsSL"),
+    "almalinux:9": ("dnf install -y -q systemd", "root", "curl -fsSL"),
+    "opensuse/leap:15.6": ("zypper -nq install systemd shadow sudo curl", "tester", "curl -fsSL"),
+}
+DEB_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
+
+
+def docker(*args, **more):
+    out = subprocess.run(["docker", *args], capture_output=True, text=True, **more)
+    return out.returncode, out.stdout + out.stderr
+
+
+class Machine:
+    def __init__(self, system, kind):
+        self.system, self.kind = system, kind
+        self.setup, self.who, self.get = SYSTEMS[system]
+        self.deb = system.startswith(("debian", "ubuntu"))
+        self.image = "piri-install-" + re.sub(r"[^a-z0-9]+", "-", system)
+        self.name = f"{self.image}-{kind}"
+
+    def build(self):
+        froms = ("registry.opensuse.org", "mirror.gcr.io") if "/" in self.system else REGISTRIES
+        user = "useradd -m tester && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester" if self.who == "tester" else "true"
+        for place in froms * 2:
+            code, out = docker("build", "-t", self.image, "-", input=f"FROM {place}/{self.system}\nRUN {self.setup}\nRUN {user}\n", timeout=900)
+            if code == 0:
+                return
+        fail(f"{self.system}: no image:\n{out[-3000:]}")
+
+    def boot(self):
+        docker("rm", "-fv", self.name)
+        code, out = docker(
+            "run", "-d", "--name", self.name, "--network", NETWORK, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/tmp",
+            "-v", "/var/lib/kiri", "-e", "container=docker", self.image, "/usr/lib/systemd/systemd",
+        )
+        check(code == 0, f"{self.name}: {out}")
+        end = time.monotonic() + 90
+        while self.sh("systemctl is-system-running", "root")[1].strip() not in ("running", "degraded"):
+            check(time.monotonic() < end, f"{self.name}: systemd did not start:\n{docker('logs', self.name)[1][-2000:]}")
+            time.sleep(0.5)
+
+    def exec(self, user, *options):
+        # The PATH of a login: a user's has no sbin on Debian.
+        path = "/usr/local/bin:/usr/bin:/bin" if user != "root" else "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        return ["exec", *options, "-u", user, "-e", f"PATH={path}", "-e", "TERM=xterm-256color", "-e", "LANG=C.UTF-8", self.name]
+
+    def sh(self, command, user=None):
+        return docker(*self.exec(user or self.who), "sh", "-c", command, timeout=900)
+
+    def said(self, what, got, out, code, says):
+        check(got == code and says in out, f"{self.name}: {what}: exit {got} (wanted {code}, and {says!r}):\n{out}")
+        print(f"ok: {self.system}: {what}", flush=True)
+
+    def ok(self, what, command, code=0, says="", user=None):
+        got, out = self.sh(command, user)
+        self.said(what, got, out, code, says)
+        return out
+
+    def install(self, release, options=""):
+        return f"{self.get} {self.url}/install.sh | PIRI_RELEASE_URL={release} sh{' -s -- ' + options if options else ''}"
+
+    def answer(self, what, key, code, says):
+        """The same line in a terminal, where it asks."""
+        tui = Tui(None, dict(os.environ), argv=["docker", *self.exec(self.who, "-it"), "sh", "-c", self.install(self.url)])
+        tui.until("Go on? [y/N]", 120)
+        tui.keys(key + "\r")
+        end = time.monotonic() + 300
+        while tui.process.poll() is None and time.monotonic() < end:
+            tui.pump(0.2)
+        tui.pump(0.3)
+        self.said(what, tui.process.poll(), tui.raw.decode(errors="replace"), code, says)
+
+    def pid(self):
+        return self.sh("systemctl show -p MainPID --value kiri", "root")[1].strip()
+
+    def package(self, name):
+        query = "dpkg-query -W -f '${Version}'" if self.deb else "rpm -q --qf '%{VERSION}'"
+        return self.sh(f"{query} {name}", "root")[1].strip()
+
+
+def fresh(m, new):
+    m.ok("a file that is not the one the release lists is refused", m.install(m.url + "/bad"), 1, "its SHA-256 differs")
+    m.ok("so is a release that has no piri-tui", m.install(OLD_RELEASE), 1, "has no piri-tui package")
+    m.ok("neither left anything", "! command -v piri && ! command -v kiri && ! ls -d /tmp/tmp.*", user="root")
+    began = time.monotonic()
+    out = m.ok("one line installs it", m.install(m.url), 0, f"Piri {new} is ready.")
+    print(f"ok: {m.system}: in {time.monotonic() - began:.0f} s", flush=True)
+    check(m.package("piri-tui") == new, f"{m.name}: piri-tui is {m.package('piri-tui')!r}")
+    m.ok("the engine runs, now and at every boot", "systemctl is-active kiri && systemctl is-enabled kiri")
+    m.ok("no window and no GTK came with it", "! [ -e /usr/lib/kiri/kiri-window ] && ! ldconfig -p | grep -iE 'libgtk|webkit'", user="root")
+    run = " || ".join(f"docker run --rm {place}/busybox sh -c 'echo in-$((40+2))'" for place in REGISTRIES)
+    m.ok("its docker runs a container", run, 0, "in-42")
+    m.ok("with Compose and buildx", "docker compose version && docker buildx version")
+
+    tui = Tui(None, dict(os.environ), argv=["docker", *m.exec(m.who, "-it"), "piri", "tui"])
+    tui.until("╭─ Containers", 40)
+    tui.until("● running", 40)
+    tui.leave()
+    print(f"ok: {m.system}: piri tui opens on it, and quits", flush=True)
+
+    before = m.pid()
+    m.ok("run again, it finds nothing to do", m.install(m.url), 0, "is installed already")
+    check(m.pid() == before, f"{m.name}: running it again restarted the engine")
+    m.ok("the line it gives to remove it works", "yes | " + re.search(r"Remove it: +(.+)", out).group(1))
+    m.ok("and its data stays", "! command -v piri && ! systemctl is-active kiri && test -d /var/lib/kiri-daemon", user="root")
+
+
+def update(m, new):
+    file = f"piri-lite_{OLD}_{DEB_ARCH}.deb" if m.deb else f"piri-lite-{OLD}-1.{platform.machine()}.rpm"
+    tool = "apt-get install -y" if m.deb else "zypper -n install --allow-unsigned-rpm" if "leap" in m.system else "dnf install -y"
+    m.ok(f"piri-lite {OLD} is here", f"cd /var/tmp && {m.get} {OLD_RELEASE}/{file} > {file} && {tool} ./{file} && kiri host-access {m.who}", user="root")
+    before = m.pid()
+    if [int(n) for n in re.findall(r"\d+", new)[:3]] < [int(n) for n in OLD.split(".")]:
+        # A trial build of a branch is 0.0.0-dev.N.
+        m.ok("an older one is not put over it", m.install(m.url, "--yes"), 1, f"Going back to {new} is not possible")
+        check(m.pid() == before, f"{m.name}: the engine was restarted")
+        return
+    m.ok("with no terminal to ask on, it changes nothing", m.install(m.url), 1, "add --yes")
+    m.answer("nor after a no", "n", 1, "nothing was changed")
+    check((m.package("piri-lite"), m.pid()) == (OLD, before), f"{m.name}: something was changed without a yes")
+    m.answer("a yes updates it", "y", 0, f"Piri {new} is ready.")
+    check(m.package("piri-lite") == new, f"{m.name}: piri-lite is {m.package('piri-lite')!r}")
+    check(m.pid() not in ("", "0", before), f"{m.name}: the engine was not restarted")
+    m.ok("it stays piri-lite, and there is no way back", m.install(OLD_RELEASE, "--yes"), 1, f"Going back to {OLD} is not possible")
+
+
+def one(system, url, new):
+    """Both machines of a system; what the engine said, when one fails."""
+    for kind, test in (("fresh", fresh), ("update", update)):
+        m = Machine(system, kind)
+        m.url = url
+        if kind == "fresh":
+            m.build()
+        try:
+            m.boot()
+            test(m, new)
+        except BaseException:
+            print(f"{m.name}: the engine's log:\n{m.sh('systemctl status kiri --no-pager; journalctl -u kiri -n 40 --no-pager', 'root')[1]}", file=sys.stderr, flush=True)
+            raise
+        finally:
+            docker("rm", "-fv", m.name)
+
+
+def cut_off(script):
+    """A download that stops anywhere before its last line runs nothing."""
+    with open(script, "rb") as f:
+        text = f.read()
+
+    def ran(part):
+        # Without any command, the first thing it does is to give up.
+        out = subprocess.run(["/bin/sh"], input=part, capture_output=True, env={"PATH": "/nonexistent"}, timeout=20)
+        return b"piri: this is for Linux" in out.stderr
+
+    check(ran(text), "install.sh ran without a word")
+    last = text.rindex(b"main ")
+    for n in [*range(0, last, 60), *range(last - 40, last + 4)]:
+        check(not ran(text[:n]), f"install.sh ran after {n} of its {len(text)} bytes")
+    print("ok: cut short, install.sh runs nothing", flush=True)
+
+
+class Quiet(SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+
+def main():
+    if len(sys.argv) < 2 or not set(sys.argv[2:]) <= set(SYSTEMS):
+        fail(f"usage: linux-install.py DIR [{'|'.join(SYSTEMS)} ...]")
+    files = os.path.abspath(sys.argv[1])
+    packages = glob.glob(f"{files}/piri-tui_*_{DEB_ARCH}.deb")
+    check(len(packages) == 1, f"piri-tui's .deb in {files}: {packages}")
+    new = os.path.basename(packages[0]).split("_")[1]
+    cut_off(f"{files}/install.sh")
+
+    fork = multiprocessing.get_context("fork")
+    with tempfile.TemporaryDirectory(prefix="piri-install-") as www:
+        os.mkdir(f"{www}/bad")
+        for f in os.listdir(files):
+            os.symlink(f"{files}/{f}", f"{www}/{f}")
+            if f != "SHA256SUMS-linux":
+                os.symlink(f"{files}/{f}", f"{www}/bad/{f}")
+        with open(f"{files}/SHA256SUMS-linux") as good, open(f"{www}/bad/SHA256SUMS-linux", "w") as bad:
+            bad.write(re.sub(r"(?m)^[0-9a-f]{64}", "0" * 64, good.read()))
+        server = ThreadingHTTPServer(("0.0.0.0", 0), partial(Quiet, directory=www))
+        fork.Process(target=server.serve_forever, daemon=True).start()
+        code, out = docker("network", "create", "--subnet", SUBNET, NETWORK)
+        check(code == 0 or "already exists" in out, out)
+        url = f"http://{HOST}:{server.server_address[1]}"
+        runs = {s: fork.Process(target=one, args=(s, url, new)) for s in sys.argv[2:] or SYSTEMS}
+        for run in runs.values():
+            run.start()
+        for run in runs.values():
+            run.join()
+        docker("network", "rm", NETWORK)
+    broken = [s for s, run in runs.items() if run.exitcode != 0]
+    check(not broken, f"Piri {new} on {platform.machine()}: {', '.join(broken)}")
+    print(f"PASS: Piri {new} on {platform.machine()}: {', '.join(runs)}")
+
+
+if __name__ == "__main__":
+    main()

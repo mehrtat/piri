@@ -5,9 +5,10 @@ directory (and `installer/windows`) does.
 
 | Platform | Package | Built by | Contents |
 | --- | --- | --- | --- |
-| Linux (Debian, Ubuntu) | `kiri_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine + docker CLI, Compose, buildx; the window on x86-64 |
-| Linux (Debian, Ubuntu) | `kiri-lite_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine only |
-| Linux (Fedora, RHEL, openSUSE) | `kiri-<v>-1.x86_64.rpm`, `.aarch64.rpm`, `kiri-lite-…rpm` | `packaging/linux/build.sh` | same two flavours |
+| Linux (Debian, Ubuntu) | `piri_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine + docker CLI, Compose, buildx; the window on x86-64 |
+| Linux server (Debian, Ubuntu) | `piri-tui_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | the same, never with a window: what `install.sh` installs |
+| Linux (Debian, Ubuntu) | `piri-lite_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine only |
+| Linux (Fedora, RHEL, openSUSE) | `piri-<v>-1.x86_64.rpm`, `.aarch64.rpm`, `piri-tui-…rpm`, `piri-lite-…rpm` | `packaging/linux/build.sh` | same three flavours |
 | Windows | `Kiri-<v>-x86_64.msi` | `cargo xtask msi` | engine for WSL2, `kiri-win.exe`, docker CLI, Compose, buildx |
 | Windows on Arm | `Kiri-<v>-arm64.msi` | `cargo xtask msi --arch arm64` | the same, arm64 throughout (docker CLI built from source) |
 | macOS | `Kiri.app` in `Kiri-<v>-arm64.dmg` (`-x86_64` for Intel), `Kiri-<v>-<arch>.tar.gz`, Piri Lite | `cargo xtask release` | app + CLI tools (DMG for cask, `.tar.gz` for Homebrew formula); Lite downloads the tools |
@@ -16,6 +17,7 @@ directory (and `installer/windows`) does.
 Two flavours everywhere, with the same meaning: **Piri** brings the docker
 CLI, Compose and buildx so `docker run` works right after installing;
 **Piri Lite** is the engine alone for people who already have a `docker`.
+Linux has a third, **piri-tui**: Piri without its window, for a server.
 The CLI versions and their SHA-256s are pinned once, in
 `crates/kiri/src/cli_pins.rs`, for all three platforms.
 
@@ -27,11 +29,19 @@ packaging/linux/fetch-forge.sh target/linux-x86_64-musl   # kiri-forge, verified
 packaging/linux/build.sh target/linux-x86_64-musl target/packages x86_64 target/linux-cli
 ```
 
-A release builds all eight packages (both flavours, .deb and .rpm, x86-64
+A release builds all twelve packages (three flavours, .deb and .rpm, x86-64
 and arm64) with `scripts/ci/linux-build.sh` on Ubuntu, zig cross-compiling
 the arm64 engine; then installs the x86-64 .debs under systemd and runs
 containers through them (`packaging/linux/test-host.sh`), and the .rpms the
 same way on Fedora. Each file goes up with `SHA256SUMS-linux`.
+
+`install.sh` goes up with them. It is what
+`curl -fsSL …/releases/latest/download/install.sh | sh` runs on a server: it
+downloads one package (`piri-tui`, or the newer one of the flavour that is
+installed), checks it against `SHA256SUMS-linux`, hands it to apt, dnf or
+zypper, and runs `kiri host-access` for whoever ran it. The release workflow
+runs it on five distributions, x86-64 and arm64 (`tests/linux-install.py`),
+before it uploads any Linux file.
 
 A `v*` tag builds Mac, Windows and Linux; each build puts its files on
 download.runkiri.com with its feeds staged, and the release moves every
@@ -40,7 +50,7 @@ the same packages in a Linux container.
 
 `build.sh` needs `dpkg-deb` and `rpmbuild` (`apt install rpm` on Debian;
 both are in WSL Ubuntu). Without the CLI directory it builds only
-`kiri-lite`. The binaries come from `cargo xtask linux` or
+`piri-lite`. The binaries come from `cargo xtask linux` or
 `scripts/windows-engine.sh` (static musl, so one package runs on every
 distro). What the packages do:
 
@@ -72,8 +82,8 @@ distro). What the packages do:
   the package depends on the window binary's glibc floor and recommends GTK 3
   and WebKitGTK 4.1), its launcher in the app menu and the icons. `kiri ui`
   starts it, or says which GTK and WebKitGTK packages to install when those
-  shared libraries are absent; where the window isn't packaged (kiri-lite, and
-  the arm64 packages, which zig cross-compiles), `kiri ui` says so. `linux-build.sh`
+  shared libraries are absent; where the window isn't packaged (piri-tui,
+  piri-lite, and the arm64 packages, which zig cross-compiles), `kiri ui` says so. `linux-build.sh`
   builds the window for its own machine's architecture when
   `libwebkit2gtk-4.1-dev` is there.
 - Upgrading the package restarts a running engine on the new version, as

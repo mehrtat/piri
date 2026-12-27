@@ -1,7 +1,10 @@
 # A release's files, built here from the tag and put on its GitHub release:
 # the Windows installer (Kiri-<v>-x86_64.msi and its update feed) and the
-# eight Linux packages with SHA256SUMS-linux. The version line in Cargo.toml
-# is set from the tag, as RELEASES.md describes; nothing else changes.
+# twelve Linux packages with SHA256SUMS-linux and install.sh. The version line
+# in Cargo.toml is set from the tag, as RELEASES.md describes; nothing else
+# changes. The release is there at once, and becomes the latest one when it has
+# every file: until then releases/latest, which the update feeds and
+# install.sh's address go through, is the one before.
 # A release/* or hotfix/* branch is built the same way, as a check before
 # its finish, and its files stay workflow artifacts. The Mac's app needs
 # Apple's signing and is not built here.
@@ -45,7 +48,7 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 && exit 0
           notes=docs/releases/$v.md
           [ -f "$notes" ] || notes=/dev/null
-          gh release create "$TAG" --title "Piri $v" --notes-file "$notes" --verify-tag
+          gh release create "$TAG" --title "Piri $v" --notes-file "$notes" --verify-tag --latest=false
 
   engine:
     name: Linux half of the Windows bundle (x86-64)
@@ -169,6 +172,50 @@ jobs:
           name: linux-packages
           path: target/packages/
           if-no-files-found: error
-      - name: Upload to the release
-        if: ${{ env.PUBLISH == 'true' }}
-        run: gh release upload "$TAG" target/packages/*.deb target/packages/*.rpm target/packages/SHA256SUMS-linux target/packages/latest.json --clobber
+
+  linux-install:
+    name: Linux install (${{ matrix.arch }})
+    needs: linux
+    if: ${{ always() && needs.linux.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: target/packages
+      - name: install.sh with these packages, on five distributions
+        run: python3 tests/linux-install.py target/packages
+
+  linux-upload:
+    name: Linux packages on the release
+    needs: linux-install
+    if: ${{ always() && needs.linux-install.result == 'success' && (startsWith(github.ref, 'refs/tags/') || inputs.publish == true) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: packages
+      - run: gh release upload "$TAG" packages/* --clobber -R "$GITHUB_REPOSITORY"
+
+  latest:
+    name: The latest release
+    needs: [msi, linux-upload]
+    if: ${{ always() && needs.msi.result == 'success' && needs.linux-upload.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mark it, unless a newer version is out
+        run: |
+          newest=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName -q '.[].tagName' | sort -V | tail -n 1)
+          echo "newest: $newest"
+          [ "$newest" != "$TAG" ] || gh release edit "$TAG" --latest -R "$GITHUB_REPOSITORY"

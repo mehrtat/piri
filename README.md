@@ -153,14 +153,42 @@ Take the newest release; `<version>` below is its number (for example `0.4.9`).
    docker --context kiri run --rm alpine echo hello
    ```
 
+### A Linux server, without a window
+
+As root, or as a user who has `sudo`:
+
+```sh
+curl -fsSL https://github.com/mehrtat/piri/releases/latest/download/install.sh | sh
+piri tui
+```
+
+This installs the `piri-tui` package of the newest release: the engine,
+`docker` with Compose and buildx, and
+[`piri tui`](#manage-a-server-in-the-terminal) to manage them in the terminal.
+No window comes with it, and nothing that needs a desktop. It is for systems
+with systemd that take `.deb` or `.rpm` packages, on x86-64 and arm64; every
+release is tried on Debian 12, Ubuntu 24.04, Fedora 43, AlmaLinux 9 and
+openSUSE Leap 15.6 before it goes out.
+
+The script checks the package's SHA-256, starts the engine now and at every
+boot, and puts whoever ran it in the `kiri` group. Members of that group can
+run containers as root, as with the `docker` group.
+
+- **Update:** run the same line again. While the engine runs it asks first,
+  because an update stops the containers (those with a restart policy start
+  again). In a script, end the line with `| sh -s -- --yes`.
+- **One release in particular:** end it with `| sh -s -- --version 0.7.0`.
+- **Remove:** `sudo apt remove piri-tui`, or `sudo rpm -e piri-tui`. Images,
+  containers and volumes stay on the disk.
+
 ### Ubuntu, Debian and other `.deb` systems
 
-1. Download `kiri_<version>_amd64.deb` (`arm64` on Arm). The `kiri-lite`
-   package is the engine only, without the docker CLI and without the window;
-   most people want `kiri`.
+1. Download `piri_<version>_amd64.deb` (`arm64` on Arm). `piri-tui` is the
+   same without the window, and `piri-lite` is the engine only, without the
+   docker CLI; on a desktop, most people want `piri`.
 2. Install it with apt, so its dependencies come too:
    ```sh
-   sudo apt install ./kiri_<version>_amd64.deb
+   sudo apt install ./piri_<version>_amd64.deb
    ```
 3. Give your user access to Piri and start the engine:
    ```sh
@@ -175,11 +203,11 @@ Take the newest release; `<version>` below is its number (for example `0.4.9`).
 
 ### Fedora, RHEL and other `.rpm` systems
 
-Same as above. Download `kiri-<version>-1.x86_64.rpm` (`aarch64` on Arm),
+Same as above. Download `piri-<version>-1.x86_64.rpm` (`aarch64` on Arm),
 then install it with:
 
 ```sh
-sudo dnf install ./kiri-<version>-1.x86_64.rpm
+sudo dnf install ./piri-<version>-1.x86_64.rpm
 ```
 
 Then do steps 3 to 5 of the `.deb` steps.
@@ -235,9 +263,9 @@ On Linux, `piri tui` manages Piri without a window, made for a server you reach 
 ssh -t user@server piri tui
 ```
 
-It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu. Whatever cannot be taken back asks first: removing, closing a public link, cancelling a pull. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits after a yes. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
+It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu. It asks before it removes, prunes or resets something, shares a port, closes a public link, or cancels a pull or an Apply. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits after a yes. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
 
-It is in the `piri` and `piri-lite` packages. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
+It is in every Linux package; [one line](#a-linux-server-without-a-window) installs it on a server, without the window. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
 
 ### Check that it works
 
@@ -255,7 +283,9 @@ removed) that you can attach to an issue.
 - Windows: run the newer `.msi` over the old one. Your containers, images
   and volumes stay.
 - Linux: install the newer package the same way (`apt install ./…deb` or
-  `dnf install ./…rpm`). The engine restarts on the new version.
+  `dnf install ./…rpm`), or run [the server's line](#a-linux-server-without-a-window):
+  it updates whichever of the packages is installed. The engine restarts on
+  the new version.
 
 ### Taking in upstream's changes
 
@@ -272,7 +302,8 @@ systemctl --user daemon-reload && systemctl --user enable --now upstream-sync.ti
   deletes Piri's Linux from WSL, and with it every image, container and
   volume in Piri. Save what you need first (`docker save`, or copy the
   volumes out).
-- Linux: `sudo apt remove kiri` or `sudo dnf remove kiri`.
+- Linux: `sudo apt remove piri` or `sudo dnf remove piri` (or `piri-tui`,
+  `piri-lite`: the one you installed).
 
 ---
 
