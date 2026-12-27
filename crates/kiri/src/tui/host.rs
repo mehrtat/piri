@@ -85,14 +85,33 @@ pub fn pick_folder(_title: &str, done: impl FnOnce(Option<PathBuf>) + Send + 'st
     done(None);
 }
 
+/// The path typed for the next "Open a compose file": the terminal's stand-in
+/// for the window's file dialog.
+static PICKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn picking(path: PathBuf) {
+    *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
 pub fn pick_compose_file(_title: &str, _filters: &[String; 2], done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
-    done(None);
+    done(PICKED.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
 
 #[cfg(test)]
 mod tests {
-    use super::event_of;
+    use super::{event_of, pick_compose_file, picking};
     use serde_json::json;
+
+    #[test]
+    fn a_typed_path_answers_the_next_file_dialog_once() {
+        picking("/srv/shop/compose.yaml".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let tx = tx.clone();
+            pick_compose_file("", &[String::new(), String::new()], move |p| tx.send(p).unwrap());
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Some("/srv/shop/compose.yaml".into()), None]);
+    }
 
     #[test]
     fn the_pages_scripts_become_events() {

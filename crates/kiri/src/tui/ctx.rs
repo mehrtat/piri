@@ -27,7 +27,6 @@ pub enum Output {
 pub enum External {
     /// A shell in a running container, over the engine's exec API.
     Shell { id: String, name: String },
-    #[allow(dead_code)] // for the screens still to be written
     /// `$EDITOR` on `text`; the result comes to `Screen::on_edited`.
     Edit { screen: &'static str, tag: String, text: String, suffix: &'static str },
     /// A program the person watches and answers, such as `sudo`.
@@ -128,7 +127,6 @@ impl Ctx {
         self.output.push(Output::External(External::Shell { id: id.into(), name: name.into() }));
     }
 
-    #[allow(dead_code)] // for the screens still to be written
     pub fn edit(&mut self, tag: impl Into<String>, text: impl Into<String>, suffix: &'static str) {
         self.output.push(Output::External(External::Edit { screen: "", tag: tag.into(), text: text.into(), suffix }));
     }

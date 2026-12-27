@@ -547,7 +547,6 @@ impl Cell {
     pub fn new(text: impl Into<String>) -> Cell {
         Cell { text: text.into(), tone: Tone::Normal, number: None }
     }
-    #[allow(dead_code)] // for the screens still to be written
     /// Anyone's text (a name from the engine), cleaned.
     pub fn clean(text: &str) -> Cell {
         Cell::new(text::clean(text))
