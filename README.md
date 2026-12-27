@@ -181,6 +181,34 @@ run containers as root, as with the `docker` group.
 - **Remove:** `sudo apt remove piri-tui`, or `sudo rpm -e piri-tui`. Images,
   containers and volumes stay on the disk.
 
+#### In WSL 2 on Windows
+
+The same line works inside a WSL 2 distribution, such as Ubuntu 24.04. Three
+things are different there:
+
+- **It needs systemd.** New Ubuntu distributions have it on. Otherwise put this
+  in the distribution's `/etc/wsl.conf`, then run `wsl --shutdown` in Windows:
+  ```ini
+  [boot]
+  systemd=true
+  ```
+- **WSL stops an idle distribution**, about 15 seconds after its last terminal
+  closes, and your containers stop with it. To keep it running, put this in
+  `%USERPROFILE%\.wslconfig` on Windows, then run `wsl --shutdown`. It covers
+  every distribution, and they keep their memory until you shut WSL down:
+  ```ini
+  [general]
+  instanceIdleTimeout=-1
+
+  [wsl2]
+  vmIdleTimeout=-1
+  ```
+- **Run one Piri engine at a time.** All WSL 2 distributions share one network,
+  so this engine and [Piri for Windows](#windows-10-or-11-x86-64) can't run
+  side by side. With Piri for Windows you don't need this one for `docker`:
+  turn on **Settings > Resources > WSL integration** for the distribution
+  instead. `piri tui` comes only with the line above.
+
 ### Ubuntu, Debian and other `.deb` systems
 
 1. Download `piri_<version>_amd64.deb` (`arm64` on Arm). `piri-tui` is the
@@ -265,7 +293,7 @@ ssh -t user@server piri tui
 
 It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu. It asks before it removes, prunes or resets something, shares a port, closes a public link, or cancels a pull or an Apply. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits after a yes. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
 
-It is in every Linux package; [one line](#a-linux-server-without-a-window) installs it on a server, without the window. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
+It is in every Linux package; [one line](#a-linux-server-without-a-window) installs it on a server or [in WSL 2](#in-wsl-2-on-windows), without the window. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
 
 ### Check that it works
 
