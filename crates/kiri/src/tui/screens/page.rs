@@ -99,6 +99,12 @@ pub fn body(area: Rect, buf: &mut Buffer, theme: &Theme, title: &str, focused: b
     if inside.width > 2 { Rect::new(inside.x + 1, inside.y, inside.width - 2, inside.height) } else { inside }
 }
 
+/// The rows `lines` take when wrapped to `width`.
+pub fn rows(lines: &[Line], width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    lines.iter().map(|l| l.width().div_ceil(width).max(1)).sum::<usize>().try_into().unwrap_or(u16::MAX)
+}
+
 /// The part of `area` below its first `rows` lines, and those lines.
 pub fn split(area: Rect, rows: u16) -> (Rect, Rect) {
     let rows = rows.min(area.height);
