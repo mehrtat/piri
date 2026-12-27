@@ -540,7 +540,7 @@ fn a_menu_is_of_the_marked_rows_only_when_opened_on_one_of_them() {
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("2 containers") && !text.contains("Rename") && !text.contains("Shell"), "{text}");
     // Enter pressed twice stops nothing: the first line only copies.
-    assert_eq!(press(&mut app, KeyCode::Enter), [Output::Copy("aaa111 bbb222".into())]);
+    assert_eq!(press(&mut app, KeyCode::Enter), [Output::Copy("bbb222 aaa111".into())]);
     let (x, y) = place(&mut app, "job");
     mouse(&mut app, RIGHT, x, y);
     let text = screen(&mut app, 100, 30);

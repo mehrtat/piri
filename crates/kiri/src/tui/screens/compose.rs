@@ -2017,15 +2017,14 @@ impl Screen for Compose {
             (!names.is_empty()).then(|| names.join(", "))
         };
         // `docker compose up` loses whoever reads its output, and an edit is
-        // kept nowhere but here.
-        let applying = list(self.applies.iter().filter(|(_, a)| a.running).map(|(name, _)| name.as_str()).collect());
+        // kept nowhere but here until an Apply writes it.
+        let applying: Vec<&str> = self.applies.iter().filter(|(_, a)| a.running).map(|(name, _)| name.as_str()).collect();
         let open = self.open.iter().filter(|o| o.draft.is_some()).map(|o| o.name.as_str());
-        let edited = list(self.drafts.keys().map(String::as_str).chain(open).collect());
-        let pulling = list(self.pulls.keys().map(String::as_str).collect());
+        let edited = self.drafts.keys().map(String::as_str).chain(open).filter(|n| !applying.contains(n)).collect();
         let said = [
-            applying.map(|n| format!("The Apply of {n} is not finished: it may stop half-way.")),
-            edited.map(|n| format!("The edit of {n} is not applied: it is lost.")),
-            pulling.map(|n| format!("The pull of {n} is not finished: it stops.")),
+            list(applying).map(|n| format!("The Apply of {n} is not finished: it may stop half-way.")),
+            list(edited).map(|n| format!("The edit of {n} is not applied: it is lost.")),
+            list(self.pulls.keys().map(String::as_str).collect()).map(|n| format!("The pull of {n} is not finished: it stops.")),
         ];
         let said: Vec<String> = said.into_iter().flatten().collect();
         (!said.is_empty()).then(|| said.join(" "))
