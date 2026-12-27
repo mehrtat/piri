@@ -51,10 +51,10 @@ SYSTEMS = {
     "opensuse/leap:15.6": ("zypper -nq install systemd shadow sudo curl", "tester", "curl -fsSL"),
 }
 # An image of its own, for x86-64 only; the PKGBUILD in that release's tree is
-# the one of the release before it.
+# the one of the release before it, 0.6.5.
 ARCH = "archlinux:base-devel"
 SYSTEMS[ARCH] = ("true", "tester", "curl -fsSL")
-PKGBUILD, PKGBUILD_MAKES = "https://raw.githubusercontent.com/mehrtat/piri/v0.7.0/contrib/linux/arch/PKGBUILD", "0.6.4"
+PKGBUILD, PKGBUILD_MAKES = "https://raw.githubusercontent.com/mehrtat/piri/v0.7.0/contrib/linux/arch/PKGBUILD", "0.6.5"
 DEB_ARCH = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
 
 
