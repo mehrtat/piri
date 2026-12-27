@@ -9,9 +9,15 @@ case "$1" in
     if [ -d /run/systemd/system ] && systemctl is-active -q NetworkManager.service; then
       nmcli general reload conf >/dev/null 2>&1 || true
     fi
-    echo "Piri is removed; its images, containers and volumes stay in /var/lib/kiri (apt purge piri deletes them)"
+    echo "Piri is removed; its images, containers and volumes stay in /var/lib/kiri (apt purge ${DPKG_MAINTSCRIPT_PACKAGE:-piri} deletes them)"
     ;;
   purge)
+    # A package that another one took the place of (kiri by piri, piri-lite by
+    # piri) is purged later, when all of this is the other one's.
+    if [ -e /usr/bin/kiri ]; then
+      echo "Images, containers and volumes stay: another Piri package uses them"
+      exit 0
+    fi
     # Anything still mounted under the data directory (a container's rootfs
     # or volume from an engine that was not stopped cleanly) is unmounted
     # first, deepest first, so rm does not reach through a mount into the
@@ -19,7 +25,8 @@ case "$1" in
     if command -v findmnt >/dev/null; then
       findmnt -lrno TARGET 2>/dev/null | grep -E "^/var/lib/kiri(/|$)" | tac | xargs -r -n1 umount 2>/dev/null || true
     fi
-    rm -rf --one-file-system /var/lib/kiri /var/lib/kiri-daemon /run/kiri
+    # A data directory that is a disk of its own is emptied, and stays.
+    rm -rf --one-file-system /var/lib/kiri /var/lib/kiri-daemon /run/kiri || true
     getent group kiri >/dev/null && groupdel kiri || true
     ;;
 esac

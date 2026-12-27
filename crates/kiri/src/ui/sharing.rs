@@ -396,6 +396,16 @@ pub fn close_all() {
     });
 }
 
+/// Closes the links this process opened and nothing else: `piri tui` ending on
+/// a server leaves other people's `piri share` there running.
+#[allow(dead_code)] // the windows close everything (close_all)
+pub fn close_own() {
+    let handles: Vec<share::Handle> = with_links(|m| m.values_mut().filter_map(|l| l.handle.take()).collect());
+    for h in handles {
+        share::spawn(move || h.stop());
+    }
+}
+
 /// Opens a link's public URL in the browser: only a URL the edge gave one of
 /// this app's tunnels, never one the page names.
 pub fn browse(id: u64) {

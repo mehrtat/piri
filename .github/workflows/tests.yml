@@ -183,6 +183,17 @@ jobs:
             target
           key: unit-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: unit-${{ runner.os }}-
+      # Without the window the engine's binary has the terminal UI, so the
+      # Compose view's tests run here too. They read Compose's error texts:
+      # the version Piri ships, not the runner's.
+      - name: The Compose Piri ships
+        run: |
+          read -r version sum < <(sed -n 's/^pub const LINUX_COMPOSE: .* = ("\([^"]*\)", "\([0-9a-f]\{64\}\)");$/\1 \2/p' crates/kiri/src/cli_pins.rs)
+          mkdir -p "$HOME/.docker/cli-plugins"
+          curl -fsSL --proto '=https' -o "$HOME/.docker/cli-plugins/docker-compose" "https://github.com/docker/compose/releases/download/$version/docker-compose-linux-x86_64"
+          echo "$sum  $HOME/.docker/cli-plugins/docker-compose" | sha256sum -c -
+          chmod +x "$HOME/.docker/cli-plugins/docker-compose"
+          docker compose version
       - name: Unit tests
         run: cargo test --workspace --exclude kiri-init --locked
       - name: kiri-init's unit tests, as root
@@ -435,6 +446,13 @@ jobs:
           ls -l "$RUNNER_TEMP/bin"
       - name: Start the engine as a Linux host runs it
         run: sh scripts/ci/linux-host-engine.sh "$RUNNER_TEMP/bin"
+      # The fork's own: `piri tui` in this static build, first against a fake
+      # engine, then over a real SSH login on this one.
+      - name: tests/tui
+        run: |
+          python3 tests/tui/smoke.py "$RUNNER_TEMP/bin/kiri"
+          sh tests/tui/ssh-login.sh
+          python3 tests/tui/live.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" kiri tui
       # As root, as on Kiri's Linux test machines, where every release is
       # checked this way.
       - name: tests/e2e.sh, strict

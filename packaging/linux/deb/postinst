@@ -88,6 +88,18 @@ stale_kiri() {
     fi
   done
 }
+# Up to 0.6.5 a package's postrm deletes all data on purge, also after another
+# Piri package took its place, and it stays behind for that.
+old_purge() {
+  for p in kiri kiri-lite piri piri-lite; do
+    # shellcheck disable=SC2016 # dpkg-query's own field
+    [ "$(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null)" = config-files ] || continue
+    script=$(dpkg-query --control-path "$p" postrm 2>/dev/null) && [ -n "$script" ] || continue
+    ! grep -q 'another Piri package uses them' "$script" || continue
+    echo "Warning: do not purge the old package $p: that would delete Piri's images, containers and volumes."
+    echo "  To clear it away without that:  sudo rm $script && sudo dpkg --purge $p"
+  done
+}
 case "$1" in
   triggered)
     [ -x /usr/libexec/kiri/docker ] && link_plugins
@@ -148,6 +160,7 @@ case "$1" in
       fi
     fi
     stale_kiri
+    old_purge
     if [ -x /usr/libexec/kiri/docker ]; then
       if docker_slot_free; then
         update-alternatives --install /usr/bin/docker docker /usr/libexec/kiri/docker 10 || true
