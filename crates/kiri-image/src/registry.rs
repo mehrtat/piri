@@ -5853,8 +5853,7 @@ mod tests {
         let client = Client::new();
         let refused = client.agent_in(&dirs, &url).unwrap().get(&url).call();
         assert!(refused.is_err(), "a private CA's certificate was trusted without its CA: {refused:?}");
-        std::fs::create_dir_all(dirs[0].join(&host)).unwrap();
-        std::fs::write(dirs[0].join(&host).join("ca.crt"), include_bytes!("../testdata/tls/ca.crt")).unwrap();
+        crate::tls::install(&dirs[0], &host, Some(include_bytes!("../testdata/tls/ca.crt")), None).unwrap();
         let resp = client.agent_in(&dirs, &url).unwrap().get(&url).call().unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         // Another host keeps the shared agent and the system's roots alone.

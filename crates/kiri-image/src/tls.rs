@@ -38,6 +38,12 @@ pub fn cert_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The directory name for `host`: itself, and on Windows without the colons,
+/// which no file name there may have (`reg.example5000`), as Docker names it.
+fn dir_name(host: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) { host.replace(':', "").into() } else { host.into() }
+}
+
 /// `host`'s certificate files (`host` as Docker names the directory:
 /// `registry.example.com`, `10.0.0.5:5000`) in each of `dirs`, in name
 /// order. Empty when it has none.
@@ -48,7 +54,7 @@ pub(crate) fn host_files(dirs: &[PathBuf], host: &str) -> Vec<HostFile> {
     }
     let mut files = Vec::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir.join(host)) else { continue };
+        let Ok(entries) = std::fs::read_dir(dir.join(&*dir_name(host))) else { continue };
         let mut found: Vec<HostFile> = entries
             .flatten()
             .map(|e| e.path())
@@ -154,7 +160,7 @@ pub fn install(dir: &Path, host: &str, ca: Option<&[u8]>, client: Option<(&[u8],
         }
         PrivateKey::from_pem(key).map_err(|e| format!("the client key file: {e}"))?;
     }
-    let target = dir.join(host);
+    let target = dir.join(&*dir_name(host));
     let denied = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!("{}: permission denied (run it with sudo)", target.display())
@@ -210,7 +216,7 @@ pub fn remove(dir: &Path, host: &str) -> Result<bool, String> {
     if !valid_host(host) {
         return Err(format!("not a registry host: {host:?}"));
     }
-    let target = dir.join(host);
+    let target = dir.join(&*dir_name(host));
     if !target.is_dir() {
         return Ok(false);
     }
@@ -422,7 +428,7 @@ mod tests {
         }
         let listed = hosts(std::slice::from_ref(&dir));
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].0, "reg.example:5000");
+        assert_eq!(listed[0].0, dir_name("reg.example:5000"));
         assert_eq!(listed[0].1.len(), 3);
         assert!(host_config(&host_files(std::slice::from_ref(&dir), "reg.example:5000")).unwrap().client_cert().is_some());
         assert_eq!(remove(&dir, "reg.example:5000"), Ok(true));
@@ -441,12 +447,13 @@ mod tests {
     #[test]
     fn a_hosts_files_are_its_certificates_and_keys_only() {
         let (a, b) = (temp("files-a"), temp("files-b"));
-        std::fs::create_dir_all(a.join("reg.example:5000")).unwrap();
-        std::fs::create_dir_all(b.join("reg.example:5000")).unwrap();
+        let (in_a, in_b) = (a.join(&*dir_name("reg.example:5000")), b.join(&*dir_name("reg.example:5000")));
+        std::fs::create_dir_all(&in_a).unwrap();
+        std::fs::create_dir_all(&in_b).unwrap();
         for f in ["ca.crt", "client.cert", "client.key", "notes.txt"] {
-            std::fs::write(a.join("reg.example:5000").join(f), "x").unwrap();
+            std::fs::write(in_a.join(f), "x").unwrap();
         }
-        std::fs::write(b.join("reg.example:5000/other.crt"), "x").unwrap();
+        std::fs::write(in_b.join("other.crt"), "x").unwrap();
         let names: Vec<String> =
             host_files(&[a.clone(), b.clone()], "reg.example:5000").iter().map(|(p, ..)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["ca.crt", "client.cert", "client.key", "other.crt"]);
