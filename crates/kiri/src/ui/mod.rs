@@ -2322,9 +2322,8 @@ fn feed_check_inner(manual: bool) {
         return;
     }
     recheck::checked();
-    // Linux's kiri comes from a .deb or .rpm, and Homebrew's formula lives in
-    // Cellar: the feed only says whether a newer one exists, so no self-update
-    // card is shown.
+    // Linux's kiri comes from a package, and Homebrew's formula lives in
+    // Cellar: the feed only says whether a newer one exists.
     #[cfg(target_os = "macos")]
     let package_managed = update::managed_by_homebrew_formula();
     #[cfg(not(target_os = "macos"))]
@@ -2332,7 +2331,15 @@ fn feed_check_inner(manual: bool) {
     if package_managed {
         match update::latest_with_role(update::UpdateClient::Ui) {
             Ok(r) => {
-                update_state("package", update::newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r.version.as_str()), None);
+                let newer = update::newer(&r.version, env!("CARGO_PKG_VERSION"));
+                update_state("package", newer.then_some(r.version.as_str()), None);
+                // A Linux package can be replaced from here (linux.rs,
+                // update::install_staged), so the card offers it.
+                #[cfg(target_os = "linux")]
+                if newer && update::packaged() {
+                    emit(serde_json::json!({"type": "update", "release": with_announce(r), "current": env!("CARGO_PKG_VERSION"), "manual": manual}).to_string());
+                    return;
+                }
                 announce_installed(Some(r));
             }
             Err(e) => {
@@ -2370,9 +2377,10 @@ fn with_announce(mut r: update::Release) -> update::Release {
     announce::prepare(&mut r);
     r
 }
-/// Linux's window offers no update, so nothing is announced before one.
+/// Linux's card shows no announcement: its pictures are not fetched here.
 #[cfg(not(target_os = "macos"))]
-fn with_announce(r: update::Release) -> update::Release {
+fn with_announce(mut r: update::Release) -> update::Release {
+    r.announce = None;
     r
 }
 
@@ -2438,8 +2446,11 @@ fn update_restart_with(emit_fn: fn(String)) {
     };
     match update::install_staged() {
         Ok(version) => {
-            // The new window restarts it too if this doesn't work out.
-            if let Err(e) = update::restart_engine(&version) {
+            // The new window restarts it too if this doesn't work out. On Linux
+            // the installer has restarted it already.
+            if !cfg!(target_os = "linux")
+                && let Err(e) = update::restart_engine(&version)
+            {
                 diag::error!("the engine did not restart on the update", version = version, error = e);
             }
             reopen_after_exit();
@@ -2449,7 +2460,15 @@ fn update_restart_with(emit_fn: fn(String)) {
     }
 }
 
+/// Opens the window of the new package as soon as this process has gone.
+#[cfg(target_os = "linux")]
+fn reopen_after_exit() {
+    let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/kiri ui";
+    let _ = std::process::Command::new("/bin/sh").args(["-c", script, "sh", &std::process::id().to_string()]).spawn();
+}
+
 /// Opens the app (by then the new one) as soon as this process has gone.
+#[cfg(not(target_os = "linux"))]
 fn reopen_after_exit() {
     let Ok(app) = update::app() else { return };
     let script = "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open \"$2\"";

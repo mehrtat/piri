@@ -5,15 +5,17 @@
 # files, a short list. Its job summary says, file by file, which jobs a
 # change starts and why.
 #
-#   the pull request changes         unit (Linux)  windows-build  mac-build
-#   code built on all three              yes           yes           yes
-#   Linux-only code, the agent           yes            -             -
-#   Windows-only code                     -            yes            -
-#   macOS-only code                       -             -            yes
+#   the pull request changes         unit (Linux)  windows-build
+#   code built on both                   yes           yes
+#   Linux-only code, the agent           yes            -
+#   Windows-only code                     -            yes
 #   the build (Cargo.toml, Cargo.lock),
-#   anything the script doesn't know     yes           yes           yes
+#   anything the script doesn't know     yes           yes
 #   words, Kiri's kernel, the suites,
-#   comments only                         -             -             -
+#   comments only, macOS-only code        -             -
+#
+# The fork ships nothing for macOS, so no job runs on a Mac: its code comes
+# from upstream, which tests it.
 #
 # Files Rust code includes (the window's page and its translations, which
 # the unit tests read) count for the code that includes them.
@@ -22,8 +24,6 @@
 #   the guest, since several need it).
 # - windows-build: the build and unit tests on Windows, so shared and Windows
 #   code is both compiled and run.
-# - mac-build: the build and the unit tests on a Mac, and what the runner
-#   offers for Kiri's VM (in its job summary).
 # - scripts: a change to the suites, scripts or regression targets is checked
 #   in under a minute: bash -n, shellcheck, py_compile, the regressions table,
 #   the pull request gates and the CI scripts' own tests.
@@ -80,7 +80,6 @@ jobs:
     outputs:
       linux: ${{ steps.scope.outputs.linux }}
       windows: ${{ steps.scope.outputs.windows }}
-      mac: ${{ steps.scope.outputs.mac }}
       scripts: ${{ steps.scope.outputs.scripts }}
       page: ${{ steps.scope.outputs.page }}
       suite: ${{ steps.scope.outputs.suite }}
@@ -132,7 +131,7 @@ jobs:
           fi
           if [ "$FORCED" = true ]; then
             echo "the run-tests label is on: every job runs" | tee -a "$GITHUB_STEP_SUMMARY"
-            printf 'linux=true\nwindows=true\nmac=true\nscripts=true\nsuite=true\nlinux_host=true\nkernel=%s\n' "$KERNEL" > "$RUNNER_TEMP/scope.txt"
+            printf 'linux=true\nwindows=true\nscripts=true\nsuite=true\nlinux_host=true\nkernel=%s\n' "$KERNEL" > "$RUNNER_TEMP/scope.txt"
           else
             if grep -qx 'suites_changed=true' "$RUNNER_TEMP/scope.txt"; then
               if [ "$SAME_REPO" = true ]; then
@@ -271,57 +270,6 @@ jobs:
         run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-win -p kiri
       - name: Unit tests on Windows (kiri-image)
         run: cargo test --locked --target x86_64-pc-windows-msvc -p kiri-image --lib
-
-  mac-build:
-    needs: scope
-    if: needs.scope.outputs.mac == 'true'
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # What the runner offers for Kiri's VM, to learn whether the suites
-      # could run here one day. Only looks; never fails the job.
-      - name: What this runner offers
-        continue-on-error: true
-        run: |
-          {
-            echo "### The macOS runner"
-            echo '```'
-            echo "kern.hv_support:       $(sysctl -n kern.hv_support 2>&1)"
-            echo "kern.hv_vmm_present:   $(sysctl -n kern.hv_vmm_present 2>&1)"
-            echo "cpu:                   $(sysctl -n machdep.cpu.brand_string 2>&1)"
-            echo "cores:                 $(sysctl -n hw.ncpu 2>&1) ($(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo '?') performance)"
-            echo "memory:                $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB"
-            sw_vers 2>&1
-            uname -m
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      # The window's Compose tests call the docker CLI and Compose, which a
-      # macOS runner doesn't have. The same versions Kiri.app bundles, each checked
-      # against its SHA-256 in crates/kiri/src/cli_pins.rs.
-      - name: The docker CLI and Compose Piri ships
-        run: |
-          pin() { sed -n "s/^pub const $1: (&str, &str) = (\"\([^\"]*\)\", \"\([0-9a-f]\{64\}\)\");$/\1 \2/p" crates/kiri/src/cli_pins.rs; }
-          read -r dv dsum <<< "$(pin DOCKER_CLI)"
-          read -r cv csum <<< "$(pin COMPOSE)"
-          [ -n "$dsum" ] && [ -n "$csum" ] || { echo "could not read the pins from cli_pins.rs"; exit 1; }
-          cd "$RUNNER_TEMP"
-          curl -fsSL --proto '=https' -o docker.tgz "https://download.docker.com/mac/static/stable/aarch64/docker-$dv.tgz"
-          curl -fsSL --proto '=https' -o compose "https://github.com/docker/compose/releases/download/$cv/docker-compose-darwin-aarch64"
-          echo "$dsum  docker.tgz" | shasum -a 256 -c
-          echo "$csum  compose" | shasum -a 256 -c
-          mkdir -p bin "$HOME/.docker/cli-plugins"
-          tar -xzf docker.tgz -C bin --strip-components 1 docker/docker
-          install -m 755 compose "$HOME/.docker/cli-plugins/docker-compose"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          bin/docker --version && bin/docker compose version
-      # kiri-init is the Linux agent: its tests are built and run in `unit`.
-      - name: Build and unit tests on a Mac
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "12.3"
-        run: cargo test --workspace --exclude kiri-init --locked
 
   scripts:
     needs: scope

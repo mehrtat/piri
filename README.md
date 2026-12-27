@@ -174,7 +174,7 @@ The script checks the package's SHA-256, starts the engine now and at every
 boot, and puts whoever ran it in the `kiri` group. Members of that group can
 run containers as root, as with the `docker` group.
 
-- **Update:** run the same line again. While the engine runs it asks first,
+- **Update:** `piri update` (from 0.7.1 on), or run the same line again. While the engine runs it asks first,
   because an update stops the containers (those with a restart policy start
   again). In a script, where a failed download must not pass for success:
   `curl -fsSLO https://github.com/mehrtat/piri/releases/latest/download/install.sh && sh install.sh --yes`
@@ -259,7 +259,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now kiri && sudo systemc
 ```
 
 Then join the `kiri` group (`sudo usermod -aG kiri $USER`, then log out and
-back in) and do step 5 of the `.deb` steps.
+back in) and do step 5 of the `.deb` steps. After that `piri update` keeps it
+up to date, with nothing to build; [the server's line](#a-linux-server-without-a-window)
+does it for 0.7.0 and older.
 
 ### Use Piri from coding agents (MCP)
 
@@ -315,10 +317,13 @@ removed) that you can attach to an issue.
 
 - Windows: run the newer `.msi` over the old one. Your containers, images
   and volumes stay.
-- Linux: install the newer package the same way (`apt install ./…deb` or
-  `dnf install ./…rpm`), or run [the server's line](#a-linux-server-without-a-window):
-  it updates whichever of the packages is installed. The engine restarts on
-  the new version.
+- Linux: `piri update`, the update card in the window, or `i` on the Updates
+  screen of `piri tui`. They update whichever of the packages is installed
+  (`.deb`, `.rpm` or Arch's `piri-bin`), check its SHA-256, and ask first: the
+  engine restarts, so containers stop, and those with a restart policy start
+  again. `piri update --check` only looks. Up to 0.7.0 Piri can't do this
+  itself: run [the server's line](#a-linux-server-without-a-window) once, which
+  does the same.
 
 ### Taking in upstream's changes
 
@@ -410,7 +415,7 @@ kiri import                         # copy images, volumes and containers from O
 | **State storage** | Container, network, volume and image metadata is stored in embedded `redb` databases, with automatic migration from the earlier JSON files **(unreleased)**. |
 | **Desktop application** | Views for containers, images, volumes, networks and builds, with live logs, a terminal and a file browser for each container. |
 | **Import** | `kiri import` copies images, volumes and containers from OrbStack (macOS) or Docker Desktop (macOS and Windows). |
-| **Updates** | On macOS and Windows, Piri downloads new releases and verifies them before installation. On Linux, it reports new versions and you install the package. |
+| **Updates** | On macOS and Windows, Piri downloads new releases and verifies them before installation. On Linux, `piri update` and the window's update card install the new package. |
 
 See [docs/features.md](docs/features.md) for options, limits and known issues.
 
@@ -467,7 +472,7 @@ Piri-specific commands:
 | `kiri storage [status \| reclaim]` | Show disk usage or return unused VM disk space to the host |
 | `kiri build-with [docker \| kiri]` | Select the engine whose BuildKit runs `docker build` |
 | `kiri builder use [forge \| buildkit]` | Select the builder for `kiri build`. The default is `forge`. Use `kiri build --builder forge\|buildkit` for one build |
-| `kiri update [--check]` | Install the latest release (macOS), or check for one with `--check` (all platforms) |
+| `kiri update [--check]` | Install the latest release (macOS and Linux), or check for one with `--check` (all platforms) |
 | `kiri doctor [--json]` | Check the installation and print a fix for each failed check |
 | `kiri diag logs \| report` | Show logs, or create a report file for a bug report |
 | `kiri bench [--runs N] [--network none\|bridge]` | Measure container start time (macOS) |

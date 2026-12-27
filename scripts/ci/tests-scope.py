@@ -7,7 +7,7 @@ prints, on stdout:
 
     linux=true|false              unit: the workspace's unit tests on Linux
     windows=true|false            windows-build: the build and unit tests on Windows
-    mac=true|false                mac-build: the build and unit tests on a Mac
+    mac=true|false                code built for macOS changed (the fork has no job for it)
     scripts=true|false            scripts: the suites', scripts' and regression gates' checks
     suites_changed=true|false     the suites changed (runs e2e-linux on same-repo PRs, or with run-tests)
     linux_host_changed=true|false daemon, agent or linux-host suite changed (runs linux-host on same-repo PRs, or with run-tests)
@@ -72,7 +72,7 @@ TARGET = {
 
 # The crates each job builds, as the workflow's commands build them:
 #   unit           cargo test --workspace --exclude kiri-init; cargo test -p kiri-init
-#   mac-build      cargo test --workspace --exclude kiri-init
+#   (no job)       macOS: cargo test --workspace --exclude kiri-init
 #   windows-build  cargo test --target x86_64-pc-windows-msvc -p kiri-win -p kiri
 # with the path dependencies each needs on that system. Change this with them.
 JOBS = {
@@ -1049,17 +1049,17 @@ def report(changes, notes, res):
 
 
 def summary(changes, notes, res):
-    job = {"linux": "unit", "windows": "windows-build", "mac": "mac-build"}
+    job = {"linux": "unit", "windows": "windows-build"}
     out = ["### Which jobs this pull request starts", ""]
     out.append(
-        " · ".join(f"{job[s]}: **{'yes' if res[s] else 'no'}**" for s in SYSTEMS)
+        " · ".join(f"{job[s]}: **{'yes' if res[s] else 'no'}**" for s in job)
         + f" · scripts: **{'yes' if res['scripts'] else 'no'}**"
         + f" · kernel-build: **{'yes' if res['kernel'] else 'no'}**"
     )
     out += ["", "| file | starts | why |", "|---|---|---|"]
     for c in changes:
         why = "<br>".join(r.replace("|", "\\|") for r in c.reasons)
-        out.append(f"| `{c.path}` ({c.status}) | {', '.join(job[s] for s in SYSTEMS if s in c.systems) or 'nothing'} | {why} |")
+        out.append(f"| `{c.path}` ({c.status}) | {', '.join(job[s] for s in job if s in c.systems) or 'nothing'} | {why} |")
     if notes:
         out.append("")
         out += [f"- {n}" for n in notes]
