@@ -1,0 +1,79 @@
+# A trial, for its own branch only: packaging/linux/install.sh in Ubuntu 24.04
+# on WSL 2, on GitHub's Windows machine, with the packages of a trial build.
+name: wsl-try
+
+on:
+  push:
+    branches: [feature/wsl-try]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  WSL_UTF8: "1"
+  RUN: "52069617752"
+
+jobs:
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: target/packages
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-musl
+          path: target/wsl
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - name: Ubuntu 24.04 in WSL 2
+        run: |
+          Copy-Item packaging/linux/install.sh target/packages/install.sh
+          wsl --version
+          wsl --install Ubuntu-24.04 --no-launch
+          wsl --list --verbose
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh about
+      - name: install.sh in it
+        run: wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh install
+
+      - name: After the last terminal has closed
+        if: ${{ !cancelled() }}
+        run: |
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh keep
+          "right after:"; wsl --list --running
+          foreach ($s in 10, 15, 25, 40) { Start-Sleep $s; "after $s more seconds:"; wsl --list --running }
+          "opened again:"; wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh state
+      - name: The same, with the idle limits off
+        if: ${{ !cancelled() }}
+        run: |
+          Set-Content "$env:USERPROFILE\.wslconfig" "[general]`ninstanceIdleTimeout=-1`n`n[wsl2]`nvmIdleTimeout=-1`n"
+          Get-Content "$env:USERPROFILE\.wslconfig"
+          wsl --shutdown
+          Start-Sleep 5
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh keep
+          foreach ($s in 30, 60, 60) { Start-Sleep $s; "after $s more seconds:"; wsl --list --running }
+          "opened again:"; wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh state
+
+      - name: Beside Piri for Windows
+        if: ${{ !cancelled() }}
+        run: |
+          wsl -d Ubuntu-24.04 -u root -e systemctl disable --now kiri
+          wsl --import kiri C:\piri-linux target\wsl\kiri-linux.tar.gz
+          Start-Process wsl.exe -ArgumentList '-d', 'kiri', '-u', 'root', '-e', 'sleep', '900' -WindowStyle Hidden
+          Start-Sleep 15
+          wsl -d kiri -u root -e tail -5 /var/log/kiri.log
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh beside
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-try.sh over
+      - name: The terminal UI in Piri for Windows' distribution
+        if: ${{ !cancelled() }}
+        run: wsl -d kiri -u root -e sh tests/wsl-try-tui.sh
