@@ -271,7 +271,10 @@ def main():
             tui.until("╭─ " + title)
             tui.pump(0.5)
             check(tui.process.poll() is None, f"{title} ended the program")
-        writes = sorted({(m, t) for m, t in engine.requests if m != "GET"})
+        # Builds lists with `docker buildx`, whose probe of /grpc the engine
+        # answers without waking a builder.
+        probes = {("HEAD", "/_ping"), ("POST", "/grpc")}
+        writes = sorted({(m, t) for m, t in engine.requests if m != "GET"} - probes)
         check(not writes, f"opening a screen changed something: {writes}")
         tui.keys("q")
         tui.finish()
