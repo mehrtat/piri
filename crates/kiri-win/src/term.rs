@@ -712,7 +712,8 @@ mod tests {
         // and what is typed before it shows waits in the console's input.
         output_until(&rx, "w1", "Microsoft Corporation");
         typed("set /a 40+2 & echo. & echo DONE\r");
-        let (out, _) = output_until(&rx, "w1", "DONE");
+        // The sum, not DONE: the console echoes what is typed before cmd runs it.
+        let (out, _) = output_until(&rx, "w1", "42");
         assert!(out.contains("42"), "{out}");
         typed("exit 7\r");
         let (_, exit) = output_until(&rx, "w1", "\u{0}never");
@@ -774,7 +775,7 @@ mod tests {
         // Now release stale open#1 and verify open#2 still answers on w3.
         release_a.send(()).unwrap();
         handle("input", "w3", &Value::String(termwire::b64(b"set /a 19+23 & echo KEPT_W3\r")), record);
-        let (out, _) = output_until(&rx, "w3", "KEPT_W3");
+        let (out, _) = output_until(&rx, "w3", "42");
         assert!(out.contains("42"), "{out}");
         handle("close", "w3", &serde_json::json!({}), record);
 
