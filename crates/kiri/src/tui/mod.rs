@@ -13,6 +13,7 @@ pub(crate) mod host;
 mod parity;
 mod screens;
 mod shell;
+mod stream;
 mod text;
 mod theme;
 mod tty;
@@ -239,6 +240,9 @@ impl Runtime {
                     Output::Send(command) => self.backend.send(&command),
                     Output::Api { method, path, body, tag } => api(method, path, body, tag),
                     Output::Stats(ids) => stats(ids, &self.stats_busy),
+                    Output::Stream { path, registry, tag } => stream::start(path, registry, tag),
+                    Output::StreamStop(tag) => stream::stop(&tag),
+                    Output::Save { path, file, tag } => stream::save(path, file, tag),
                     Output::Copy(text) => {
                         if text.len() <= COPY_MAX {
                             let mut out = self.tty.writer()?;
