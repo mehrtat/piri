@@ -88,7 +88,7 @@ class Screen:
 
 
 class Tui:
-    def __init__(self, binary, env, rows=30, cols=120):
+    def __init__(self, binary, env, rows=30, cols=120, argv=None):
         self.master, self.slave = pty.openpty()
         self.screen = Screen(rows, cols)
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -101,7 +101,7 @@ class Tui:
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         self.process = subprocess.Popen(
-            [binary, "tui"], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, preexec_fn=controlling_terminal
+            argv or [binary, "tui"], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env, preexec_fn=controlling_terminal
         )
 
     def _size(self, rows, cols):

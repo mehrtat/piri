@@ -435,6 +435,13 @@ jobs:
           ls -l "$RUNNER_TEMP/bin"
       - name: Start the engine as a Linux host runs it
         run: sh scripts/ci/linux-host-engine.sh "$RUNNER_TEMP/bin"
+      # The fork's own: `piri tui` in this static build, first against a fake
+      # engine, then over a real SSH login on this one.
+      - name: tests/tui
+        run: |
+          python3 tests/tui/smoke.py "$RUNNER_TEMP/bin/kiri"
+          sh tests/tui/ssh-login.sh
+          python3 tests/tui/live.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" kiri tui
       # As root, as on Kiri's Linux test machines, where every release is
       # checked this way.
       - name: tests/e2e.sh, strict
