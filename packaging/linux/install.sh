@@ -48,10 +48,10 @@ ask() {
 }
 
 # The package manager that installed itself is the system's; another one may be
-# here as a mere tool.
+# here as a mere tool. (rpm by its file: openSUSE has a package rpm-ndb too.)
 package_format() {
   if dpkg-query -W dpkg; then format=deb
-  elif rpm -q rpm; then format=rpm
+  elif rpm -qf /usr/bin/rpm; then format=rpm
   elif pacman -Qq pacman; then format=arch
   else format=none
   fi >/dev/null 2>&1

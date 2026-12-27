@@ -44,7 +44,7 @@ test_package() { # name full(0|1)
   check "deb maintainer scripts" "rm -rf '$tmp/deb-ctl' && dpkg-deb -e '$deb' '$tmp/deb-ctl' && test -x '$tmp/deb-ctl/postinst' -a -x '$tmp/deb-ctl/prerm' -a -x '$tmp/deb-ctl/postrm'"
   rpm -qpi "$rpm" 2>/dev/null | grep -E '^(Name|Version|Release|Architecture|License|Size|Summary)' | sed 's/^/     /'
   check "rpm lists kiri, kiri-init, kiri-forge, kfg, unit, licences" "rpm -qpl '$rpm' | grep -q '^/usr/bin/kiri$' && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-init && rpm -qpl '$rpm' | grep -q /usr/bin/kiri-forge && rpm -qpl '$rpm' | grep -q /usr/bin/kfg && rpm -qpl '$rpm' | grep -q /usr/lib/systemd/system/kiri.service && rpm -qpl '$rpm' | grep -q LICENSE && rpm -qpl '$rpm' | grep -q NOTICE"
-  check "rpm needs nothing beyond rpmlib, shadow-utils, /bin/sh, update-alternatives" "! rpm -qp --requires '$rpm' | grep -v -E '^(rpmlib|shadow-utils|/bin/sh|/usr/sbin/update-alternatives|rtld)'"
+  check "rpm needs nothing beyond rpmlib, shadow-utils, /bin/sh, update-alternatives" "! rpm -qp --requires '$rpm' | grep -v -E '^(rpmlib|\(shadow-utils or shadow\)|/bin/sh|/usr/sbin/update-alternatives|rtld)'"
   if [ "$full" = 1 ] && rpm -qpl "$rpm" | grep -q '^/usr/lib/kiri/kiri-window$'; then
     check "rpm recommends GTK and WebKitGTK without hard-requiring them" "! rpm -qp --requires '$rpm' | grep -E -q 'gtk|webkit2gtk' && rpm -qp --recommends '$rpm' | grep -qx 'gtk3' && rpm -qp --recommends '$rpm' | grep -qx 'webkit2gtk4.1'"
   fi

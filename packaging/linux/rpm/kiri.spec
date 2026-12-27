@@ -72,7 +72,8 @@ AutoReq:        no
 # container-selinux provides container_t and container_file_t.
 Suggests:       apparmor-parser
 Recommends:     container-selinux
-Requires(pre):  shadow-utils
+# groupadd's package: openSUSE calls it shadow.
+Requires(pre):  (shadow-utils or shadow)
 %if 0%{?with_cli}
 Requires(post): %{_sbindir}/update-alternatives
 Requires(preun): %{_sbindir}/update-alternatives
