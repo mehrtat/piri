@@ -3,7 +3,7 @@
 #
 # Never touches develop directly. Each run:
 #   1. an open sync PR (label upstream-sync) is merged once every check on it has passed
-#      (a mac-build that never got a runner is retried; anything else red leaves the PR for a person);
+#      (anything red leaves the PR for a person);
 #   2. otherwise, if upstream has commits the fork lacks, they are merged into a new
 #      feature/sync-upstream-<date> branch made from the fork's develop, pushed, and a PR is opened,
 #      so the fork's own CI judges the result;
@@ -41,12 +41,6 @@ if [ -n "$pr" ]; then
   fi
   if printf '%s\n' "$verdicts" | grep -q -P '\tfail$'; then
     failed=$(printf '%s\n' "$verdicts" | awk -F'\t' '$2=="fail"{print $1}' | tr '\n' ' ')
-    if [ "$failed" = "mac-build " ] && [ ! -e "$repo/.git/sync-rerun-$pr" ]; then
-      # A Mac runner that was never given: ask for it once more.
-      run touch "$repo/.git/sync-rerun-$pr"
-      run gh run rerun "$(gh pr checks "$pr" -R "$slug" --json link,name --jq '.[]|select(.name=="mac-build").link' | grep -o 'runs/[0-9]*' | cut -d/ -f2)" -R "$slug" --failed || true
-      say "PR #$pr: mac-build run again"; exit 0
-    fi
     say "PR #$pr: needs a person, red checks: $failed"; exit 0
   fi
   say "PR #$pr: all checks passed, merging"
