@@ -238,7 +238,7 @@ def rename(m, new):
     m.ok("piri can be purged then", "dpkg --purge piri", 0, "another Piri package uses them", user="root")
     m.ok("the engine starts again", f"kiri host-access {m.who}", user="root")
     m.ok("and the volume is still there", "docker volume ls -q", 0, "kept\n")
-    m.ok("purging the last one deletes the data", "dpkg --purge piri-tui && ! ls -d /var/lib/kiri-daemon", user="root")
+    m.ok("purging the last one deletes the data", "dpkg --purge piri-tui && ! ls -d /var/lib/kiri-daemon && ! ls -A /var/lib/kiri | grep .", user="root")
 
 
 def on(m, test, url, new):
@@ -260,8 +260,8 @@ def one(system, url, new):
     m.build()
     on(m, fresh, url, new)
     on(Machine(system, "update"), update, url, new)
-    # openSUSE could not install that kiri.
-    if not older(new) and "leap" not in system:
+    # The others have no WebKitGTK 4.1 or no shadow-utils, which that kiri's rpm asked for.
+    if not older(new) and system in ("debian:12", "ubuntu:24.04", "fedora:43"):
         on(Machine(system, "rename"), rename, url, new)
 
 
