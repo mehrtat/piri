@@ -27,6 +27,11 @@ pub enum Output {
     /// Writes what the engine answers to a GET into a new file, never over one
     /// that is there; the answer is `{"type":"tui-saved","tag":…,"file":…,"error":…}`.
     Save { path: String, file: String, tag: String },
+    /// A program run off the screen for what it prints, for what neither the
+    /// backend nor the engine's API answers (`piri doctor --json`). The answer
+    /// comes back as the event `{"type":"tui-cmd","tag":…,"ok":…,"code":…,
+    /// "out":…,"err":…}`.
+    Capture { argv: Vec<String>, tag: String },
     Copy(String),
     External(External),
     Quit,
@@ -113,6 +118,10 @@ impl Ctx {
 
     pub fn save(&mut self, path: impl Into<String>, file: impl Into<String>, tag: impl Into<String>) {
         self.output.push(Output::Save { path: path.into(), file: file.into(), tag: tag.into() });
+    }
+
+    pub fn capture(&mut self, argv: Vec<String>, tag: impl Into<String>) {
+        self.output.push(Output::Capture { argv, tag: tag.into() });
     }
 
     pub fn stats(&mut self, ids: Vec<String>) {

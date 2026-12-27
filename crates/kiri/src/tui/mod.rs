@@ -174,6 +174,58 @@ fn api(method: &'static str, path: String, body: Option<Value>, tag: String) {
     });
 }
 
+/// The most kept of what a captured program prints, and the longest it may run.
+const CAPTURE_MAX: usize = 256 << 10;
+const CAPTURE_WAIT: Duration = Duration::from_secs(120);
+
+fn capture(argv: Vec<String>, tag: String) {
+    let _ = std::thread::Builder::new().name("kiri-tui-cmd".into()).spawn(move || post(captured(&argv, &tag, CAPTURE_WAIT)));
+}
+
+/// Runs `argv` with no input and gives what it printed as a "tui-cmd" event.
+fn captured(argv: &[String], tag: &str, wait: Duration) -> Value {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let failed = |why: String| json!({"type": "tui-cmd", "tag": tag, "ok": false, "code": null, "out": "", "err": why});
+    let Some((program, args)) = argv.split_first() else { return failed("nothing to run".to_owned()) };
+    let mut child = match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return failed(format!("could not run {program}: {e}")),
+    };
+    // Both pipes are emptied as they fill, so a chatty program never stalls.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut buf = [0u8; 8192];
+                while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                    let room = CAPTURE_MAX.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+        rx
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let until = Instant::now() + wait;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return failed(format!("{program} did not finish in {} seconds", wait.as_secs()));
+            }
+        }
+    };
+    let text = |rx: std::sync::mpsc::Receiver<String>| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    json!({"type": "tui-cmd", "tag": tag, "ok": status.success(), "code": status.code(), "out": text(out), "err": text(err)})
+}
+
 fn stats(ids: Vec<String>, busy: &Arc<AtomicBool>) {
     // A slow engine gets no second round on top of the first.
     if busy.swap(true, Ordering::SeqCst) {
@@ -243,6 +295,7 @@ impl Runtime {
                     Output::Stream { path, registry, tag } => stream::start(path, registry, tag),
                     Output::StreamStop(tag) => stream::stop(&tag),
                     Output::Save { path, file, tag } => stream::save(path, file, tag),
+                    Output::Capture { argv, tag } => capture(argv, tag),
                     Output::Copy(text) => {
                         if text.len() <= COPY_MAX {
                             let mut out = self.tty.writer()?;
@@ -384,6 +437,17 @@ pub fn run(args: &[String]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_captured_program_gives_its_output_and_code() {
+        let argv = |script: &str| ["/bin/sh", "-c", script].map(str::to_owned).to_vec();
+        let e = captured(&argv("echo hi; echo no >&2; exit 3"), "t", Duration::from_secs(10));
+        assert_eq!((e["type"].as_str(), e["tag"].as_str()), (Some("tui-cmd"), Some("t")));
+        assert_eq!((e["ok"].as_bool(), e["code"].as_i64(), e["out"].as_str(), e["err"].as_str()), (Some(false), Some(3), Some("hi\n"), Some("no\n")));
+        let slow = captured(&argv("exec sleep 30"), "t", Duration::from_millis(200));
+        assert!(slow["err"].as_str().unwrap().contains("did not finish"), "{slow}");
+        assert!(captured(&[], "t", Duration::from_secs(1))["ok"] == false);
+    }
 
     #[test]
     fn the_options_are_checked() {
