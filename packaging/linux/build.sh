@@ -7,16 +7,18 @@
 #     outdir   gets the packages
 #     arch     x86_64 (default) or aarch64
 #     cli-dir  docker, docker-compose, docker-buildx from fetch-cli.sh; with it
-#              the full `piri` package is built too, else only `piri-lite`
+#              `piri` and `piri-tui` are built too, else only `piri-lite`
 #     window   kiri built with --features window for this arch (glibc, GTK 3,
-#              WebKitGTK 4.1); with it the full package gets the window as
+#              WebKitGTK 4.1); with it `piri` gets the window as
 #              /usr/lib/kiri/kiri-window, its launcher and icons, and recommends
 #              GTK and WebKitGTK. Without it, `kiri ui` says there's none.
 # Packages:
-#   piri-lite  the engine: kiri, kiri-init, the systemd unit        (~2 MB)
-#   piri       the same plus the docker CLI, Compose and buildx      (~60 MB)
-#              and the window when one is given
-# Both replace the packages named kiri and kiri-lite (the names before the rebrand).
+#   piri-lite  the engine: kiri, kiri-init, the systemd unit        (~14 MB)
+#   piri-tui   the same plus the docker CLI, Compose and buildx      (~55 MB)
+#              For a server, managed with `piri tui`: what install.sh installs
+#   piri       the same as piri-tui, and the window when one is given (~70 MB)
+# Each replaces the others, and the packages named kiri and kiri-lite (the names
+# before the rebrand).
 # Needs dpkg-deb (any Debian/Ubuntu, also in WSL) and rpmbuild (apt install rpm).
 # Either tool missing: those packages are skipped with a note.
 set -euo pipefail
@@ -46,7 +48,7 @@ if [ -n "$clidir" ]; then
   done
 fi
 if [ -n "$window" ]; then
-  [ -n "$clidir" ] || { echo "the window goes in the full kiri package: give a cli-dir too" >&2; exit 1; }
+  [ -n "$clidir" ] || { echo "the window goes in the piri package: give a cli-dir too" >&2; exit 1; }
   [ -x "$window" ] || { echo "no $window" >&2; exit 1; }
   window=$(cd "$(dirname "$window")" && pwd)/$(basename "$window")
 fi
@@ -66,7 +68,7 @@ outdir=$(cd "$outdir" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# The files both packages share, into a staging root.
+# The files all packages share, into a staging root.
 stage_engine() { # root unitdir
   mkdir -p "$1/usr/bin" "$1/$2"
   install -m 755 "$bindir/kiri" "$bindir/kiri-init" "$1/usr/bin/"
@@ -116,8 +118,9 @@ stage_window() { # root
 }
 
 # ---- .deb (plain dpkg-deb: no debhelper, no build dependencies) ----
-build_deb() { # name full(0|1)
-  local name=$1 full=$2 pkg=$work/deb-$1 other
+build_deb() { # name full(0|1: with the docker CLI)
+  local name=$1 full=$2 pkg=$work/deb-$1 others old=kiri window=$window
+  [ "$name" = piri ] || window=
   rm -rf "$pkg"
   stage_engine "$pkg" lib/systemd/system
   [ "$full" = 1 ] && stage_cli "$pkg"
@@ -145,7 +148,11 @@ License: Apache-2.0
 EOF
   fi
   local size; size=$(du -sk "$pkg/usr" | cut -f1)
-  if [ "$full" = 1 ]; then other=piri-lite old=kiri; else other=piri old=kiri-lite; fi
+  case $name in
+    piri) others="piri-tui, piri-lite" ;;
+    piri-tui) others="piri, piri-lite" ;;
+    piri-lite) others="piri, piri-tui" old=kiri-lite ;;
+  esac
   cat > "$pkg/DEBIAN/control" <<EOF
 Package: $name
 Version: $version
@@ -156,8 +163,8 @@ Installed-Size: $size
 Maintainer: Piri <kiri@canestack.com>
 Homepage: https://runkiri.com
 Provides: $old
-Conflicts: $other, kiri-lite, kiri
-Replaces: $other, kiri-lite, kiri
+Conflicts: $others, kiri-lite, kiri
+Replaces: $others, kiri-lite, kiri
 $([ "$full" = 1 ] || echo "Suggests: docker-cli | docker.io")
 $([ "$full" = 1 ] && [ -n "$window" ] && echo "Depends: libc6 (>= $(glibc_floor "$window" || ldd --version | sed -n '1s/.* //p'))")
 $(# apparmor: apparmor_parser, with which the engine loads its container
@@ -165,7 +172,7 @@ $(# apparmor: apparmor_parser, with which the engine loads its container
   # GTK 3 and WebKitGTK 4.1 sit in Recommends so desktop apt installs them by
   # default while headless servers can pass --no-install-recommends.
   r=apparmor; [ "$full" = 1 ] && [ -n "$window" ] && r="$r, libgtk-3-0t64 | libgtk-3-0, libwebkit2gtk-4.1-0, pkexec | policykit-1"; echo "Recommends: $r")
-Description: Tiny, fast container runtime (Docker API)$([ "$full" = 1 ] || echo ", engine only")
+Description: Tiny, fast container runtime (Docker API)$([ "$full" = 1 ] || echo ", engine only")$([ "$name" = piri-tui ] && echo ", for the terminal")
  Piri runs containers on this machine's kernel and speaks the Docker API on
  /run/kiri/docker.sock for users in the kiri group. No VM, no daemon other
  than kiri itself. Members of the kiri group can run containers as root on
@@ -174,7 +181,8 @@ $(if [ "$full" = 1 ]; then echo " .
  This package brings the docker CLI, Compose and buildx with it, as
  Kiri.app does on the Mac: \`docker run\` works right after installing.
  A docker CLI from another package keeps precedence on PATH."; [ -n "$window" ] && echo " .
- Piri's window is in the app menu, or: kiri ui"; else echo " .
+ Piri's window is in the app menu, or: kiri ui"; [ "$name" = piri-tui ] && echo " .
+ It has no window: manage it in the terminal with  piri tui"; else echo " .
  Engine only: point any docker CLI at it with
   docker context create kiri --docker host=unix:///run/kiri/docker.sock"; fi)
 EOF
@@ -183,13 +191,15 @@ EOF
   # Re-check the plugin links when another package changes Docker's plugin folders.
   [ "$full" = 1 ] && printf 'interest-noawait /usr/lib/docker/cli-plugins\ninterest-noawait /usr/libexec/docker/cli-plugins\ninterest-noawait /usr/local/lib/docker/cli-plugins\ninterest-noawait /usr/local/libexec/docker/cli-plugins\n' > "$pkg/DEBIAN/triggers"
   local deb=$outdir/${name}_${version}_${deb_arch}.deb
-  dpkg-deb --build --root-owner-group "$pkg" "$deb" >/dev/null
+  # xz: Ubuntu's dpkg-deb packs zstd by default, which Debian 11's can't read.
+  dpkg-deb -Zxz --build --root-owner-group "$pkg" "$deb" >/dev/null
   echo "$deb"
 }
 
 # ---- .rpm ----
-build_rpm() { # name full(0|1)
-  local top=$work/rpm-$1
+build_rpm() { # name full(0|1: with the docker CLI)
+  local top=$work/rpm-$1 window=$window
+  [ "$1" = piri ] || window=
   mkdir -p "$top"/{SOURCES,BUILD,RPMS,SRPMS,SPECS}
   cp "$bindir/kiri" "$bindir/kiri-init" "$here/kiri.service" "$here/dev.kiri.host-access.policy" "$here/kiri-nm.conf" "$root/LICENSE" "$root/NOTICE" "$top/SOURCES/"
   local with=()
@@ -223,14 +233,14 @@ build_rpm() { # name full(0|1)
 
 if command -v dpkg-deb >/dev/null; then
   build_deb piri-lite 0
-  [ -n "$clidir" ] && build_deb piri 1
+  if [ -n "$clidir" ]; then build_deb piri-tui 1; build_deb piri 1; fi
 else
   echo "dpkg-deb not found: no .deb" >&2
 fi
 if command -v rpmbuild >/dev/null; then
   build_rpm piri-lite 0
-  [ -n "$clidir" ] && build_rpm piri 1
+  if [ -n "$clidir" ]; then build_rpm piri-tui 1; build_rpm piri 1; fi
 else
   echo "rpmbuild not found: no .rpm (apt install rpm)" >&2
 fi
-[ -n "$clidir" ] || echo "(no cli-dir given: only piri-lite; run fetch-cli.sh and pass its directory for the full piri package)" >&2
+[ -n "$clidir" ] || echo "(no cli-dir given: only piri-lite; run fetch-cli.sh and pass its directory for piri and piri-tui)" >&2

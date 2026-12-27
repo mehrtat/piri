@@ -1,5 +1,5 @@
-# Piri on a Linux host as an RPM: `piri` (engine + docker CLI, Compose,
-# buildx) or `piri-lite` (engine only), chosen by packaging/linux/build.sh
+# Piri on a Linux host as an RPM: `piri` and `piri-tui` (engine + docker CLI,
+# Compose, buildx) or `piri-lite` (engine only), chosen by packaging/linux/build.sh
 # through kiri_name and with_cli. Static (musl) binaries: no runtime
 # dependencies, no debuginfo. With with_window, `piri` also carries the
 # window (kiri built against GTK 3 and WebKitGTK 4.1) and recommends those.
@@ -30,6 +30,11 @@ Source7:        docker-buildx
 Source8:        docker-wrapper
 Conflicts:      piri-lite
 Conflicts:      kiri-lite
+%if "%{kiri_name}" == "piri"
+Conflicts:      piri-tui
+%else
+Conflicts:      piri
+%endif
 Obsoletes:      kiri < %{version}
 Provides:       kiri = %{version}
 %if 0%{?with_window}
@@ -54,6 +59,7 @@ Recommends:     polkit
 %endif
 %else
 Conflicts:      piri
+Conflicts:      piri-tui
 Conflicts:      kiri
 Obsoletes:      kiri-lite < %{version}
 Provides:       kiri-lite = %{version}
@@ -85,6 +91,9 @@ does on the Mac: `docker run` works right after installing. A docker CLI from
 another package keeps precedence on PATH.
 %if 0%{?with_window}
 Piri's window is in the app menu, or: kiri ui
+%endif
+%if "%{kiri_name}" == "piri-tui"
+It has no window: manage it in the terminal with  piri tui
 %endif
 %else
 Engine only: point any docker CLI at it with

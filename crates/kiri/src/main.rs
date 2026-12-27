@@ -865,7 +865,7 @@ fn missing_shared_libs(trace: &str) -> Vec<String> {
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 fn missing_window_binary_message() -> &'static str {
     "this Piri has no window. It comes with the piri package for x86-64 (Debian, Ubuntu, Fedora); \
-     piri-lite and the ARM packages are the engine and CLI only. To manage it in the terminal, run `piri tui`"
+     piri-tui, piri-lite and the ARM packages have none. To manage it in the terminal, run `piri tui`"
 }
 
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]

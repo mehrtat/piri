@@ -35,8 +35,9 @@ fn loaded(package: &str) -> Updates {
 
 #[test]
 fn the_package_is_read_and_each_gets_its_own_commands() {
-    assert_eq!(parse_package("deb piri-lite\n"), Some(Package::Deb { lite: true }));
-    assert_eq!(parse_package("rpm piri\n"), Some(Package::Rpm { lite: false }));
+    assert_eq!(parse_package("deb piri-lite\n"), Some(Package::Deb("piri-lite")));
+    assert_eq!(parse_package("rpm piri\n"), Some(Package::Rpm("piri")));
+    assert_eq!(parse_package("deb kiri-lite"), Some(Package::Deb("piri-lite")));
     assert_eq!(parse_package("arch piri-bin"), Some(Package::Arch));
     assert_eq!(parse_package("static /usr/local/bin/kiri"), Some(Package::Static { dir: "/usr/local/bin".into() }));
     let script = |p: &str| install_script(&parse_package(p).unwrap(), "0.7.0", "x86_64").unwrap();
@@ -44,6 +45,9 @@ fn the_package_is_read_and_each_gets_its_own_commands() {
     assert!(deb.contains("https://github.com/mehrtat/piri/releases/download/v0.7.0") && deb.ends_with("sudo apt-get install ./piri_0.7.0_amd64.deb"), "{deb}");
     assert!(deb.find("sha256sum -c").unwrap() < deb.find("sudo").unwrap());
     assert!(script("rpm piri-lite").ends_with("sudo rpm -Uvh ./piri-lite-0.7.0-1.x86_64.rpm"));
+    // The one without a window stays the one without a window.
+    assert!(script("deb piri-tui").ends_with("sudo apt-get install ./piri-tui_0.7.0_amd64.deb"));
+    assert!(script("rpm piri-tui").ends_with("sudo rpm -Uvh ./piri-tui-0.7.0-1.x86_64.rpm"));
     assert!(script("arch piri-bin").contains("makepkg -si"));
     assert!(script("static /opt/it's/kiri").contains(r"usr/bin/kiri-init '/opt/it'\''s/'"));
     assert!(install_script(&Package::Arch, "0.7.0", "riscv64").is_err());

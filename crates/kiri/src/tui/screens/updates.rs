@@ -26,8 +26,9 @@ else echo "static $exe"; fi"#;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Package {
-    Deb { lite: bool },
-    Rpm { lite: bool },
+    /// By the name its next release has.
+    Deb(&'static str),
+    Rpm(&'static str),
     Arch,
     /// A binary no package owns, and the folder it is in.
     Static { dir: String },
@@ -53,10 +54,15 @@ pub struct Updates {
 
 fn parse_package(out: &str) -> Option<Package> {
     let (kind, name) = out.trim().split_once(' ')?;
-    let lite = name.contains("lite");
+    // `kiri` and `kiri-lite` are the names from before the rebrand.
+    let next = match name {
+        "piri-tui" => "piri-tui",
+        n if n.contains("lite") => "piri-lite",
+        _ => "piri",
+    };
     match kind {
-        "deb" => Some(Package::Deb { lite }),
-        "rpm" => Some(Package::Rpm { lite }),
+        "deb" => Some(Package::Deb(next)),
+        "rpm" => Some(Package::Rpm(next)),
         "arch" => Some(Package::Arch),
         "static" => Some(Package::Static { dir: name.rsplit_once('/').map(|(d, _)| if d.is_empty() { "/" } else { d })?.to_owned() }),
         _ => None,
@@ -92,14 +98,13 @@ fn install_script(package: &Package, v: &str, arch: &str) -> Result<String, &'st
             "set -e\ncd \"$(mktemp -d)\"\nu={REPO}/releases/download/v{v}\ncurl -fLO $u/{file}\ncurl -fLO $u/SHA256SUMS-linux\nsha256sum -c --ignore-missing SHA256SUMS-linux\n"
         )
     };
-    let name = |lite: bool| if lite { "piri-lite" } else { "piri" };
     Ok(match package {
-        Package::Deb { lite } => {
-            let file = format!("{}_{v}_{deb}.deb", name(*lite));
+        Package::Deb(name) => {
+            let file = format!("{name}_{v}_{deb}.deb");
             format!("{}sudo apt-get install ./{file}", fetch(&file))
         }
-        Package::Rpm { lite } => {
-            let file = format!("{}-{v}-1.{rpm}.rpm", name(*lite));
+        Package::Rpm(name) => {
+            let file = format!("{name}-{v}-1.{rpm}.rpm");
             format!("{}sudo rpm -Uvh ./{file}", fetch(&file))
         }
         // The PKGBUILD on the default branch is updated after each release.
@@ -148,8 +153,8 @@ impl Updates {
         let current = if current.is_empty() { env!("CARGO_PKG_VERSION") } else { current };
         lines.push(page::pair(theme, "Installed", clean(current)));
         let installed_as = match &self.package {
-            Some(Package::Deb { lite }) => format!("Debian package{}", if *lite { " (lite)" } else { "" }),
-            Some(Package::Rpm { lite }) => format!("RPM package{}", if *lite { " (lite)" } else { "" }),
+            Some(Package::Deb(name)) => format!("Debian package {name}"),
+            Some(Package::Rpm(name)) => format!("RPM package {name}"),
             Some(Package::Arch) => "Arch package".to_owned(),
             Some(Package::Static { dir }) => format!("a binary of no package, in {}", clean(dir)),
             None => "not known yet".to_owned(),

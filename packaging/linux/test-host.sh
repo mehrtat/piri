@@ -25,7 +25,7 @@ if pgrep -x kiri >/dev/null; then
 fi
 
 if command -v dpkg >/dev/null; then fmt=deb; else fmt=rpm; fi
-# The package file for piri or piri-lite (piri-[0-9]* so piri doesn't match piri-lite).
+# The package file for a name (piri-[0-9]* so piri does not match piri-lite).
 pkgfile() { if [ "$fmt" = deb ]; then ls "$out"/${1}_*.deb 2>/dev/null; else ls "$out"/${1}-[0-9]*.rpm 2>/dev/null; fi; }
 # Wait for /run/kiri/docker.sock to exist and kiri to accept /_ping (after socket permissions and ACLs are written).
 wait_engine() {
@@ -38,7 +38,7 @@ wait_engine() {
 }
 
 host_test() { # name full(0|1)
-  local name=$1 full=$2 deb cli= slot_free=1 install remove
+  local name=$1 full=$2 deb cli='' slot_free=1 install remove
   deb=$(pkgfile "$name")
   # dnf, not rpm -i: it brings what the package requires (update-alternatives).
   if [ "$fmt" = deb ]; then install="dpkg -i '$deb'" remove="dpkg -r $name"; else install="dnf install -y -q '$deb'" remove="rpm -e $name"; fi
@@ -105,7 +105,7 @@ host_test() { # name full(0|1)
       # Why a container doesn't start: the unit's cgroup tree and the engine's log.
       echo "         cgroup tree of kiri.service:"
       find /sys/fs/cgroup/system.slice/kiri.service -maxdepth 2 -type d 2>&1 | sed 's/^/           /'
-      echo "         kiri-init's cgroup: $(cat /proc/$(pgrep -x kiri-init | head -1)/cgroup 2>&1)"
+      echo "         kiri-init's cgroup: $(cat "/proc/$(pgrep -x kiri-init | head -1)/cgroup" 2>&1)"
       journalctl -u kiri -n 25 --no-pager 2>&1 | cut -c1-220 | sed 's/^/           /'
     fi
     check "container has internet" "$cli run --rm alpine wget -qO- -T 20 http://example.com | grep -q 'Example Domain'"
@@ -129,6 +129,7 @@ host_test() { # name full(0|1)
 }
 
 host_test piri-lite 0
+[ -n "$(pkgfile piri-tui)" ] && host_test piri-tui 1
 [ -n "$(pkgfile piri)" ] && host_test piri 1
 echo
 echo "== $fail failed"
