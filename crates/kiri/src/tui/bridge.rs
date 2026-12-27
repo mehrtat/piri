@@ -31,10 +31,11 @@ impl Backend {
         handle_with(text, &self.tx, false, None, emit, spawn_builds, ready);
     }
 
-    /// Before the program ends: this process's shares are closed. The engine
-    /// is left as it is, whatever the window's "stop on quit" says.
+    /// Before the program ends: this process's shares are closed, and only
+    /// those. The engine is left as it is, whatever the window's "stop on
+    /// quit" says.
     pub fn close(&self) {
-        sharing::close_all();
+        sharing::close_own();
     }
 }
 

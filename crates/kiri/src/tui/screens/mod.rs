@@ -103,6 +103,10 @@ pub trait Screen {
     fn actions(&self) -> Vec<Action> {
         Vec::new()
     }
+    /// What ends with this UI, if anything: `q` then asks first.
+    fn on_quit(&self) -> Option<String> {
+        None
+    }
     /// The number beside its name in the sidebar.
     fn count(&self) -> Option<usize> {
         None

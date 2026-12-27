@@ -137,6 +137,17 @@ fn keys_move_between_the_sidebar_and_the_screens() {
 }
 
 #[test]
+fn quitting_asks_first_while_a_public_link_or_the_mcp_server_ends_with_it() {
+    let mut app = loaded();
+    app.event(json!({"type": "mcp", "enabled": true, "running": true, "tools": []}));
+    assert_eq!(press(&mut app, KeyCode::Char('q')), []);
+    assert!(screen(&mut app, 80, 24).contains("The MCP server on HTTP stops"));
+    assert_eq!(press(&mut app, KeyCode::Esc), []);
+    press(&mut app, KeyCode::Char('q'));
+    assert_eq!(press(&mut app, KeyCode::Char('y')), [Output::Quit]);
+}
+
+#[test]
 fn the_palette_goes_to_a_screen_and_runs_an_action() {
     let mut app = loaded();
     press(&mut app, KeyCode::Char(':'));

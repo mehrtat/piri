@@ -884,7 +884,7 @@ impl Screen for Share {
                 match resolve(&self.containers, &target, &port) {
                     Ok(found) => {
                         let mut body = public_warning(&found.what, &found.ports, &found.image, !auth.is_empty());
-                        body.push("It stays public until you stop it, or quit this UI (which also stops other `piri share` processes here).".to_owned());
+                        body.push("It stays public until you stop it or quit this UI. To keep a link open without it, use `piri share`.".to_owned());
                         self.pending = Some(Pending { source: found.source, name, auth, port: found.port });
                         ctx.confirm("share", "Make it public?", body);
                     }
@@ -970,6 +970,10 @@ impl Screen for Share {
             Action::new("r", C('r'), "read again"),
             Action::new("PgDn PgUp", KeyCode::PageDown, "scroll the details"),
         ]
+    }
+
+    fn on_quit(&self) -> Option<String> {
+        self.count().map(|n| if n == 1 { "The public link opened here closes.".to_owned() } else { format!("The {n} public links opened here close.") })
     }
 
     fn count(&self) -> Option<usize> {

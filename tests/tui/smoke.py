@@ -10,12 +10,14 @@ engine is spoken to (HOME, KIRI_SOCKET, DOCKER_HOST and PATH are all set)."""
 
 import codecs
 import fcntl
+import json
 import os
 import pty
 import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -182,6 +184,15 @@ def main():
         "HOME": work, "KIRI_SOCKET": sock, "DOCKER_HOST": "unix://" + sock, "PATH": bindir,
         "TERM": "xterm-256color", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": work,
     }
+    # Signed in to Share, with a stand-in for its server that only counts who
+    # calls: quitting must not touch the account's other tunnels.
+    share = socket.create_server(("127.0.0.1", 0))
+    share.setblocking(False)
+    env["KIRI_SHARE_CONFIG"] = os.path.join(work, "share.json")
+    env["KIRI_SHARE_CONNECT"] = "127.0.0.1:%d" % share.getsockname()[1]
+    with open(env["KIRI_SHARE_CONFIG"], "w") as f:
+        json.dump({"server": "edge.invalid", "token": "fake", "login": "me", "device": "fake"}, f)
+    os.chmod(env["KIRI_SHARE_CONFIG"], 0o600)
     engine = Engine(sock)
     try:
         tui = Tui(binary, env)
@@ -228,6 +239,9 @@ def main():
             tui.finish()
             print(f"ok: {sig.name} restores the terminal")
 
+        check(not select.select([share], [], [], 0)[0], "the Share server was called without the Share screen being opened")
+        print("ok: quitting leaves the account's other tunnels alone")
+
         writes = sorted({(m, t.split("?")[0]) for m, t in engine.requests if m != "GET"})
         check(all(t.startswith("/exec/") or t.endswith("/exec") for _, t in writes), f"looking changed something: {writes}")
         print(f"ok: the only writes to the engine were the shell's: {len(writes)}")
@@ -244,6 +258,7 @@ def main():
         check(out.returncode != 0 and b"ssh -t" in out.stderr, f"without a terminal: {out.returncode} {out.stderr!r}")
         print("ok: without a terminal it says so")
     finally:
+        share.close()
         engine.close()
         shutil.rmtree(work, ignore_errors=True)
     print("PASS")

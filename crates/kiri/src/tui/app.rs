@@ -36,6 +36,8 @@ enum Modal {
     Prompt { from: usize, tag: String, title: String, fields: Vec<Field>, at: usize, cursor: usize },
     Palette { query: String, at: usize },
     Help(TextView),
+    /// `q`, while something would end with this UI.
+    Quit { title: String, body: Vec<String> },
 }
 
 /// What a palette line does.
@@ -264,6 +266,15 @@ impl App {
         self.output.push(Output::Quit);
     }
 
+    fn ask_quit(&mut self) {
+        let ends: Vec<String> = self.entries.iter().filter_map(|e| e.screen.on_quit()).collect();
+        if ends.is_empty() {
+            self.quit();
+        } else {
+            self.modal = Some(Modal::Quit { title: "Quit?".to_owned(), body: ends });
+        }
+    }
+
     pub fn key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -294,7 +305,7 @@ impl App {
         let previous = (self.current + n - 1) % n;
         let in_sidebar = self.focus == Focus::Sidebar;
         match key.code {
-            KeyCode::Char('q') => self.quit(),
+            KeyCode::Char('q') => self.ask_quit(),
             KeyCode::Char('?') => self.modal = Some(Modal::Help(TextView::default())),
             KeyCode::Char(':') => self.modal = Some(Modal::Palette { query: String::new(), at: 0 }),
             KeyCode::Char('/') => {
@@ -421,7 +432,7 @@ impl App {
             }
             Deed::Refresh => self.refresh(),
             Deed::Help => self.modal = Some(Modal::Help(TextView::default())),
-            Deed::Quit => self.quit(),
+            Deed::Quit => self.ask_quit(),
         }
     }
 
@@ -435,6 +446,11 @@ impl App {
                     return self.with(from, |s, ctx| s.on_confirm(&tag, ctx));
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Char('q') => return,
+                _ => {}
+            },
+            Modal::Quit { .. } => match key.code {
+                KeyCode::Char('y' | 'Y') => return self.quit(),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => return,
                 _ => {}
             },
             Modal::Prompt { from, tag, fields, at, cursor, .. } => {
@@ -691,7 +707,7 @@ impl App {
             Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
         };
         match &mut modal {
-            Modal::Confirm { title, body, .. } => {
+            Modal::Confirm { title, body, .. } | Modal::Quit { title, body } => {
                 let width = 60.min(area.width.saturating_sub(2));
                 let lines: Vec<String> = body.iter().flat_map(|l| widgets::wrap(&[(text::clean(l), Style::new())], width.saturating_sub(4)).into_iter().map(|r| r.into_iter().map(|s| s.0).collect())).collect();
                 let rect = centred(width, lines.len() as u16 + 4);

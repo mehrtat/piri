@@ -270,6 +270,10 @@ impl Screen for Mcp {
         self.show_token = false;
     }
 
+    fn on_quit(&self) -> Option<String> {
+        self.server.as_ref().is_some_and(|s| s.running).then(|| "The MCP server on HTTP stops: agents connected to it lose Piri.".to_owned())
+    }
+
     fn on_event(&mut self, kind: &str, event: &Value, _ctx: &mut Ctx) {
         match kind {
             "mcp" => {
