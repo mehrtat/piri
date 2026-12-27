@@ -61,7 +61,7 @@ if [ -d "${KIRI_SYSTEMD_DIR:-$root/run/systemd/system}" ]; then
 [Unit]
 Description=Piri container engine
 Documentation=https://runkiri.com
-After=network-online.target docker.service
+After=network-online.target docker.service nginx.service apache2.service httpd.service caddy.service haproxy.service traefik.service lighttpd.service
 Wants=network-online.target
 
 [Service]
