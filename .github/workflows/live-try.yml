@@ -1,0 +1,50 @@
+# A trial, for its own branch only: the published release on Linux, on a server
+# that runs Docker already, and in WSL 2.
+name: live-try
+on: { push: { branches: [feature/live-try-0.8.1] } }
+permissions: { contents: read }
+env: { WSL_UTF8: "1", KIRI_TEST_REGISTRY: mirror.gcr.io/library }
+jobs:
+  docker-server:
+    strategy: { fail-fast: false, matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm] } }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: 0.7.1, then piri update
+        run: |
+          R=https://github.com/mehrtat/piri/releases
+          curl -fsSL $R/download/v0.7.1/install.sh | sh -s -- --version 0.7.1 --yes
+          sudo piri update --yes
+          piri --version | grep -F 0.8.1
+          docker info --format '{{.OperatingSystem}}'
+          sudo piri import --help
+      - name: tests/move-from-docker.sh
+        run: sudo --preserve-env=KIRI_TEST_REGISTRY,GITHUB_ACTIONS KIRI=piri bash tests/move-from-docker.sh
+      - name: tests/tui/move.py
+        run: |
+          sh tests/tui/ssh-login.sh
+          python3 tests/tui/move.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" piri tui
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: "debian:12", runner: ubuntu-24.04 }
+          - { system: "fedora:43", runner: ubuntu-24.04 }
+          - { system: "debian:12", runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -u tests/live-try.py 0.8.1 0.8.0 "${{ matrix.system }}"
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - run: |
+          wsl --install Ubuntu-24.04 --no-launch
+          wsl -d Ubuntu-24.04 -u root -e bash tests/wsl-live.sh
