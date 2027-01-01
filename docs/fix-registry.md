@@ -13,6 +13,12 @@ A log of every merged bug fix in Piri, newest first, together with any later bug
 
 ## Fixes
 
+### `piri tui` and `piri import` see the Docker Engine beside Piri on Linux (unreleased)
+- Fixes: no issue (reported by the fork's owner: on a server whose Docker Engine had containers, `piri tui` said nothing of moving them. The importer was a stub on Linux, `piri import` refused to run there, and the terminal UI ignored the events the window shows its message from)
+- Caused: none known
+- Caused by: -
+- Check: `tests/move-from-docker.sh`, `tests/tui/move.py`, `tests/tui/smoke.py`, `tests/ui/import-linux.js`, `crates/kiri/src/tui/app_tests.rs::who_arrives_is_asked_once_about_what_docker_has`, `crates/kiri/src/import/linux.rs::what_belongs_together_moves_together`
+
 ### #1570 Networking: connecting a stopped container to its network again succeeds, as with Docker (unreleased)
 - Fixes: #1569 (`network connect` to a network the container was already on answered 409 for a created or exited container too, where Docker succeeds and changes nothing, so Testcontainers `exposeHostPorts` failed)
 - Caused: none known

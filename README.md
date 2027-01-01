@@ -298,9 +298,28 @@ On Linux, `piri tui` manages Piri without a window, made for a server you reach 
 ssh -t user@server piri tui
 ```
 
-It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu. It asks before it removes, prunes or resets something, shares a port, closes a public link, or cancels a pull or an Apply. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits after a yes. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
+It has containers (logs, stats, files, a shell), images and Hub mirrors, volumes, networks, Compose, builds, Kubernetes, Share, machines, registries, [what Docker has](#a-server-that-already-runs-docker), plugins, GPU, storage, MCP, settings, diagnostics and updates. Enter or a right click on a container or an image opens its menu. It asks before it removes, prunes or resets something, shares a port, closes a public link, or cancels a pull or an Apply. `?` lists the keys of a screen, `:` finds any action, `/` filters, `q` quits after a yes. It draws only what changes, so an idle session sends nothing. It works from 80×24; `--ascii` is for fonts without line drawing, and `--no-mouse` leaves the mouse to your terminal.
 
 It is in every Linux package; [one line](#a-linux-server-without-a-window) installs it on a server or [in WSL 2](#in-wsl-2-on-windows), without the window. Your user needs to be in the `kiri` group, and the Setup screen says so when it isn't. Links shared from it, and the MCP server on HTTP, end when you quit.
+
+### A server that already runs Docker
+
+Piri runs beside Docker Engine, and each has containers of its own. When Docker has some that Piri doesn't, `piri tui` asks about them the first time and then keeps a line over the lists; `M` opens **From Docker**, where `m` moves the chosen containers and `A` all of them. The same without the screen:
+
+```sh
+sudo piri import default --list         # what Docker has
+sudo piri import --move                 # every container; asks first
+sudo piri import --move shop-web        # this one, and only if nothing else shares its volumes
+```
+
+- **What happens:** the image is copied while the container still runs. Then it is stopped in Docker, its volumes and its own files are copied, and it starts in Piri with the same name, ports, networks, environment and restart policy. It is down for as long as its volumes take to copy.
+- **Nothing is deleted in Docker.** The container stays there, stopped, and its restart policy is turned off so that it doesn't come back beside Piri's.
+- **If it doesn't stay up in Piri**, the copy is removed and it is started in Docker again. You get the reason and its last log lines.
+- **What belongs together moves together:** a Compose project, containers that share a volume, and one that uses another's network.
+- **A dropped SSH connection or `q` doesn't stop a move** that has begun.
+- **What can't be moved:** a running container started with `--rm`, one of Docker Swarm or Kubernetes, one made with `--volumes-from`, a paused one, and volumes of a volume plugin. A fixed IP address and CPU pinning are not kept; Piri says so for each.
+
+Afterwards `u` on that screen (or `docker context use kiri`) makes the `docker` command use Piri. Your account has to be allowed to read Docker: use `sudo`, or be in the `docker` group.
 
 ### Check that it works
 
@@ -386,7 +405,8 @@ docker --context kiri run --rm alpine echo hello
 docker --context kiri compose up -d
 kiri k8s start                      # single-node Kubernetes, kubectl context `kiri`
 kiri machine create dev --distro ubuntu && kiri machine shell dev
-kiri import                         # copy images, volumes and containers from OrbStack or Docker Desktop (macOS and Windows)
+kiri import                         # copy images, volumes and containers from OrbStack, Docker Desktop or, on Linux, Docker Engine
+kiri import --move                  # Linux: take over what Docker Engine runs, and run it in Piri
 ```
 
 ---
@@ -414,7 +434,7 @@ kiri import                         # copy images, volumes and containers from O
 | **Memory** | The macOS VM stops when idle and releases its memory. With `hvf`, unused memory is also returned to macOS while the VM runs. |
 | **State storage** | Container, network, volume and image metadata is stored in embedded `redb` databases, with automatic migration from the earlier JSON files **(unreleased)**. |
 | **Desktop application** | Views for containers, images, volumes, networks and builds, with live logs, a terminal and a file browser for each container. |
-| **Import** | `kiri import` copies images, volumes and containers from OrbStack (macOS) or Docker Desktop (macOS and Windows). |
+| **Import** | `kiri import` copies images, volumes and containers from OrbStack (macOS), Docker Desktop, or Docker Engine (Linux). On Linux, `--move` also stops them there and starts them in Piri. |
 | **Updates** | On macOS and Windows, Piri downloads new releases and verifies them before installation. On Linux, `piri update` and the window's update card install the new package. |
 
 See [docs/features.md](docs/features.md) for options, limits and known issues.
@@ -462,7 +482,8 @@ Piri-specific commands:
 | `kiri k8s start \| stop \| status [--json] \| delete \| set OPTIONS` | Manage the single-node Kubernetes cluster |
 | `kiri machine create NAME [--distro D] \| list [--json] \| shell NAME \| stop NAME \| delete NAME` | Manage Linux machines |
 | `kiri share PORT\|CONTAINER [--name N]` | Publish a local port or container at a public URL |
-| `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (macOS and Windows; `orbstack` on macOS only) |
+| `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (on Linux: `default`, which is Docker Engine, `rootless` or `desktop-linux`) |
+| `kiri import [default] --move [--yes] [CONTAINER...]` | Linux: move containers from Docker to Piri, all of them or those named |
 | `kiri domains [set --http N --https N \| reset] [--json]` | Show or change the local domain router ports |
 | `kiri registry [insecure \| mirror] [list \| add X \| remove X]` | Manage insecure registries and Docker Hub mirrors |
 | `kiri proxy [status \| set OPTIONS \| system \| off \| import PATH \| example]` | Manage proxy settings |
