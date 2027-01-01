@@ -409,6 +409,13 @@ jobs:
       # The fork's own: the same from `piri tui`.
       - name: tests/tui/move.py
         run: python3 tests/tui/move.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" kiri tui
+      # The suite reads the default bridge's address once, and stops and starts
+      # the engine, which then picks it anew: not the one that was free while
+      # the networks of the moves above were there.
+      - name: The engine starts afresh
+        run: |
+          sudo systemctl restart kiri
+          timeout 60 sh -c 'until sudo docker --context kiri version >/dev/null 2>&1; do sleep 0.5; done'
       # As root, as on Kiri's Linux test machines, where every release is
       # checked this way.
       - name: tests/e2e.sh, strict
