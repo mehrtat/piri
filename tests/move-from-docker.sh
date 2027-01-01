@@ -254,8 +254,8 @@ log["volumes"] = [{"name": "mv-kill-data", "id": sys.argv[4]}]
 json.dump(log, open(sys.argv[2], "w"))
 PY
 t used-since-is-said "mv-kill ran in Piri since, and stays there" "$KIRI" import --recover
-t used-since-stays "running exited present" echo "$(in_piri mv-kill) $(in_docker mv-kill) $(volume_in_piri mv-kill-data)"
 t used-since-settled settled echo "$([ -e "$JOURNAL" ] || echo settled)"
+t used-since-stays "running exited present" echo "$(in_piri mv-kill) $(in_docker mv-kill) $(volume_in_piri mv-kill-data)"
 
 echo "== a connection that drops"
 # In a terminal of its own, which goes away as the container is stopped.

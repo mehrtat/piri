@@ -983,10 +983,11 @@ fn recover() -> io::Result<Option<String>> {
         let kept: Vec<String> = log.was.iter().map(|w| w.name.clone()).filter(|n| ours.get(n).is_some_and(|c| in_use_since(c, &log.at))).collect();
         if !kept.is_empty() {
             let volumes: Vec<String> = kept.iter().filter_map(|n| ours.get(n)).flat_map(volumes_of).collect();
+            let back: Vec<String> = log.was.iter().filter(|w| kept.contains(&w.name)).map(way_back).collect();
             log.containers.retain(|m| !kept.contains(&m.name));
             log.was.retain(|w| !kept.contains(&w.name));
             log.volumes.retain(|m| !volumes.contains(&m.name));
-            said.push(format!("{} ran in Piri since, and stays there; in Docker it is stopped", kept.join(", ")));
+            said.push(format!("{} ran in Piri since, and stays there; in Docker it is stopped. To have it there again instead: {}", kept.join(", "), back.join("; ")));
         }
         let names: Vec<String> = log.was.iter().map(|w| w.name.clone()).collect();
         let undone = undo(source, &mut log);
@@ -1005,6 +1006,12 @@ fn recover() -> io::Result<Option<String>> {
         said.extend(undone.notes);
     }
     Ok(Some(format!("An earlier move was cut off: {}.", said.join(". "))))
+}
+
+/// The commands that take a container from Piri back to Docker.
+fn way_back(w: &Was) -> String {
+    let policy = w.restart.as_ref().map(|p| format!("docker update --restart {p} {} && ", w.name)).unwrap_or_default();
+    format!("docker --context {0} rm -f {1} && {policy}docker start {1}", crate::flavor::CONTEXT.get(), w.name)
 }
 
 /// A container of Piri's that runs, or was started after `at`.
@@ -1187,6 +1194,14 @@ mod tests {
         assert!(with(2, stopped("made", &["pg"], new)).starts_with("made was started"));
         assert!(with(1, stopped("another", &["pg"], new)).starts_with("another was started"));
         assert_eq!(with(3, stopped("far", &["x"], new)), "", "not on its volumes");
+    }
+
+    #[test]
+    fn the_way_back_to_docker_is_a_line_to_paste() {
+        let w = |restart: Option<&str>| Was { name: "db".into(), id: "d1".into(), running: true, restart: restart.map(str::to_owned) };
+        let kiri = crate::flavor::CONTEXT.get();
+        assert_eq!(way_back(&w(None)), format!("docker --context {kiri} rm -f db && docker start db"));
+        assert_eq!(way_back(&w(Some("on-failure:4"))), format!("docker --context {kiri} rm -f db && docker update --restart on-failure:4 db && docker start db"));
     }
 
     #[test]
