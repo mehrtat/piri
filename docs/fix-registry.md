@@ -19,6 +19,12 @@ A log of every merged bug fix in Piri, newest first, together with any later bug
 - Caused by: -
 - Check: `tests/move-from-docker.sh`, `tests/tui/move.py`, `tests/tui/smoke.py`, `tests/ui/import-linux.js`, `crates/kiri/src/tui/app_tests.rs::who_arrives_is_asked_once_about_what_docker_has`, `crates/kiri/src/import/moving.rs::what_belongs_together_moves_together`, `crates/kiri/src/import/moving.rs::who_would_be_left_behind_running_stops_the_move`, `crates/kiri/src/tui/screens/from_docker_tests.rs::a_move_that_was_cut_off_is_said_first_and_put_right`
 
+### Import: the source's log no longer holds a copy of the volume (unreleased)
+- Fixes: no issue (found by `tests/move-from-docker.sh`: the helper that streams a volume out of the source ran with Docker's default log driver, so the engine wrote everything it read, escaped as JSON, into the helper's log too. A big volume took several times its size on the source's disk until the copy ended, and a helper whose import was killed went on writing)
+- Caused: none known
+- Caused by: -
+- Check: `tests/move-from-docker.sh`, `crates/kiri/src/import.rs::volume_copy_keeps_xattrs`
+
 ### #1570 Networking: connecting a stopped container to its network again succeeds, as with Docker (unreleased)
 - Fixes: #1569 (`network connect` to a network the container was already on answered 409 for a created or exited container too, where Docker succeeds and changes nothing, so Testcontainers `exposeHostPorts` failed)
 - Caused: none known

@@ -424,7 +424,7 @@ impl FromDocker {
             return;
         }
         let what = if cut.back {
-            "What it had made in Piri is removed, and the containers run in Docker again as before, with their restart policies."
+            "What it had made in Piri is removed, and the containers run in Docker again as before, with their restart policies. One that ran in Piri since stays there."
         } else {
             "They stay in Piri with what they wrote since, and one that had not started yet is started there. In Docker they stay stopped."
         };

@@ -316,10 +316,10 @@ sudo piri import --recover              # after a power cut in the middle of a m
 - **What happens:** the image is copied while the container still runs. Then it is stopped in Docker, its volumes and its own files are copied, and it starts in Piri with the same name, ports, networks, environment and restart policy. It is down for as long as its volumes take to copy.
 - **Nothing is deleted in Docker.** The container stays there, stopped, and its restart policy is turned off so that it doesn't come back beside Piri's.
 - **If it doesn't stay up in Piri**, the copy is removed and it is started in Docker again, with its restart policy. You get the reason and its last log lines. What it wrote in those seconds in Piri is gone.
-- **It never runs in both.** If something starts it in Docker again during the move, the move is undone. If Piri can't remove its copy, Docker's stays stopped and Piri says so.
+- **It never runs in both.** If something starts it in Docker again during the move, or starts another container on its volumes, the move is undone. If Piri can't remove its copy, Docker's stays stopped and Piri says so.
 - **What belongs together moves together:** a Compose project, containers that share a volume, and one that uses another's network. A part of it alone is refused while the rest runs.
 - **What Piri already has is left alone.** A container, a volume with files of its own or another image under the same name stops the move before anything is stopped in Docker.
-- **A dropped SSH connection or `q` doesn't stop a move** that has begun. Ctrl-C does, and puts the container back in Docker. After a power cut or a `kill -9`, the next move, `piri import --recover` or `R` in `piri tui` puts it right.
+- **A dropped SSH connection or `q` doesn't stop a move** that has begun. Ctrl-C does, and puts the container back in Docker. After a power cut or a `kill -9`, the next move, `piri import --recover` or `R` in `piri tui` puts it right. One that ran in Piri in the meantime stays there, with what it wrote.
 - **What can't be moved:** a running container started with `--rm`, one of Docker Swarm or Kubernetes, one made with `--volumes-from`, a paused one, and volumes of a volume plugin. A fixed IP address and CPU pinning are not kept; Piri says so for each.
 
 Afterwards `u` on that screen (or `docker context use kiri`) makes the `docker` command use Piri. Your account has to be allowed to read Docker: use `sudo`, or be in the `docker` group.

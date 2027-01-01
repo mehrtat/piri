@@ -840,10 +840,7 @@ pub fn volume_with(source: &str, name: &str, force: bool) -> io::Result<()> {
     linux::keep_labels(ctx, name)?;
     let src_gnu = if gnu_tar(&img) { source_gnu_helper(ctx)? } else { None };
     let reader = format!("kiri-import-{name}");
-    let leftover = json_lines(ctx, &["inspect", "--type", "container", "--format", "{{json .Config.Labels}}", &reader]).unwrap_or_default();
-    if leftover.first().is_some_and(|l| l["dev.kiri.import-helper"] == "1") {
-        let _ = cli()?.args(["--context", ctx, "rm", "-fv", &reader]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
+    drop_reader(ctx, name)?;
     let copied = if let Some(src_img) = src_gnu {
         // GNU tar in an official helper on the source reads the volume
         // read-only (`volume-nocopy`: no image files go in) and puts numeric
@@ -892,9 +889,21 @@ pub fn volume_with(source: &str, name: &str, force: bool) -> io::Result<()> {
     copied.map_err(|e| io::Error::other(format!("{e}; {name} is unfinished in Piri: the next import empties it and copies it again, replacing what is in it then")))
 }
 
+/// Takes away the reader of volume `name` that a stopped import left on the
+/// source, where it may still be running.
+fn drop_reader(ctx: &str, name: &str) -> io::Result<()> {
+    let reader = format!("kiri-import-{name}");
+    let leftover = json_lines(ctx, &["inspect", "--type", "container", "--format", "{{json .Config.Labels}}", &reader]).unwrap_or_default();
+    if leftover.first().is_some_and(|l| l["dev.kiri.import-helper"] == "1") {
+        let _ = cli()?.args(["--context", ctx, "rm", "-fv", &reader]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    Ok(())
+}
+
 /// GNU tar in an official helper on the source, streaming the volume with
 /// numeric owners and xattrs. `--entrypoint tar` guarantees the image's own
-/// entrypoint never runs instead of `tar`.
+/// entrypoint never runs instead of `tar`, and `--log-driver none` that the
+/// source doesn't write the whole volume into the helper's log as well.
 fn volume_reader_args<'a>(ctx: &'a str, reader: &'a str, mount: &'a str, img: &'a str) -> Vec<&'a str> {
     let mut args = vec![
         "--context",
@@ -904,6 +913,8 @@ fn volume_reader_args<'a>(ctx: &'a str, reader: &'a str, mount: &'a str, img: &'
         "--name",
         reader,
         "--network",
+        "none",
+        "--log-driver",
         "none",
         "--label",
         HELPER,
@@ -1068,12 +1079,13 @@ pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -
             r => r.map_err(|e| io::Error::other(format!("volume {v}: {e}")))?,
         }
     }
-    make(source, name, force, joining, &info).map(|_| ())
+    make(source, name, force, joining, &info, &mut |_| Ok(()))
 }
 
 /// The container `info` of the source, made in Piri, where its image and its
-/// volumes are; its id there. A name Piri has already is `AlreadyExists`.
-fn make(source: &str, name: &str, force: bool, joining: &[&str], info: &Value) -> io::Result<String> {
+/// volumes are. `made` hears its id there as soon as it has one. A name Piri
+/// has already is `AlreadyExists`.
+fn make(source: &str, name: &str, force: bool, joining: &[&str], info: &Value, made: &mut dyn FnMut(&str) -> io::Result<()>) -> io::Result<()> {
     let ctx = from(source)?;
     let mut mode = info["HostConfig"]["NetworkMode"].as_str().unwrap_or("default").to_owned();
     let mut networks = serde_json::Map::new();
@@ -1106,13 +1118,14 @@ fn make(source: &str, name: &str, force: bool, joining: &[&str], info: &Value) -
         return Err(io::Error::new(kind, create_error(r.status, &r.error())));
     }
     let id = r.json()["Id"].as_str().unwrap_or(name).to_owned();
+    made(&id)?;
     if let Err(e) = writable_layer(ctx, info, &id) {
         // Without the files it wrote, the container is not the one it was:
         // it goes again, and the reason is said. Its volumes stay.
         let _ = client::request("DELETE", &format!("/containers/{id}?force=1"), None);
         return Err(io::Error::other(format!("its writable layer: {e}")));
     }
-    Ok(id)
+    Ok(())
 }
 
 /// The engine's own files, which each engine makes and mounts over the
@@ -2441,6 +2454,8 @@ mod tests {
             assert!(args.contains(&flag), "missing {flag}");
         }
         assert!(args.contains(&"--numeric-owner"));
+        // Else the source keeps a log as big as the volume.
+        assert!(args.windows(2).any(|a| a == ["--log-driver", "none"]));
         assert!(args.contains(&"--network"));
         assert!(args.contains(&"none"));
         assert!(args.contains(&"--pull"));

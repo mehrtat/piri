@@ -281,7 +281,7 @@ pub fn mount_options(volume: &Value) -> Option<Value> {
     kept.contains_key("device").then_some(Value::Object(kept))
 }
 
-fn create_volume(name: &str, options: Value, labels: &Value) -> io::Result<()> {
+pub fn create_volume(name: &str, options: Value, labels: &Value) -> io::Result<()> {
     let r = client::request("POST", "/volumes/create", Some(&json!({"Name": name, "Driver": "local", "DriverOpts": options, "Labels": labels})))?;
     if r.ok() { Ok(()) } else { Err(io::Error::other(format!("Piri: {}", r.error()))) }
 }

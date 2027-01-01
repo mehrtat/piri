@@ -100,7 +100,12 @@ done
 copying() {
   "$KIRI" import default --move --yes "$1" > "$WORK/$1.log" 2>&1 &
   MOVE=$!
-  for _ in $(seq 600); do [ "$(volume_in_piri "$1-data")" = present ] && return; sleep 0.05; done
+  for _ in $(seq 600); do
+    [ "$(volume_in_piri "$1-data")" = present ] && return
+    kill -0 "$MOVE" 2>/dev/null || break
+    sleep 0.05
+  done
+  echo "the move of $1 ended before its volume was copied:"; cat "$WORK/$1.log"
 }
 policy() { "${D[@]}" inspect -f '{{.HostConfig.RestartPolicy.Name}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}' "$1"; }
 FIRST=$("${D[@]}" exec mv-db cat /data/first)

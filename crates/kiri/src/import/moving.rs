@@ -10,19 +10,21 @@
 //! - where it stands is on disk before each step ([`Journal`]), so a power cut
 //!   or a `kill -9` leaves something to put right, not to guess.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::linux::{config, joins, lost, mount_options, name_of, running, stays, usable, volume_info};
-use super::{HELPER, cli, gnu_tar, helper, image, image_as, json_lines, json_lines_found, known, label, make, source_gnu_helper, volume_with, volumes_of};
+use super::linux::{config, create_volume, joins, lost, mount_options, name_of, running, stays, usable, volume_info};
+use super::{HELPER, anonymous, cli, drop_reader, gnu_tar, helper, image, image_as, json_lines, json_lines_found, known, label, make, source_gnu_helper, volume_with, volumes_of};
 use crate::client;
+use crate::daemon::time::rfc3339;
 
 /// How long a container has to go on running in Piri to count as moved.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -201,10 +203,13 @@ struct Was {
     restart: Option<String>,
 }
 
-/// A container the move made in Piri; no id while it is being made.
+/// A container or a volume the move made in Piri.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Made {
     name: String,
+    /// What tells it from another one of its name, made since: a container's
+    /// id, or when the volume was created. None while it is being made; it is
+    /// not deleted then, for nothing says whose it is.
     id: Option<String>,
 }
 
@@ -212,9 +217,11 @@ struct Made {
 struct Journal {
     source: String,
     phase: Phase,
+    /// When it was last written: what runs in Piri since then is in use.
+    at: String,
     was: Vec<Was>,
     containers: Vec<Made>,
-    volumes: Vec<String>,
+    volumes: Vec<Made>,
 }
 
 fn journal() -> io::Result<PathBuf> {
@@ -224,7 +231,7 @@ fn journal() -> io::Result<PathBuf> {
 impl Journal {
     fn begin(source: &str, group: &[Job]) -> Journal {
         let was = in_order(group).into_iter().map(|j| Was { name: j.name.clone(), id: j.id.clone(), running: j.running, restart: policy(&j.info) }).collect();
-        Journal { source: source.to_owned(), phase: Phase::Copying, was, containers: Vec::new(), volumes: Vec::new() }
+        Journal { source: source.to_owned(), phase: Phase::Copying, at: String::new(), was, containers: Vec::new(), volumes: Vec::new() }
     }
 
     fn read() -> io::Result<Option<Journal>> {
@@ -236,7 +243,8 @@ impl Journal {
         }
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
+        self.at = rfc3339(SystemTime::now());
         let path = journal()?;
         let new = path.with_extension("new");
         let mut file = std::fs::File::create(&new)?;
@@ -659,7 +667,7 @@ fn go_on(j: &Job) -> Result<(), Fail> {
 
 /// Stops the group in Docker and starts it in Piri.
 fn carry(source: &str, group: &[Job], log: &mut Journal, say: &Say) -> Result<(), Fail> {
-    let fail = |j: &Job, e: io::Error| (j.name.clone(), e.to_string());
+    let fail = |j: &Job, e: io::Error| (j.name.clone(), if STOP.load(Ordering::SeqCst) { "interrupted".to_owned() } else { e.to_string() });
     let order = in_order(group);
     for j in order.iter().rev() {
         go_on(j)?;
@@ -672,28 +680,27 @@ fn carry(source: &str, group: &[Job], log: &mut Journal, say: &Say) -> Result<()
             docker(source, &["update", "--restart", "no", &j.id]).map_err(|e| fail(j, e))?;
         }
     }
-    let rest = starts(source, group)?;
+    let rest = at_rest(source, group)?;
     for j in &order {
         go_on(j)?;
         say.step(&j.name, Step::Copying);
         for v in &j.volumes {
-            bring_volume(source, v, log).map_err(|e| (j.name.clone(), format!("volume {v}: {e}")))?;
+            bring_volume(source, v, log).map_err(|e| {
+                // It is deleted again, and not left unfinished for a next import.
+                let why = e.to_string();
+                let why = why.split(&format!("; {v} is unfinished in Piri")).next().unwrap_or_default();
+                fail(j, io::Error::other(format!("volume {v}: {why}")))
+            })?;
         }
         log.containers.push(Made { name: j.name.clone(), id: None });
         log.save().map_err(|e| fail(j, e))?;
-        match make(source, &j.name, false, &[], &j.info) {
-            Ok(id) => log.containers.iter_mut().filter(|m| m.name == j.name).for_each(|m| m.id = Some(id.clone())),
-            Err(e) => {
-                // One of this name that someone else made is not ours to take away.
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    log.containers.pop();
-                }
-                return Err(fail(j, e));
-            }
-        }
-        log.save().map_err(|e| fail(j, e))?;
+        let made = make(source, &j.name, false, &[], &j.info, &mut |id| {
+            log.containers.iter_mut().filter(|m| m.name == j.name).for_each(|m| m.id = Some(id.to_owned()));
+            log.save()
+        });
+        made.map_err(|e| fail(j, e))?;
     }
-    at_rest(source, group, &rest)?;
+    still_at_rest(source, group, &rest)?;
     log.phase = Phase::Started;
     log.save().map_err(|e| fail(order[0], e))?;
     for (j, made) in order.iter().zip(&log.containers).filter(|(j, _)| j.running) {
@@ -705,60 +712,94 @@ fn carry(source: &str, group: &[Job], log: &mut Journal, say: &Say) -> Result<()
         }
     }
     settle(group, say)?;
-    at_rest(source, group, &rest)
+    still_at_rest(source, group, &rest)
 }
 
 /// Copies a volume Piri does not have; one that is a mount is made with the
 /// same options, once.
 fn bring_volume(source: &str, v: &str, log: &mut Journal) -> io::Result<()> {
-    if log.volumes.iter().any(|m| m == v) {
+    if log.volumes.iter().any(|m| m.name == v) {
         return Ok(());
     }
+    let theirs = volume_info(source, v)?;
+    let mount = mount_options(&theirs);
     if let Some(ours) = piri_volume(v)? {
-        let mount = mount_options(&volume_info(source, v)?);
         return if mount.is_some() && mount_options(&ours) == mount { Ok(()) } else { Err(io::Error::other("Piri got one of this name meanwhile")) };
     }
-    log.volumes.push(v.to_owned());
+    log.volumes.push(Made { name: v.to_owned(), id: None });
     log.save()?;
+    // Compose knows its volumes by their labels.
+    let labels = if anonymous(v) { Value::Null } else { theirs["Labels"].clone() };
+    create_volume(v, mount.clone().unwrap_or_default(), &labels)?;
+    let created = piri_volume(v)?.and_then(|o| o["CreatedAt"].as_str().map(str::to_owned));
+    log.volumes.iter_mut().filter(|m| m.name == v).for_each(|m| m.id = created.clone());
+    log.save()?;
+    if mount.is_some() {
+        return Ok(());
+    }
     volume_with(source, v, false).inspect_err(|e| {
+        // Someone put files into it: not ours to take away any more.
         if e.kind() == io::ErrorKind::AlreadyExists {
-            log.volumes.pop();
+            log.volumes.retain(|m| m.name != v);
         }
     })
 }
 
-/// When each of the group was last started in Docker, now that all are
-/// stopped.
-fn starts(source: &str, group: &[Job]) -> Result<Vec<String>, Fail> {
-    let all = every(source).map_err(|e| (group[0].name.clone(), e.to_string()))?;
-    group.iter().map(|j| start_of(j, &all).ok_or_else(|| (j.name.clone(), "it does not stay stopped in Docker: something there starts it again".to_owned()))).collect()
+/// How Docker was when the whole group was stopped there.
+struct Rest {
+    /// The volumes whose files are copied: not those that are a mount.
+    copied: Vec<String>,
+    /// When each container of the group, and each on those volumes, was last
+    /// started.
+    started: HashMap<String, String>,
 }
 
-fn start_of(j: &Job, all: &[Value]) -> Option<String> {
-    let info = all.iter().find(|i| i["Id"] == j.id.as_str() && !running(i))?;
-    Some(info["State"]["StartedAt"].as_str().unwrap_or("").to_owned())
+/// When `o` was last started, if it ever was.
+fn started(o: &Value) -> Option<&str> {
+    o["State"]["StartedAt"].as_str().filter(|t| !t.is_empty() && !t.starts_with("0001-"))
 }
 
-/// That nothing started the group in Docker since, nor another container on
-/// its volumes: the copy may be torn, and both engines would run it.
-fn at_rest(source: &str, group: &[Job], rest: &[String]) -> Result<(), Fail> {
-    let all = every(source).map_err(|e| (group[0].name.clone(), e.to_string()))?;
-    for (j, before) in group.iter().zip(rest) {
-        if start_of(j, &all).as_ref() != Some(before) {
-            return Err((j.name.clone(), "it was started again in Docker while it was being moved".to_owned()));
-        }
-        // A volume that is a mount was never copied, and may be shared.
-        let mut copied = Vec::new();
-        for v in &j.volumes {
-            if mount_options(&volume_info(source, v).map_err(|e| (j.name.clone(), e.to_string()))?).is_none() {
-                copied.push(v.clone());
-            }
-        }
-        if let Some(why) = left_behind(j, group, &all, &copied, label(source)) {
-            return Err((j.name.clone(), format!("meanwhile {why}")));
+fn at_rest(source: &str, group: &[Job]) -> Result<Rest, Fail> {
+    let first = |e: io::Error| (group[0].name.clone(), e.to_string());
+    let all = every(source).map_err(first)?;
+    let mut copied: Vec<String> = Vec::new();
+    for v in group.iter().flat_map(|j| &j.volumes) {
+        if !copied.contains(v) && mount_options(&volume_info(source, v).map_err(first)?).is_none() {
+            copied.push(v.clone());
         }
     }
-    Ok(())
+    if let Some(j) = group.iter().find(|j| all.iter().any(|i| i["Id"] == j.id.as_str() && running(i))) {
+        return Err((j.name.clone(), "it does not stay stopped in Docker: something there starts it again".to_owned()));
+    }
+    let started = all.iter().filter_map(|i| Some((i["Id"].as_str()?.to_owned(), started(i)?.to_owned()))).collect();
+    Ok(Rest { copied, started })
+}
+
+fn still_at_rest(source: &str, group: &[Job], rest: &Rest) -> Result<(), Fail> {
+    let all = every(source).map_err(|e| (group[0].name.clone(), e.to_string()))?;
+    disturbed(group, &all, rest, label(source)).map_or(Ok(()), Err)
+}
+
+/// Whether anything started the group in Docker since, or another container
+/// on its volumes, be it for a moment: the copy may be torn, and both engines
+/// would run it.
+fn disturbed(group: &[Job], all: &[Value], rest: &Rest, who: &str) -> Option<Fail> {
+    let since = |o: &Value| started(o).is_some_and(|t| o["Id"].as_str().and_then(|id| rest.started.get(id)).is_none_or(|before| before != t));
+    for j in group {
+        match all.iter().find(|i| i["Id"] == j.id.as_str()) {
+            None => return Some((j.name.clone(), "it was removed in Docker while it was being moved".to_owned())),
+            Some(i) if running(i) || since(i) => return Some((j.name.clone(), "it was started again in Docker while it was being moved".to_owned())),
+            Some(_) => {}
+        }
+    }
+    for o in all.iter().filter(|o| !is_helper(o) && !group.iter().any(|j| o["Id"] == j.id.as_str()) && since(o)) {
+        for j in group {
+            if let Some(v) = volumes_of(o).iter().find(|v| rest.copied.contains(v) && j.volumes.contains(v)) {
+                return Some((j.name.clone(), format!("{} was started in {who} on the same volume {v} while it was copied", name_of(o))));
+            }
+        }
+    }
+    group.iter().find_map(|j| Some((j.name.clone(), format!("meanwhile {}", left_behind(j, group, all, &rest.copied, who)?))))
 }
 
 /// Waits until those that ran have each run in Piri for [`SETTLE`].
@@ -814,54 +855,83 @@ fn fell(state: &Value) -> Option<String> {
 struct Undone {
     /// Containers that are not as they were in Docker, and what to do.
     stuck: Vec<(String, String)>,
+    /// One of them is still in Piri; else it is Docker that did not start it.
+    in_piri: bool,
     /// What else is worth saying.
     notes: Vec<String>,
 }
 
 /// Takes away what the move made in Piri, and then, only for a container
-/// that Piri has no more, makes Docker's as it was.
+/// that Piri has no more, makes Docker's as it was. What is not done stays in
+/// the journal.
 fn undo(source: &str, log: &mut Journal) -> Undone {
+    let kiri = crate::flavor::CONTEXT.get();
     let mut out = Undone::default();
     log.phase = Phase::Back;
     let _ = log.save();
     let mut left = Vec::new();
     for made in log.containers.iter().rev() {
-        let gone = match &made.id {
-            Some(id) => patient(PATIENCE, || deleted(&format!("/containers/{id}?force=1"))),
-            // It was being made: ours if it never ran.
-            None => patient(PATIENCE, || match piri_container(&made.name)? {
-                Some(c) if c["State"]["Status"] == "created" => deleted(&format!("/containers/{}?force=1", c["Id"].as_str().unwrap_or(&made.name))),
-                _ => Ok(()),
-            }),
-        };
-        if let Err(e) = gone {
-            out.stuck.push((made.name.clone(), format!("Piri still has it ({e}), so it was not started in Docker, or both would run. Once Piri answers again: piri import --recover")));
-            left.push(made.name.clone());
+        let gone = patient(PATIENCE, || match &made.id {
+            Some(id) => deleted(&format!("/containers/{id}?force=1")).map(|()| false),
+            None => match piri_container(&made.name)? {
+                Some(c) if running(&c) => Err(io::Error::other("one of its name runs there")),
+                there => Ok(there.is_some()),
+            },
+        });
+        match gone {
+            Ok(false) => {}
+            Ok(true) => out.notes.push(format!("Piri has a container {0} that was being made when it stopped. If it is not yours: docker --context {kiri} rm {0}", made.name)),
+            Err(e) => {
+                out.stuck.push((made.name.clone(), format!("Piri still has it ({e}), so it was not started in Docker, or both would run. Once Piri answers again: piri import --recover")));
+                left.push(made.name.clone());
+            }
         }
     }
+    out.in_piri = !left.is_empty();
     let mut kept = Vec::new();
-    for v in &log.volumes {
-        if let Err(e) = patient(if left.is_empty() { Duration::from_secs(10) } else { Duration::ZERO }, || deleted(&format!("/volumes/{v}"))) {
-            out.notes.push(format!("The copy of the volume {v} is still in Piri ({e})"));
-            kept.push(v.clone());
+    for made in &log.volumes {
+        let v = &made.name;
+        // A move that was killed leaves its reader, which may still run.
+        let _ = drop_reader(source, v);
+        let gone = patient(if left.is_empty() { Duration::from_secs(10) } else { Duration::ZERO }, || match (piri_volume(v)?, &made.id) {
+            (Some(ours), Some(created)) if ours["CreatedAt"] == created.as_str() => deleted(&format!("/volumes/{v}")).map(|()| false),
+            (Some(_), None) => Ok(true),
+            _ => Ok(false),
+        });
+        match gone {
+            Ok(false) => {}
+            Ok(true) => out.notes.push(format!("Piri has a volume {v} that was being made when it stopped. If nothing in it is needed: docker --context {kiri} volume rm {v}")),
+            Err(e) => {
+                out.notes.push(format!("The copy of the volume {v} is still in Piri ({e})"));
+                kept.push(made.clone());
+            }
         }
     }
+    let mut again = left.clone();
     for w in log.was.iter().filter(|w| !left.contains(&w.name)) {
+        let mut ask = |args: &[&str]| match docker(source, &[args, &[w.id.as_str()]].concat()) {
+            // Removed there since: nothing to put back.
+            Err(e) if !e.to_string().to_lowercase().contains("no such container") => {
+                again.push(w.name.clone());
+                Some(e)
+            }
+            _ => None,
+        };
         if let Some(p) = &w.restart
-            && let Err(e) = docker(source, &["update", "--restart", p, &w.id])
+            && let Some(e) = ask(&["update", "--restart", p])
         {
             out.notes.push(format!("The restart policy of {} in Docker is now \"no\" and was {p} ({e})", w.name));
         }
         if w.running
-            && let Err(e) = docker(source, &["start", &w.id])
+            && let Some(e) = ask(&["start"])
         {
-            out.stuck.push((w.name.clone(), format!("Docker did not start it again ({e}): docker start {}", w.name)));
+            out.stuck.push((w.name.clone(), format!("Docker did not start it again ({e}). Once that is solved: piri import --recover")));
         }
     }
-    if left.is_empty() {
+    if again.is_empty() {
         Journal::clear();
     } else {
-        log.was.retain(|w| left.contains(&w.name));
+        log.was.retain(|w| again.contains(&w.name));
         log.containers.retain(|m| left.contains(&m.name));
         log.volumes = kept;
         let _ = log.save();
@@ -870,62 +940,76 @@ fn undo(source: &str, log: &mut Journal) -> Undone {
 }
 
 /// Puts right what a move that was cut off left: what it did, if there was
-/// one.
+/// one. An error when it is not right yet; the journal stays then.
 fn recover() -> io::Result<Option<String>> {
     let Some(mut log) = Journal::read()? else { return Ok(None) };
-    let yet = |e: io::Error| io::Error::new(e.kind(), format!("a move of {} was cut off, and cannot be put right yet: {e}", log.names()));
-    let source = usable(&log.source).map_err(yet)?;
-    let theirs = every(source).map_err(yet)?;
-    // Piri's own, where it runs or ran: someone may have written to it since.
-    let mut ours = Vec::new();
+    let all = log.names();
+    let yet = |why: String| io::Error::other(format!("a move of {all} was cut off, and cannot be put right yet: {why}"));
+    let source = usable(&log.source).map_err(|e| yet(e.to_string()))?;
+    let theirs = every(source).map_err(|e| yet(e.to_string()))?;
+    let mut ours: HashMap<String, Value> = HashMap::new();
     for made in &log.containers {
-        if let Some(c) = piri_container(&made.name).map_err(yet)?.filter(|c| made.id.as_deref().is_none_or(|id| c["Id"] == id)) {
-            ours.push((made.name.clone(), c));
+        if let Some(c) = piri_container(&made.name).map_err(|e| yet(e.to_string()))?.filter(|c| made.id.as_deref().is_none_or(|id| c["Id"] == id)) {
+            ours.insert(made.name.clone(), c);
         }
     }
-    let ran = |name: &str| ours.iter().any(|(n, c)| n == name && c["State"]["Status"] != "created");
     let mut said = Vec::new();
-    match log.phase {
-        Phase::Started => {
-            let mut down = Vec::new();
-            for w in log.was.iter().filter(|w| w.running && !ran(&w.name)) {
-                let in_docker = theirs.iter().any(|i| i["Id"] == w.id.as_str() && running(i));
-                let id = ours.iter().find(|(n, _)| *n == w.name).and_then(|(_, c)| c["Id"].as_str());
-                let started = match id {
-                    Some(id) if !in_docker => client::request("POST", &format!("/containers/{id}/start"), None).is_ok_and(|r| r.ok()),
-                    _ => in_docker,
-                };
-                if !started {
-                    down.push(w.name.as_str());
-                }
+    if log.phase == Phase::Started {
+        let (mut stay, mut down) = (Vec::new(), Vec::new());
+        for w in log.was.iter().filter(|w| w.running) {
+            let name = w.name.as_str();
+            let in_docker = theirs.iter().any(|i| i["Id"] == w.id.as_str() && running(i));
+            match ours.get(name) {
+                Some(c) if in_docker && running(c) => said.push(format!("{name} runs in Docker and in Piri: stop one of them")),
+                _ if in_docker => said.push(format!("{name} runs in Docker")),
+                None => said.push(format!("{name} is not in Piri any more, and is stopped in Docker: docker start {name}")),
+                Some(c) if c["State"]["Status"] != "created" => stay.push(name),
+                Some(c) => match client::request("POST", &format!("/containers/{}/start", c["Id"].as_str().unwrap_or(name)), None) {
+                    Ok(r) if r.ok() || r.status == 304 => stay.push(name),
+                    Ok(r) => down.push(format!("{name} ({})", r.error())),
+                    Err(e) => down.push(format!("{name} ({e})")),
+                },
             }
-            said.push(format!("{} had started in Piri, and stay there with what they wrote since; in Docker they are stopped", log.names()));
-            if !down.is_empty() {
-                said.push(format!("{} did not start in Piri: see why, or docker start {}", down.join(", "), down.join(" ")));
+        }
+        if !down.is_empty() {
+            return Err(yet(format!("Piri does not start {}. Start it there once that is solved, or in Docker, and then: piri import --recover", down.join(", "))));
+        }
+        if !stay.is_empty() {
+            said.insert(0, format!("{} had started in Piri, and stays there with what was written since; in Docker it is stopped", stay.join(", ")));
+        }
+        Journal::clear();
+    } else {
+        // What ran in Piri since then may hold what is nowhere else.
+        let kept: Vec<String> = log.was.iter().map(|w| w.name.clone()).filter(|n| ours.get(n).is_some_and(|c| in_use_since(c, &log.at))).collect();
+        if !kept.is_empty() {
+            let volumes: Vec<String> = kept.iter().filter_map(|n| ours.get(n)).flat_map(volumes_of).collect();
+            log.containers.retain(|m| !kept.contains(&m.name));
+            log.was.retain(|w| !kept.contains(&w.name));
+            log.volumes.retain(|m| !volumes.contains(&m.name));
+            said.push(format!("{} ran in Piri since, and stays there; in Docker it is stopped", kept.join(", ")));
+        }
+        let names: Vec<String> = log.was.iter().map(|w| w.name.clone()).collect();
+        let undone = undo(source, &mut log);
+        let back: Vec<&str> = names.iter().map(String::as_str).filter(|n| !undone.stuck.iter().any(|(s, _)| s == n)).collect();
+        if let Some((name, why)) = undone.stuck.first() {
+            // Docker answers and will not start it: no try of ours helps.
+            if undone.in_piri || usable(source).is_err() {
+                return Err(yet(format!("{name}: {why}")));
             }
             Journal::clear();
+            said.extend(undone.stuck.iter().map(|(name, why)| format!("{name}: {why}").replace("piri import --recover", &format!("docker start {name}"))));
         }
-        phase => {
-            if phase == Phase::Copying {
-                let kept: Vec<String> = log.containers.iter().map(|m| m.name.clone()).filter(|n| ran(n)).collect();
-                if !kept.is_empty() {
-                    said.push(format!("{} was started in Piri since, and is left there", kept.join(", ")));
-                    log.containers.retain(|m| !kept.contains(&m.name));
-                    log.was.retain(|w| !kept.contains(&w.name));
-                }
-            }
-            let names = log.names();
-            let undone = undo(source, &mut log);
-            if let Some((name, why)) = undone.stuck.first() {
-                return Err(io::Error::other(format!("a move was cut off, and {name} is not back: {why}")));
-            }
-            if !names.is_empty() {
-                said.push(format!("in Docker again as before: {names}"));
-            }
-            said.extend(undone.notes);
+        if !back.is_empty() {
+            said.push(format!("in Docker again as before: {}", back.join(", ")));
         }
+        said.extend(undone.notes);
     }
     Ok(Some(format!("An earlier move was cut off: {}.", said.join(". "))))
+}
+
+/// A container of Piri's that runs, or was started after `at`.
+fn in_use_since(c: &Value, at: &str) -> bool {
+    running(c) || started(c).is_some_and(|t| t > at)
 }
 
 /// `ask` again until it works or the time is up.
@@ -1077,14 +1161,42 @@ mod tests {
     }
 
     #[test]
-    fn a_container_docker_started_again_is_not_at_rest() {
-        let mut all = vec![info("db", "", &[], "bridge")];
-        let j = job(&all[0], &all);
-        assert_eq!(start_of(&j, &all), None, "it runs");
-        all[0]["State"] = json!({"Running": false, "StartedAt": "2027-01-01T10:00:00Z"});
-        assert_eq!(start_of(&j, &all).as_deref(), Some("2027-01-01T10:00:00Z"));
-        all[0]["Id"] = json!("id-another");
-        assert_eq!(start_of(&j, &all), None, "made again");
+    fn what_docker_starts_meanwhile_undoes_the_move() {
+        let stopped = |name: &str, volumes: &[&str], at: &str| {
+            let mut i = info(name, "", volumes, "bridge");
+            i["State"] = json!({"Running": false, "StartedAt": at});
+            i
+        };
+        let (old, new, never) = ("2027-01-01T10:00:00Z", "2027-01-01T10:05:00Z", "0001-01-01T00:00:00Z");
+        let before = [stopped("db", &["pg"], old), stopped("backup", &["pg"], old), stopped("made", &["pg"], never), stopped("far", &["x"], old)];
+        let rest = Rest { copied: vec!["pg".into()], started: before.iter().filter_map(|i| Some((i["Id"].as_str()?.to_owned(), started(i)?.to_owned()))).collect() };
+        let group = vec![job(&before[0], &before)];
+        let why = |now: &[Value]| disturbed(&group, now, &rest, "Docker Engine").map(|(_, why)| why).unwrap_or_default();
+        assert_eq!(why(&before), "");
+        let with = |at: usize, i: Value| {
+            let mut now = before.to_vec();
+            now[at] = i;
+            why(&now)
+        };
+        // Also when it has stopped again.
+        assert!(with(0, stopped("db", &["pg"], new)).starts_with("it was started again in Docker"));
+        assert!(with(0, info("db", "", &["pg"], "bridge")).starts_with("it was started again in Docker"));
+        assert!(why(&before[1..]).contains("removed in Docker"));
+        // One that wrote to the volume for a moment, known before or not.
+        assert_eq!(with(1, stopped("backup", &["pg"], new)), "backup was started in Docker Engine on the same volume pg while it was copied");
+        assert!(with(2, stopped("made", &["pg"], new)).starts_with("made was started"));
+        assert!(with(1, stopped("another", &["pg"], new)).starts_with("another was started"));
+        assert_eq!(with(3, stopped("far", &["x"], new)), "", "not on its volumes");
+    }
+
+    #[test]
+    fn what_was_used_in_piri_since_is_not_deleted() {
+        let at = "2027-01-01T10:00:00.500000000Z";
+        let c = |status: &str, t: &str| json!({"State": {"Status": status, "Running": status == "running", "StartedAt": t}});
+        assert!(!in_use_since(&c("created", "0001-01-01T00:00:00Z"), at));
+        assert!(!in_use_since(&c("exited", "2027-01-01T10:00:00.400000000Z"), at));
+        assert!(in_use_since(&c("exited", "2027-01-01T10:00:00.600000000Z"), at), "used, and stopped again");
+        assert!(in_use_since(&c("running", "2027-01-01T09:59:00.000000000Z"), at), "it outlived the move");
     }
 
     #[test]
@@ -1115,7 +1227,7 @@ mod tests {
         assert_eq!(log.was[0], Was { name: "vpn".into(), id: "id-vpn".into(), running: true, restart: Some("always".into()) });
         assert!(!log.was[1].running);
         log.containers.push(Made { name: "vpn".into(), id: None });
-        log.volumes.push("keys".into());
+        log.volumes.push(Made { name: "keys".into(), id: Some("2027-01-01T10:00:00.000000000Z".into()) });
         let text = serde_json::to_string(&log).unwrap();
         assert!(text.contains(r#""phase":"copying""#), "{text}");
         assert_eq!(serde_json::from_str::<Journal>(&text).unwrap(), log);
