@@ -34,7 +34,7 @@ in_docker() { status "$1" "${D[@]}"; }
 in_piri() { status "$1" "${K[@]}"; }
 volume_in_piri() { if "${K[@]}" volume inspect "$1" >/dev/null 2>&1; then echo present; else echo absent; fi; }
 
-CONTAINERS=(mv-web mv-db mv-lone mv-bad mv-share-a mv-share-b mv-rm mv-cut mv-tmp mv-tag mv-other mv-vol mv-split-a mv-split-b mv-vpn mv-side mv-good mv-ill mv-int mv-kill mv-again)
+CONTAINERS=(mv-web mv-db mv-lone mv-bad mv-share-a mv-share-b mv-rm mv-cut mv-tmp mv-tag mv-other mv-vol mv-split-a mv-split-b mv-vpn mv-side mv-good mv-ill mv-int mv-kill mv-again mv-writer)
 VOLUMES=(mv-data mv-bind mv-bad-data mv-shared mv-cut-data mv-mine mv-good-data mv-int-data mv-kill-data mv-again-data)
 IMAGES=(mv-img:tag mv-img:other)
 cleanup() {
@@ -222,7 +222,15 @@ sed 's/^/    /' "$WORK/mv-again.log"
 t again-not-in-both "running absent absent" echo "$(in_docker mv-again) $(in_piri mv-again) $(volume_in_piri mv-again-data)"
 t again-restart-policy on-failure:4 policy mv-again
 
+echo "== another container writes to the volume, while it is copied"
+copying mv-again
+"${D[@]}" run --name mv-writer -v mv-again-data:/d "$IMG" touch /d/late
+wait "$MOVE"
+t writer-is-seen "mv-writer was started in" cat "$WORK/mv-again.log"
+t writer-back "running absent absent" echo "$(in_docker mv-again) $(in_piri mv-again) $(volume_in_piri mv-again-data)"
+
 echo "== killed, while a volume is copied"
+JOURNAL=${XDG_CONFIG_HOME:-$HOME/.config}/kiri/import-docker/move.json
 copying mv-kill
 kill -KILL "$MOVE"; wait "$MOVE" 2>/dev/null
 t kill-is-down "exited no:0" echo "$(in_docker mv-kill) $(policy mv-kill)"
@@ -231,10 +239,23 @@ t kill-back "running absent absent" echo "$(in_docker mv-kill) $(in_piri mv-kill
 t kill-restart-policy on-failure:4 policy mv-kill
 copying mv-kill
 kill -KILL "$MOVE"; wait "$MOVE" 2>/dev/null
+cp "$JOURNAL" "$WORK/move.json"
 out=$("$KIRI" import default --move --yes mv-kill 2>&1)
 t kill-next-move-recovers "An earlier move was cut off" echo "$out"
 t kill-next-move-moves "mv-kill: moved" echo "$out"
 t kill-whole "314572800 whole" "${K[@]}" exec mv-kill sh -c 'echo $(stat -c %s /d/big) $(cat /d/end)'
+# As if it had been cut off once Piri had the container, and someone had then
+# started it there: what it wrote since is nowhere else.
+python3 - "$WORK/move.json" "$JOURNAL" "$("${K[@]}" inspect -f '{{.Id}}' mv-kill)" "$("${K[@]}" volume inspect -f '{{.CreatedAt}}' mv-kill-data)" <<'PY'
+import json, sys
+log = json.load(open(sys.argv[1]))
+log["containers"] = [{"name": "mv-kill", "id": sys.argv[3]}]
+log["volumes"] = [{"name": "mv-kill-data", "id": sys.argv[4]}]
+json.dump(log, open(sys.argv[2], "w"))
+PY
+t used-since-is-said "mv-kill ran in Piri since, and stays there" "$KIRI" import --recover
+t used-since-stays "running exited present" echo "$(in_piri mv-kill) $(in_docker mv-kill) $(volume_in_piri mv-kill-data)"
+t used-since-settled settled echo "$([ -e "$JOURNAL" ] || echo settled)"
 
 echo "== a connection that drops"
 # In a terminal of its own, which goes away as the container is stopped.

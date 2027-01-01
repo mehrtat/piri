@@ -551,7 +551,9 @@ impl App {
         all.push(("Help".to_owned(), "?", Deed::Help));
         all.push(("Quit".to_owned(), "q", Deed::Quit));
         let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_owned).collect();
-        all.retain(|(label, ..)| words.iter().all(|w| label.to_lowercase().contains(w)));
+        // A screen also by its command: `import` is From Docker's.
+        let known_as = |deed: &Deed| if let Deed::Open(i) = deed { self.entries[*i].screen.id() } else { "" };
+        all.retain(|(label, _, deed)| words.iter().all(|w| label.to_lowercase().contains(w) || known_as(deed).contains(w.as_str())));
         all
     }
 

@@ -177,6 +177,10 @@ fn the_palette_goes_to_a_screen_and_runs_an_action() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.current_id(), "volumes");
     press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "import");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.current_id(), "import", "From Docker, by its command");
+    press(&mut app, KeyCode::Char(':'));
     chars(&mut app, "quit");
     assert!(press(&mut app, KeyCode::Enter).is_empty(), "asks, as q does");
     assert_eq!(press(&mut app, KeyCode::Char('y')), [Output::Quit]);
