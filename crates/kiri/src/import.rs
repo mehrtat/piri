@@ -9,10 +9,13 @@
 //! volumes: what `docker diff` lists, read path by path with `docker cp`
 //! into the container's writable layer in Piri (#410).
 //!
-//! On a Linux host the source is Docker Engine beside Piri (`linux`).
+//! On a Linux host the source is Docker Engine beside Piri (`linux`), and
+//! containers can be moved too, not only copied (`moving`).
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod moving;
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -244,6 +247,9 @@ fn pipe_with(mut from: Command, mut to: Command, from_ctx: &str, allow_file_chan
         })
     };
     let (from_said, to_said) = (drain(from.stderr.take()), drain(to.stderr.take()));
+    #[cfg(target_os = "linux")]
+    let copied = retar(&mut moving::Stoppable(&mut out), &mut into);
+    #[cfg(not(target_os = "linux"))]
     let copied = retar(&mut out, &mut into);
     // A copy cut short must not reach the writer's end as a clean one.
     if copied.is_err() {
@@ -283,12 +289,22 @@ fn pipe_with(mut from: Command, mut to: Command, from_ctx: &str, allow_file_chan
 /// has no name, so Piri would know it only by its id and the container
 /// that names it would not find it (#377): its manifest gets the name.
 pub fn image(source: &str, name: &str) -> io::Result<()> {
+    save_and_load(source, name, name.contains('@').then_some(name))
+}
+
+/// [`image`] by its id, under a name that names another one in the source,
+/// or none, by now.
+#[cfg(target_os = "linux")]
+fn image_as(source: &str, id: &str, name: &str) -> io::Result<()> {
+    save_and_load(source, id, Some(name))
+}
+
+fn save_and_load(source: &str, what: &str, named: Option<&str>) -> io::Result<()> {
     let ctx = from(source)?;
     let mut save = cli()?;
-    save.args(["--context", ctx, "save", name]);
+    save.args(["--context", ctx, "save", what]);
     let mut load = cli()?;
     load.args(["--context", crate::flavor::CONTEXT.get(), "load", "-q"]);
-    let named = name.contains('@').then_some(name);
     pipe(save, load, ctx, |from, to| retar(from, to, named))
 }
 
@@ -1052,6 +1068,13 @@ pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -
             r => r.map_err(|e| io::Error::other(format!("volume {v}: {e}")))?,
         }
     }
+    make(source, name, force, joining, &info).map(|_| ())
+}
+
+/// The container `info` of the source, made in Piri, where its image and its
+/// volumes are; its id there. A name Piri has already is `AlreadyExists`.
+fn make(source: &str, name: &str, force: bool, joining: &[&str], info: &Value) -> io::Result<String> {
+    let ctx = from(source)?;
     let mut mode = info["HostConfig"]["NetworkMode"].as_str().unwrap_or("default").to_owned();
     let mut networks = serde_json::Map::new();
     if let Some(target) = mode.strip_prefix("container:") {
@@ -1061,7 +1084,7 @@ pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -
             .first()
             .and_then(|v| v.as_str().map(|n| n.trim_start_matches('/').to_owned()))
             .ok_or_else(|| io::Error::other(format!("{name}: the container whose network it joins is not in {ctx}")))?;
-        if !has(kiri, "container", &target) {
+        if !has(crate::flavor::CONTEXT.get(), "container", &target) {
             let chain: Vec<&str> = joining.iter().copied().chain([name]).collect();
             container_with(source, &target, force, &chain)?;
             BROUGHT.lock().unwrap_or_else(|e| e.into_inner()).push((source.to_owned(), target.clone()));
@@ -1077,17 +1100,19 @@ pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -
         let aliases: Vec<&Value> = ep["Aliases"].as_array().into_iter().flatten().filter(|a| a.as_str() != Some(short.as_str())).collect();
         networks.insert(net.clone(), json!({"Aliases": aliases}));
     }
-    let r = client::request("POST", &format!("/containers/create?name={name}"), Some(&create_body_from(ctx, &info, &mode, networks.into())))?;
+    let r = client::request("POST", &format!("/containers/create?name={name}"), Some(&create_body_from(ctx, info, &mode, networks.into())))?;
     if !r.ok() {
-        return Err(io::Error::other(create_error(r.status, &r.error())));
+        let kind = if r.status == 409 { io::ErrorKind::AlreadyExists } else { io::ErrorKind::Other };
+        return Err(io::Error::new(kind, create_error(r.status, &r.error())));
     }
-    if let Err(e) = writable_layer(ctx, &info, name) {
+    let id = r.json()["Id"].as_str().unwrap_or(name).to_owned();
+    if let Err(e) = writable_layer(ctx, info, &id) {
         // Without the files it wrote, the container is not the one it was:
         // it goes again, and the reason is said. Its volumes stay.
-        let _ = client::request("DELETE", &format!("/containers/{name}?force=1"), None);
+        let _ = client::request("DELETE", &format!("/containers/{id}?force=1"), None);
         return Err(io::Error::other(format!("its writable layer: {e}")));
     }
-    Ok(())
+    Ok(id)
 }
 
 /// The engine's own files, which each engine makes and mounts over the
@@ -1868,8 +1893,10 @@ const USAGE: &str = "usage: piri import [desktop-linux] [--images] [--volumes] [
 #[cfg(target_os = "linux")]
 const USAGE: &str = "usage: piri import [default|rootless|desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]
        piri import [default|rootless|desktop-linux] --move [-y|--yes] [CONTAINER...]
+       piri import --recover
 Copies what Docker Engine (default) has to Piri; containers arrive stopped.
---move stops them in Docker and starts them in Piri, after asking. Nothing is deleted in Docker.";
+--move stops them in Docker and starts them in Piri, after asking. Nothing is deleted in Docker.
+--recover puts right what a move that was cut off (a power cut, a kill) left; the next --move does it too.";
 #[cfg(not(any(windows, target_os = "linux")))]
 const USAGE: &str = "usage: piri import [orbstack|desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]";
 
@@ -1971,8 +1998,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     #[cfg(target_os = "linux")]
-    if args.contains(&"--move") {
-        return linux::run_move(&args);
+    if args.contains(&"--move") || args.contains(&"--recover") {
+        return moving::run(&args);
     }
     let (given, ask, force) = parse(&args)?;
     #[cfg(windows)]

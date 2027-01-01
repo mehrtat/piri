@@ -309,14 +309,17 @@ Piri runs beside Docker Engine, and each has containers of its own. When Docker 
 ```sh
 sudo piri import default --list         # what Docker has
 sudo piri import --move                 # every container; asks first
-sudo piri import --move shop-web        # this one, and only if nothing else shares its volumes
+sudo piri import --move shop-web        # this one, and only if it can go alone
+sudo piri import --recover              # after a power cut in the middle of a move
 ```
 
 - **What happens:** the image is copied while the container still runs. Then it is stopped in Docker, its volumes and its own files are copied, and it starts in Piri with the same name, ports, networks, environment and restart policy. It is down for as long as its volumes take to copy.
 - **Nothing is deleted in Docker.** The container stays there, stopped, and its restart policy is turned off so that it doesn't come back beside Piri's.
-- **If it doesn't stay up in Piri**, the copy is removed and it is started in Docker again. You get the reason and its last log lines.
-- **What belongs together moves together:** a Compose project, containers that share a volume, and one that uses another's network.
-- **A dropped SSH connection or `q` doesn't stop a move** that has begun.
+- **If it doesn't stay up in Piri**, the copy is removed and it is started in Docker again, with its restart policy. You get the reason and its last log lines. What it wrote in those seconds in Piri is gone.
+- **It never runs in both.** If something starts it in Docker again during the move, the move is undone. If Piri can't remove its copy, Docker's stays stopped and Piri says so.
+- **What belongs together moves together:** a Compose project, containers that share a volume, and one that uses another's network. A part of it alone is refused while the rest runs.
+- **What Piri already has is left alone.** A container, a volume with files of its own or another image under the same name stops the move before anything is stopped in Docker.
+- **A dropped SSH connection or `q` doesn't stop a move** that has begun. Ctrl-C does, and puts the container back in Docker. After a power cut or a `kill -9`, the next move, `piri import --recover` or `R` in `piri tui` puts it right.
 - **What can't be moved:** a running container started with `--rm`, one of Docker Swarm or Kubernetes, one made with `--volumes-from`, a paused one, and volumes of a volume plugin. A fixed IP address and CPU pinning are not kept; Piri says so for each.
 
 Afterwards `u` on that screen (or `docker context use kiri`) makes the `docker` command use Piri. Your account has to be allowed to read Docker: use `sudo`, or be in the `docker` group.
@@ -484,6 +487,7 @@ Piri-specific commands:
 | `kiri share PORT\|CONTAINER [--name N]` | Publish a local port or container at a public URL |
 | `kiri import [orbstack \| desktop-linux]` | Import images, volumes and containers (on Linux: `default`, which is Docker Engine, `rootless` or `desktop-linux`) |
 | `kiri import [default] --move [--yes] [CONTAINER...]` | Linux: move containers from Docker to Piri, all of them or those named |
+| `kiri import --recover` | Linux: put right what a move that was cut off left |
 | `kiri domains [set --http N --https N \| reset] [--json]` | Show or change the local domain router ports |
 | `kiri registry [insecure \| mirror] [list \| add X \| remove X]` | Manage insecure registries and Docker Hub mirrors |
 | `kiri proxy [status \| set OPTIONS \| system \| off \| import PATH \| example]` | Manage proxy settings |

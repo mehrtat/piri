@@ -327,7 +327,7 @@ def main():
         # once, and the message stays until told not to.
         with open(os.path.join(bindir, "docker"), "w") as f:
             f.write(FAKE_DOCKER)
-        os.chmod(os.path.join(bindir, "docker"), 0o755)
+        os.chmod(os.path.join(bindir, "docker"), 0o700)
         env["PIRI_DOCKER_SOCKET"] = os.path.join(work, "docker", "docker.sock")
         other = Engine(env["PIRI_DOCKER_SOCKET"], {"Version": "28.5.0", "ApiVersion": "1.51"})
         try:

@@ -28,16 +28,19 @@ t() {
     FAIL=$((FAIL + 1)); FAILED+=("$name"); printf 'FAIL %s\n  wanted: %s\n  got: %s\n' "$name" "$want" "$got"
   fi
 }
-in_docker() { "${D[@]}" inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
-in_piri() { "${K[@]}" inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
+# `inspect` prints an empty line for a container that is not there.
+status() { local s; if s=$("${@:2}" container inspect -f '{{.State.Status}}' "$1" 2>/dev/null); then echo "$s"; else echo absent; fi; }
+in_docker() { status "$1" "${D[@]}"; }
+in_piri() { status "$1" "${K[@]}"; }
 volume_in_piri() { if "${K[@]}" volume inspect "$1" >/dev/null 2>&1; then echo present; else echo absent; fi; }
 
-CONTAINERS=(mv-web mv-db mv-lone mv-bad mv-share-a mv-share-b mv-rm mv-cut)
-VOLUMES=(mv-data mv-bind mv-bad-data mv-shared mv-cut-data)
+CONTAINERS=(mv-web mv-db mv-lone mv-bad mv-share-a mv-share-b mv-rm mv-cut mv-tmp mv-tag mv-other mv-vol mv-split-a mv-split-b mv-vpn mv-side mv-good mv-ill mv-int mv-kill mv-again)
+VOLUMES=(mv-data mv-bind mv-bad-data mv-shared mv-cut-data mv-mine mv-good-data mv-int-data mv-kill-data mv-again-data)
+IMAGES=(mv-img:tag mv-img:other)
 cleanup() {
   {
-    "${D[@]}" rm -fv "${CONTAINERS[@]}"; "${D[@]}" volume rm -f "${VOLUMES[@]}"; "${D[@]}" network rm mv-net
-    "${K[@]}" rm -fv "${CONTAINERS[@]}"; "${K[@]}" volume rm -f "${VOLUMES[@]}"; "${K[@]}" network rm mv-net
+    "${D[@]}" rm -fv "${CONTAINERS[@]}"; "${D[@]}" volume rm -f "${VOLUMES[@]}"; "${D[@]}" network rm mv-net; "${D[@]}" rmi -f "${IMAGES[@]}"
+    "${K[@]}" rm -fv "${CONTAINERS[@]}"; "${K[@]}" volume rm -f "${VOLUMES[@]}"; "${K[@]}" network rm mv-net; "${K[@]}" rmi -f "${IMAGES[@]}"
   } >/dev/null 2>&1
 }
 cleanup
@@ -79,13 +82,27 @@ LAB=(--label com.docker.compose.project=mvshop)
 # It runs in Docker, and in Piri only once the file is gone: Docker's own files
 # are mounted in a container of Docker's.
 touch "$WORK/bad/only-in-docker"
-"${RUN[@]}" --name mv-bad --restart always -v mv-bad-data:/data -v "$WORK/bad:/bad" "$IMG" \
-  sh -c 'echo x >> /data/starts; [ -e /bad/only-in-docker ] && ! grep -q /docker/containers/ /proc/self/mountinfo && { echo "cannot run here" >&2; exit 7; }; exec sleep 6000' >/dev/null
+BAD='echo x >> /data/starts; [ -e /bad/only-in-docker ] && ! grep -q /docker/containers/ /proc/self/mountinfo && { echo "cannot run here" >&2; exit 7; }; exec sleep 6000'
+"${RUN[@]}" --name mv-bad --restart always -v mv-bad-data:/data -v "$WORK/bad:/bad" "$IMG" sh -c "$BAD" >/dev/null
 "${RUN[@]}" --name mv-share-a -v mv-shared:/s "$IMG" sleep 6000 >/dev/null
 "${RUN[@]}" --name mv-share-b -v mv-shared:/s "$IMG" sleep 6000 >/dev/null
 "${RUN[@]}" --rm --name mv-rm "$IMG" sleep 6000 >/dev/null
-"${RUN[@]}" --name mv-cut -v mv-cut-data:/d "$IMG" sh -c 'dd if=/dev/zero of=/d/big bs=1M count=300 2>/dev/null; echo whole > /d/end; exec sleep 6000' >/dev/null
-for _ in $(seq 60); do [ "$("${D[@]}" exec mv-cut cat /d/end 2>/dev/null)" = whole ] && break; sleep 1; done
+# Some with a volume that takes a moment to copy.
+BIG=(mv-cut mv-int mv-kill mv-again)
+for n in "${BIG[@]}"; do
+  "${RUN[@]}" --name "$n" --restart on-failure:4 -v "$n-data:/d" "$IMG" \
+    sh -c '[ -e /d/end ] || { dd if=/dev/zero of=/d/big bs=1M count=300 2>/dev/null; echo whole > /d/end; }; exec sleep 6000' >/dev/null
+done
+for n in "${BIG[@]}"; do
+  for _ in $(seq 60); do [ "$("${D[@]}" exec "$n" cat /d/end 2>/dev/null)" = whole ] && break; sleep 1; done
+done
+# Moves one of them in the background, until its volume is being copied.
+copying() {
+  "$KIRI" import default --move --yes "$1" > "$WORK/$1.log" 2>&1 &
+  MOVE=$!
+  for _ in $(seq 600); do [ "$(volume_in_piri "$1-data")" = present ] && return; sleep 0.05; done
+}
+policy() { "${D[@]}" inspect -f '{{.HostConfig.RestartPolicy.Name}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}' "$1"; }
 FIRST=$("${D[@]}" exec mv-db cat /data/first)
 t setup-web-answers from-the-host curl -fsS --retry 5 --retry-all-errors --max-time 5 http://127.0.0.1:18099/
 t setup-bad-runs running in_docker mv-bad
@@ -142,6 +159,77 @@ t shared-volume-both "mv-share-b: moved" "$KIRI" import default --move --yes mv-
 t rm-container-refused "no way back" "$KIRI" import default --move --yes mv-rm
 t rm-container-still-running running in_docker mv-rm
 t unknown-container "no such container" "$KIRI" import default --move --yes mv-nobody
+
+echo "== a group goes back whole"
+mkdir "$WORK/ill" && touch "$WORK/ill/only-in-docker"
+"${RUN[@]}" --name mv-good --label com.docker.compose.project=mvpair -v mv-good-data:/data "$IMG" sleep 6000 >/dev/null
+"${RUN[@]}" --name mv-ill --label com.docker.compose.project=mvpair -v mv-good-data:/data -v "$WORK/ill:/bad" "$IMG" sh -c "$BAD" >/dev/null
+out=$("$KIRI" import default --move --yes mv-good mv-ill 2>&1)
+t group-says-who "mv-good: not moved: back in Docker, with mv-ill, which could not be moved" echo "$out"
+t group-runs-in-docker "running running" echo "$(in_docker mv-good) $(in_docker mv-ill)"
+t group-left-nothing "absent absent absent" echo "$(in_piri mv-good) $(in_piri mv-ill) $(volume_in_piri mv-good-data)"
+
+echo "== what belongs together is not split"
+for n in mv-split-a mv-split-b; do "${RUN[@]}" --name "$n" --label com.docker.compose.project=mvsplit "$IMG" sleep 6000 >/dev/null; done
+t split-project-refused "mv-split-b runs in Docker Engine and is of the same Compose project, mvsplit: move both together" "$KIRI" import default --move --yes mv-split-a
+"${RUN[@]}" --name mv-vpn "$IMG" sleep 6000 >/dev/null
+"${RUN[@]}" --name mv-side --network container:mv-vpn "$IMG" sleep 6000 >/dev/null
+t split-network-refused "mv-side runs in Docker Engine on its network: move both together" "$KIRI" import default --move --yes mv-vpn
+t split-joining-refused "it uses the network of mv-vpn, which does not run in Piri" "$KIRI" import default --move --yes mv-side
+t split-all-still-running "running running running running" echo "$(in_docker mv-split-a) $(in_docker mv-split-b) $(in_docker mv-vpn) $(in_docker mv-side)"
+t network-both "mv-side: moved" "$KIRI" import default --move --yes mv-side mv-vpn
+t network-joined-in-piri "$("${K[@]}" exec mv-vpn cat /sys/class/net/eth0/address 2>/dev/null || echo no-vpn)" "${K[@]}" exec mv-side cat /sys/class/net/eth0/address
+
+echo "== Piri's own things are neither used nor lost"
+"${K[@]}" run --rm -v mv-mine:/d "$IMG" sh -c 'echo mine > /d/whose' >/dev/null
+"${RUN[@]}" --name mv-vol -v mv-mine:/d "$IMG" sh -c "echo docker > /d/whose; exec sleep 6000" >/dev/null
+t own-volume-refused "Piri already has a volume mv-mine of its own" "$KIRI" import default --move --yes mv-vol
+t own-volume-untouched mine "${K[@]}" run --rm -v mv-mine:/d "$IMG" cat /d/whose
+t own-volume-still-running "running absent" echo "$(in_docker mv-vol) $(in_piri mv-vol)"
+# A tag that names another image by now: the container keeps the one it has.
+image_with() { "${D[@]}" run --name mv-tmp "$IMG" touch "/$1" && "${D[@]}" commit mv-tmp "$2" && "${D[@]}" rm mv-tmp; }
+image_with old mv-img:tag >/dev/null
+"${RUN[@]}" --name mv-tag mv-img:tag sleep 6000 >/dev/null
+image_with new mv-img:tag >/dev/null
+t moved-tag-moves "mv-tag: moved" "$KIRI" import default --move --yes mv-tag
+t moved-tag-keeps-its-image "old only" "${K[@]}" exec mv-tag sh -c '[ -e /old ] && [ ! -e /new ] && echo old only'
+image_with other mv-img:other >/dev/null
+"${RUN[@]}" --name mv-other mv-img:other sleep 6000 >/dev/null
+"${K[@]}" tag "$IMG" mv-img:other
+t other-image-refused "Piri has another image by the name mv-img:other" "$KIRI" import default --move --yes mv-other
+t other-image-still-running "running absent" echo "$(in_docker mv-other) $(in_piri mv-other)"
+
+echo "== Ctrl-C, while a volume is copied"
+copying mv-int
+t int-one-move-at-a-time "another move is under way" "$KIRI" import default --move --yes mv-lone
+kill -INT "$MOVE"; wait "$MOVE"
+sed 's/^/    /' "$WORK/mv-int.log"
+t int-says-so "mv-int: not moved: " cat "$WORK/mv-int.log"
+t int-back "running absent absent" echo "$(in_docker mv-int) $(in_piri mv-int) $(volume_in_piri mv-int-data)"
+t int-restart-policy on-failure:4 policy mv-int
+t int-nothing-left "No move was cut off" "$KIRI" import --recover
+
+echo "== started again in Docker, while its volume is copied"
+copying mv-again
+"${D[@]}" start mv-again >/dev/null
+wait "$MOVE"
+sed 's/^/    /' "$WORK/mv-again.log"
+t again-not-in-both "running absent absent" echo "$(in_docker mv-again) $(in_piri mv-again) $(volume_in_piri mv-again-data)"
+t again-restart-policy on-failure:4 policy mv-again
+
+echo "== killed, while a volume is copied"
+copying mv-kill
+kill -KILL "$MOVE"; wait "$MOVE" 2>/dev/null
+t kill-is-down "exited no:0" echo "$(in_docker mv-kill) $(policy mv-kill)"
+t kill-recovers "in Docker again as before: mv-kill" "$KIRI" import --recover
+t kill-back "running absent absent" echo "$(in_docker mv-kill) $(in_piri mv-kill) $(volume_in_piri mv-kill-data)"
+t kill-restart-policy on-failure:4 policy mv-kill
+copying mv-kill
+kill -KILL "$MOVE"; wait "$MOVE" 2>/dev/null
+out=$("$KIRI" import default --move --yes mv-kill 2>&1)
+t kill-next-move-recovers "An earlier move was cut off" echo "$out"
+t kill-next-move-moves "mv-kill: moved" echo "$out"
+t kill-whole "314572800 whole" "${K[@]}" exec mv-kill sh -c 'echo $(stat -c %s /d/big) $(cat /d/end)'
 
 echo "== a connection that drops"
 # In a terminal of its own, which goes away as the container is stopped.

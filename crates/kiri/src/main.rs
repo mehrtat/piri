@@ -245,6 +245,8 @@ const USAGE_LINES: &[&str] = &[
     "       piri import [default | rootless | desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]   copy what Docker has here",
     #[cfg(target_os = "linux")]
     "       piri import [default | rootless | desktop-linux] --move [-y|--yes] [CONTAINER...]   stop containers in Docker and run them in Piri",
+    #[cfg(target_os = "linux")]
+    "       piri import --recover   put right what a move that was cut off (a power cut, a kill) left",
     #[cfg(windows)]
     "       piri import [desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]",
     #[cfg(target_os = "macos")]

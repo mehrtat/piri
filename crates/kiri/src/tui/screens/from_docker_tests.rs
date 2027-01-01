@@ -175,6 +175,51 @@ fn a_failure_is_told_in_full() {
 }
 
 #[test]
+fn a_move_that_was_cut_off_is_said_first_and_put_right() {
+    let cut = |back: bool| {
+        let mut e = sources(json!({}));
+        e["unfinished"] = json!({"text": "A move from Docker was cut off. Stopped there, and not in Piri: db.", "back": back});
+        e
+    };
+    let mut s = opened();
+    assert!(toasts(&key(&mut s, 'R')).contains("No move was cut off"));
+    event(&mut s, cut(true));
+    assert!(s.banner().unwrap().contains("cut off"), "before what Docker has");
+    assert!(render(&mut s, 120, 35).contains("R puts it right"));
+    let (tag, question) = asked(&key(&mut s, 'R'));
+    assert!(tag == "recover" && question.contains("not in Piri: db") && question.contains("run in Docker again as before"), "{question}");
+    let yes = confirmed(&mut s, "recover");
+    assert_eq!(sent(&yes), [json!({"cmd": "import", "name": "default", "value": {"recover": true}})]);
+    assert!(sent(&confirmed(&mut s, "recover")).is_empty(), "once");
+    assert!(s.banner().unwrap().starts_with("Putting right") && render(&mut s, 120, 35).contains("Putting right what was cut off"));
+    let end = event(&mut s, json!({"type": "importdone", "moved": true, "done": 0, "failed": 0, "note": "An earlier move was cut off: in Docker again as before: db.", "error": null}));
+    assert!(toasts(&end).contains("in Docker again") && !toasts(&end).contains("0 moved"), "{}", toasts(&end));
+    assert_eq!(sent(&end), [json!({"cmd": "importsources"})]);
+    event(&mut s, sources(json!({})));
+    assert!(s.banner().unwrap().contains("They can move here"));
+    // Those that had started in Piri stay there.
+    event(&mut s, cut(false));
+    assert!(asked(&key(&mut s, 'R')).1.contains("They stay in Piri"));
+    // With Docker stopped it is still said.
+    let mut stopped = cut(true);
+    stopped["sources"][0]["running"] = json!(false);
+    event(&mut s, stopped);
+    let text = render(&mut s, 100, 24);
+    assert!(text.contains("cut off") && text.contains("sudo systemctl start docker"), "{text}");
+    assert!(s.banner().is_some());
+}
+
+#[test]
+fn a_move_that_failed_is_looked_at_again_from_the_start() {
+    let mut s = opened();
+    key(&mut s, 'A');
+    confirmed(&mut s, "move");
+    let end = event(&mut s, json!({"type": "importdone", "moved": true, "done": 0, "failed": 0, "error": "another move is under way: let it finish first"}));
+    assert!(toasts(&end).contains("under way"));
+    assert_eq!(sent(&end), [json!({"cmd": "importsources"})]);
+}
+
+#[test]
 fn a_copy_asks_nothing_and_stops_nothing() {
     let mut s = opened();
     key(&mut s, '2');

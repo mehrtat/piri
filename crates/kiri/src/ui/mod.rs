@@ -4241,7 +4241,15 @@ fn handle_with(
         }
         // Settings → Import, from OrbStack or Docker Desktop.
         "importsources" => {
-            std::thread::spawn(|| emit(serde_json::json!({"type": "importsources", "sources": import::sources()}).to_string()));
+            std::thread::spawn(|| {
+                #[allow(unused_mut)]
+                let mut event = serde_json::json!({"type": "importsources", "sources": import::sources()});
+                #[cfg(target_os = "linux")]
+                {
+                    event["unfinished"] = import::moving::unfinished();
+                }
+                emit(event.to_string());
+            });
             Ok(())
         }
         "inventory" => {
@@ -4263,9 +4271,9 @@ fn handle_with(
             std::thread::spawn(move || {
                 // Stopped there and started here, by a process of its own.
                 #[cfg(target_os = "linux")]
-                if picked["move"] == true {
+                if picked["move"] == true || picked["recover"] == true {
                     let names: Vec<String> = picked["containers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-                    import::linux::move_detached(&source, &names, emit);
+                    import::moving::detached(&source, (picked["recover"] != true).then_some(&names), emit);
                     let _ = tx.send(Cmd::Refresh);
                     return;
                 }

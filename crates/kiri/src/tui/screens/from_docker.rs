@@ -1,6 +1,6 @@
 //! From Docker: what the Docker Engine beside Piri has that Piri does not,
 //! and bringing it over. A move stops containers in Docker, copies them with
-//! their volumes and starts them in Piri (import/linux.rs); a copy leaves
+//! their volumes and starts them in Piri (import/moving.rs); a copy leaves
 //! Docker as it is. The message the other screens show about it is here too.
 
 use std::collections::HashMap;
@@ -80,7 +80,7 @@ impl Item {
         }
     }
 
-    /// They move together or not at all (`groups` in import/linux.rs).
+    /// They move together or not at all (`groups` in import/moving.rs).
     fn tied(&self, other: &Item) -> bool {
         (!self.project.is_empty() && self.project == other.project) || self.volumes.iter().any(|v| other.volumes.contains(v)) || self.joins == other.name || other.joins == self.name
     }
@@ -101,9 +101,20 @@ struct Step {
     about: String,
 }
 
+/// A move that was cut off (a power cut, a kill), as the backend tells it.
+#[derive(Debug, Clone)]
+struct Unfinished {
+    text: String,
+    /// Putting it right starts containers in Docker again; else it is Piri
+    /// that has them.
+    back: bool,
+}
+
 #[derive(Debug, Default)]
 struct Run {
     moving: bool,
+    /// Not a move of its own: what an earlier one left is put right.
+    recovering: bool,
     total: usize,
     done: usize,
     failed: usize,
@@ -121,6 +132,7 @@ pub struct FromDocker {
     items: Option<[Vec<Item>; 3]>,
     /// Why it could not be read.
     error: String,
+    unfinished: Option<Unfinished>,
     steps: HashMap<(usize, String), Step>,
     run: Option<Run>,
     /// The containers the question on screen is about.
@@ -152,6 +164,7 @@ impl Default for FromDocker {
             source: String::new(),
             items: None,
             error: String::new(),
+            unfinished: None,
             steps: HashMap::new(),
             run: None,
             pending: Vec::new(),
@@ -259,6 +272,7 @@ impl FromDocker {
             .collect();
         let pick = sources.iter().find(|s| s.id == self.source).or_else(|| sources.iter().find(|s| s.running && !s.denied)).or_else(|| sources.iter().find(|s| s.running)).or_else(|| sources.first()).cloned();
         self.sources = Some(sources);
+        self.unfinished = event["unfinished"]["text"].as_str().map(|t| Unfinished { text: clean(t), back: event["unfinished"]["back"] == true });
         let pick = pick.unwrap_or_default();
         if pick.id != self.source {
             self.items = None;
@@ -404,6 +418,25 @@ impl FromDocker {
         ctx.confirm("move", "Move to Piri", body);
     }
 
+    fn ask_recover(&mut self, ctx: &mut Ctx) {
+        let Some(cut) = &self.unfinished else { return ctx.toast(ToastKind::Info, "No move was cut off") };
+        if self.busy(ctx) {
+            return;
+        }
+        let what = if cut.back {
+            "What it had made in Piri is removed, and the containers run in Docker again as before, with their restart policies."
+        } else {
+            "They stay in Piri with what they wrote since, and one that had not started yet is started there. In Docker they stay stopped."
+        };
+        ctx.confirm("recover", "Put it right?", vec![cut.text.clone(), what.to_owned()]);
+    }
+
+    fn recover(&mut self, ctx: &mut Ctx) {
+        self.steps.clear();
+        self.run = Some(Run { moving: true, recovering: true, ..Run::default() });
+        ctx.send("import", json!({"name": self.source, "value": {"recover": true}}));
+    }
+
     fn copy(&mut self, ctx: &mut Ctx) {
         if self.busy(ctx) {
             return;
@@ -459,8 +492,13 @@ impl FromDocker {
         // What never got a turn is not waiting any more.
         self.steps.retain(|_, s| s.state != "waiting" && s.state != "running");
         let verb = if run.moving { "moved to Piri" } else { "copied to Piri" };
+        // What became of a move that was cut off before this one.
+        if let Some(note) = event["note"].as_str() {
+            ctx.toast(ToastKind::Info, note);
+        }
         match event["error"].as_str() {
             Some(why) => ctx.toast(ToastKind::Error, why),
+            None if run.recovering => {}
             None if failed > 0 => ctx.toast(ToastKind::Error, format!("{done} {verb}, {failed} not. Each says why under the list.")),
             None => ctx.toast(ToastKind::Ok, format!("{done} {verb}")),
         }
@@ -471,7 +509,12 @@ impl FromDocker {
                 self.ask_switch(ctx);
             }
         }
-        self.read(ctx);
+        // A move that failed may have left something to put right.
+        if run.recovering || (run.moving && (failed > 0 || event["error"].is_string())) {
+            self.look(ctx);
+        } else {
+            self.read(ctx);
+        }
         self.redraw();
     }
 
@@ -514,6 +557,12 @@ impl FromDocker {
         self.look(ctx);
     }
 
+    /// Above all else the page says: a move that was cut off.
+    fn cut_off(&self, theme: &Theme) -> Vec<Line<'static>> {
+        let Some(cut) = self.unfinished.as_ref().filter(|_| self.run.is_none()) else { return Vec::new() };
+        vec![Line::styled(format!("{} R puts it right.", cut.text), theme.bold(Tone::Err))]
+    }
+
     /// What the page says in place of a list.
     fn instead(&self, theme: &Theme) -> Option<Vec<Line<'static>>> {
         let head = |t: &str, tone: Tone| Line::styled(t.to_owned(), theme.bold(tone));
@@ -553,7 +602,7 @@ impl FromDocker {
     /// Under the list: all there is to say of the row under the cursor.
     fn about(&self, theme: &Theme) -> Vec<Line<'static>> {
         let tab = self.tab.at;
-        let mut lines = Vec::new();
+        let mut lines = self.cut_off(theme);
         let item = self.tables[tab].current_id().and_then(|id| self.of(tab).iter().find(|i| i.name == id));
         if let Some(i) = item {
             lines.push(Line::styled(clean(&i.name), theme.bold(Tone::Light)));
@@ -579,7 +628,10 @@ impl FromDocker {
                 }
             }
         }
-        if let Some(run) = &self.run {
+        if let Some(run) = self.run.as_ref().filter(|r| r.recovering) {
+            debug_assert!(run.moving);
+            lines.push(Line::styled("Putting right what was cut off…", theme.bold(Tone::Warn)));
+        } else if let Some(run) = &self.run {
             let verb = if run.moving { "Moving" } else { "Copying" };
             let goes_on = if run.moving { " It goes on if you quit or the connection drops." } else { "" };
             lines.push(Line::styled(format!("{verb} {} of {}.{goes_on}", (run.done + run.failed + 1).min(run.total), run.total), theme.bold(Tone::Warn)));
@@ -596,8 +648,14 @@ impl FromDocker {
 
     fn message(&self) -> Option<String> {
         if let Some(run) = &self.run {
+            if run.recovering {
+                return Some("Putting right a move from Docker that was cut off.".to_owned());
+            }
             let verb = if run.moving { "Moving" } else { "Copying" };
             return Some(format!("{verb} from {}: {} of {} done{}", self.label(), run.done, run.total, if run.failed > 0 { format!(", {} failed", run.failed) } else { String::new() }));
+        }
+        if let Some(cut) = &self.unfinished {
+            return Some(cut.text.clone());
         }
         let source = self.current_source().filter(|s| s.running)?;
         if !self.prefs {
@@ -695,6 +753,7 @@ impl Screen for FromDocker {
                 let names: Vec<String> = self.missing(CONTAINERS).map(|i| i.name.clone()).collect();
                 self.ask_move(&names, ctx);
             }
+            KeyCode::Char('R') => self.ask_recover(ctx),
             KeyCode::Char('c') => self.copy(ctx),
             KeyCode::Char('u') => self.ask_switch(ctx),
             KeyCode::Char('n') => {
@@ -756,6 +815,11 @@ impl Screen for FromDocker {
                     self.begin(CONTAINERS, names, true, ctx);
                 }
             }
+            "recover" => {
+                if self.unfinished.is_some() && !self.busy(ctx) {
+                    self.recover(ctx);
+                }
+            }
             "switch" => ctx.send("usecontext", json!({"name": self.ours})),
             "start" => {
                 ctx.run(page::as_root(["systemctl", "start", "docker"].map(str::to_owned).to_vec()));
@@ -783,7 +847,12 @@ impl Screen for FromDocker {
             }
         };
         if let Some(lines) = self.instead(theme) {
-            return draw(buf, inside, &lay(&lines, inside.width));
+            let mut all = self.cut_off(theme);
+            if !all.is_empty() {
+                all.push(Line::default());
+            }
+            all.extend(lines);
+            return draw(buf, inside, &lay(&all, inside.width));
         }
         let counts = [0, 1, 2].map(|t| format!("{} {}", TABS[t], self.of(t).len()));
         let rest = self.tab.render(inside, buf, theme, &counts.each_ref().map(String::as_str), focused);
@@ -799,9 +868,13 @@ impl Screen for FromDocker {
     fn actions(&self) -> Vec<Action> {
         use KeyCode::Char as C;
         if self.current_source().is_some_and(|s| !s.running) {
+            // A move cannot be put right while Docker is stopped.
             return vec![Action::new("D", C('D'), "start Docker").hint(), Action::new("r", C('r'), "look again").hint(), Action::new("s", C('s'), "another Docker")];
         }
         let mut all = vec![Action::new("Enter", KeyCode::Enter, "menu").hint()];
+        if self.unfinished.is_some() {
+            all.push(Action::new("R", C('R'), "put right the move that was cut off").hint());
+        }
         if self.tab.at == CONTAINERS {
             all.push(Action::new("m", C('m'), "move to Piri").hint());
         }
