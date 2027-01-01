@@ -99,7 +99,6 @@ mod hostaccess;
 // The window's parts (needed, the log-out and restart) stay unused without it.
 #[cfg_attr(not(feature = "window"), allow(dead_code))]
 mod onboarding;
-#[cfg(any(target_os = "macos", windows))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod import;
 #[cfg(unix)]
@@ -242,6 +241,12 @@ const USAGE_LINES: &[&str] = &[
     "       piri vm [status | set [--vmm auto|hvf|vz] [--shared-nat on|off] [--userspace-nat on|off] [--nested-virtualization on|off] [--fast-cores on|off]]   macOS VM settings",
     #[cfg(target_os = "macos")]
     "       piri import [orbstack | desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]",
+    #[cfg(target_os = "linux")]
+    "       piri import [default | rootless | desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]   copy what Docker has here",
+    #[cfg(target_os = "linux")]
+    "       piri import [default | rootless | desktop-linux] --move [-y|--yes] [CONTAINER...]   stop containers in Docker and run them in Piri",
+    #[cfg(target_os = "linux")]
+    "       piri import --recover   put right what a move that was cut off (a power cut, a kill) left",
     #[cfg(windows)]
     "       piri import [desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]",
     #[cfg(target_os = "macos")]
@@ -726,10 +731,8 @@ fn main() -> ExitCode {
         Some(Command::Usb(rest)) => usb::run(rest),
         #[cfg(unix)]
         Some(Command::Gpu(rest)) => gpu_cli::run(rest),
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         Some(Command::Import(rest)) => import::run(rest),
-        #[cfg(target_os = "linux")]
-        Some(Command::Import(rest)) => linux_import(rest),
         #[cfg(target_os = "macos")]
         Some(Command::Vm(rest)) => vm_cli::run(rest),
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -815,18 +818,6 @@ fn main() -> ExitCode {
         }
     };
     exit_cli(result, args.first().map(String::as_str))
-}
-
-#[cfg(any(target_os = "linux", test))]
-const LINUX_IMPORT_ERROR: &str = "`kiri import` is currently available on macOS and Windows. On Linux, transfer images with `docker --context <source> save IMAGE | kiri load` (volumes and containers must be migrated separately; for rootfs tarballs, use `kiri image import`).";
-
-#[cfg(any(target_os = "linux", test))]
-fn linux_import(args: &[String]) -> std::io::Result<()> {
-    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help" | "help")) {
-        println!("{LINUX_IMPORT_ERROR}");
-        return Ok(());
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, LINUX_IMPORT_ERROR))
 }
 
 /// Where the `kiri` package puts the window: the same command built with
@@ -1008,7 +999,9 @@ mod tests {
             assert!(!help.contains("--when-away"), "Linux's package manager updates Piri: no `--when-away`:\n{help}");
             // `kiri setup` on Linux is the first-run checklist (onboarding.rs).
             assert!(cmds.contains(&"setup"), "Linux help missing `setup`:\n{help}");
-            for mac_cmd in ["vm", "import", "bench", "boot"] {
+            assert!(cmds.contains(&"import"), "Linux help missing `import`:\n{help}");
+            assert!(help.contains("--move [-y|--yes] [CONTAINER...]"), "Linux help missing `piri import --move`:\n{help}");
+            for mac_cmd in ["vm", "bench", "boot"] {
                 assert!(!cmds.contains(&mac_cmd), "Linux help must not list macOS-only `{mac_cmd}`:\n{help}");
             }
         }
@@ -1125,11 +1118,6 @@ mod tests {
             assert!(matches!(Command::parse(&import_args), Some(Command::Import(_))));
         }
         assert!(matches!(Command::parse(&["image".to_owned(), "import".to_owned()]), Some(Command::Docker(_))));
-        assert!(super::linux_import(&["--help".to_owned()]).is_ok());
-        let err = super::linux_import(&["desktop-linux".to_owned(), "--list".to_owned()]).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-        assert!(err.to_string().contains("save IMAGE | kiri load"), "{err}");
-        assert!(err.to_string().contains("kiri image import"), "{err}");
         #[cfg(windows)]
         {
             for unix_cmd in ["bridge", "ui", "tui", "vm", "bench", "boot", "raw"] {
@@ -1275,6 +1263,10 @@ mod tests {
         #[cfg(any(target_os = "macos", windows))]
         {
             subcommands.extend([&["setup"][..], &["import"]]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            subcommands.push(&["import"]);
         }
         #[cfg(target_os = "macos")]
         {

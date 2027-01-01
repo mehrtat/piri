@@ -4994,8 +4994,8 @@ function importable() {
 
 function importPane() {
   const im = ui.imp;
-  if (!im.sources) return `<div class="pane"><h3>${tr("Import")}</h3><p class="muted">${tr("Looking for OrbStack and Docker Desktop…")}</p></div>`;
-  if (!im.sources.length) return `<div class="pane"><h3>${tr("Import")}</h3><p class="muted">${tr("Nothing to import from: OrbStack and Docker Desktop aren't on this {host}.", { host: tr(HOST) })}</p></div>`;
+  if (!im.sources) return `<div class="pane"><h3>${tr("Import")}</h3><p class="muted">${LINUX ? tr("Reading what {name} has…", { name: "Docker" }) : tr("Looking for OrbStack and Docker Desktop…")}</p></div>`;
+  if (!im.sources.length) return `<div class="pane"><h3>${tr("Import")}</h3><p class="muted">${LINUX ? tr("{name} isn't running. Start it to import from it; it doesn't need to stay open afterwards.", { name: "Docker Engine" }) : tr("Nothing to import from: OrbStack and Docker Desktop aren't on this {host}.", { host: tr(HOST) })}</p></div>`;
   const src = im.sources.find((s) => s.id === im.source) || im.sources[0];
   const seg = im.sources.map((s) => `<button data-impsrc="${s.id}" aria-pressed="${s.id === src.id}">${esc(s.label)}</button>`).join("");
   let body;
@@ -11144,7 +11144,7 @@ window.kiri = {
         if (ui.bl.sel?.id === e.id && (!e.source || (ui.bl.sel?.source || "") === e.source)) { ui.bl.d = e; if (ui.view === "builds") renderBuilds(); }
         break;
       case "usedcontext": ui.ctxSwitching = false; if (e.error) toast("error", tr("Couldn't switch docker: {error}", { error: e.error })); if (ui.view === "settings") render(); break;
-      case "importsources": ui.imp.sources = e.sources; { const s = e.sources.find((x) => x.id === ui.imp.source) || e.sources.find((x) => x.running && x.id === ui.status?.context) || e.sources.find((x) => x.running) || e.sources[0]; if (s) { ui.imp.source = s.id; if (s.running) send("inventory", { name: s.id }); } } if (ui.view === "settings") render(); break;
+      case "importsources": ui.imp.sources = e.sources.filter((x) => !x.absent); { const all = ui.imp.sources, s = all.find((x) => x.id === ui.imp.source) || all.find((x) => x.running && x.id === ui.status?.context) || all.find((x) => x.running) || all[0]; if (s) { ui.imp.source = s.id; if (s.running) send("inventory", { name: s.id }); } } if (ui.view === "settings") render(); break;
       case "inventory": ui.imp.inv = e; if (ui.view === "settings") render(); renderImportStrip(); drawImportModal(); break;
       case "importstep": ctxStep(e); ui.imp.steps[`${e.kind}/${e.name}`] = e; if (e.state !== "running") ui.imp.picked[e.kind].delete(e.name); if (ui.view === "settings") render(); drawImportModal(); break;
       case "importdone": if (ctx.card?.total) { ctx.card.finished = true; drawCtxCard(); } ui.imp.running = false; ui.imp.summary = e.failed ? tr("Imported {done}; {failed} failed (hover “Failed” for why).", { done: e.done, failed: e.failed }) : trn(e.done, "Imported {n} item.", "Imported {n} items."); send("inventory", { name: ui.imp.source }); toast(e.failed ? "error" : "ok", ui.imp.summary); drawImportModal(); break;

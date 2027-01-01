@@ -343,6 +343,12 @@ pub(crate) fn request_to(sock: &Path, method: &str, path: &str, body: Option<&Va
     send_to(sock, method, path, body, "")
 }
 
+/// A request without a body to the engine at `sock`, whichever it is.
+#[cfg(target_os = "linux")]
+pub fn request_at(sock: &Path, method: &str, path: &str) -> io::Result<Response> {
+    send_to(sock, method, path, None, "")
+}
+
 #[cfg(unix)]
 fn send_to(sock: &Path, method: &str, path: &str, body: Option<&Value>, extra: &str) -> io::Result<Response> {
     send_on(connect_to(sock, Some(Duration::from_secs(120)))?, method, path, body, extra)
