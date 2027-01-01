@@ -75,7 +75,9 @@ def main():
     check(code == 0, f"pull: {out}")
     project = ("--label", "com.docker.compose.project=mvtui")
     keep = "mkdir -p /data; echo kept >> /data/f; exec sleep 6000"
-    fill = "dd if=/dev/zero of=/d/big bs=1M count=300 2>/dev/null; echo whole > /d/end; exec sleep 6000"
+    # Only in Docker: what is read in Piri is the copy, not a file being
+    # written anew.
+    fill = "[ -e /d/end ] || { dd if=/dev/zero of=/d/big bs=1M count=300 2>/dev/null; echo whole > /d/end; }; exec sleep 6000"
     for name, extra, script in (
         (DB, (*project, "-v", f"{VOLUME}:/data"), keep),
         (WEB, project, keep),
