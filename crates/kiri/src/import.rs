@@ -8,6 +8,11 @@
 //! Containers arrive stopped, with the files they wrote outside their
 //! volumes: what `docker diff` lists, read path by path with `docker cp`
 //! into the container's writable layer in Piri (#410).
+//!
+//! On a Linux host the source is Docker Engine beside Piri (`linux`).
+
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -19,7 +24,14 @@ use crate::client;
 
 /// The engines Piri can import from: docker context name, label. Docker
 /// Desktop's context has the same name on Windows; OrbStack is Mac-only.
-pub const SOURCES: &[(&str, &str)] = if cfg!(windows) { &[("desktop-linux", "Docker Desktop")] } else { &[("orbstack", "OrbStack"), ("desktop-linux", "Docker Desktop")] };
+/// On Linux it is Docker Engine, whose context is docker's `default`.
+pub const SOURCES: &[(&str, &str)] = if cfg!(windows) {
+    &[("desktop-linux", "Docker Desktop")]
+} else if cfg!(target_os = "linux") {
+    &[("default", "Docker Engine"), ("rootless", "rootless Docker"), ("desktop-linux", "Docker Desktop")]
+} else {
+    &[("orbstack", "OrbStack"), ("desktop-linux", "Docker Desktop")]
+};
 
 // kiri-win builds this file too, where docker_cli() gives a String.
 #[allow(clippy::useless_conversion)]
@@ -35,6 +47,8 @@ fn cli() -> io::Result<Command> {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     cmd.env_remove("DOCKER_HOST").env_remove("DOCKER_CONTEXT");
+    #[cfg(target_os = "linux")]
+    linux::aim(&mut cmd)?;
     Ok(cmd)
 }
 
@@ -45,6 +59,15 @@ fn label(id: &str) -> &str {
 
 fn known(source: &str) -> io::Result<&'static str> {
     SOURCES.iter().find(|(c, _)| *c == source).map(|(c, _)| *c).ok_or_else(|| io::Error::other(format!("unknown source {source}")))
+}
+
+/// [`known`], and on Linux that it can be read from now: docker's `default`
+/// may lead to Piri itself there.
+fn from(source: &str) -> io::Result<&'static str> {
+    #[cfg(target_os = "linux")]
+    return linux::usable(source);
+    #[cfg(not(target_os = "linux"))]
+    known(source)
 }
 
 /// `docker --context ctx <args>`, its output as JSON lines.
@@ -71,6 +94,9 @@ fn json_lines_found(ctx: &str, args: &[&str]) -> io::Result<Vec<Value>> {
 
 /// Which sources are installed and answering.
 pub fn sources() -> Vec<Value> {
+    #[cfg(target_os = "linux")]
+    return linux::sources();
+    #[cfg(not(target_os = "linux"))]
     SOURCES
         .iter()
         .map(|(ctx, label)| {
@@ -88,7 +114,13 @@ fn anonymous(name: &str) -> bool {
 /// oldest first, the order they were made in, so one that joins another's
 /// network (`container:`) comes after that one.
 pub fn inventory(source: &str) -> io::Result<Value> {
-    let ctx = known(source)?;
+    inventory_with(source, true)
+}
+
+/// [`inventory`]; without `look`, every volume of the same name counts as
+/// there: no container is run to see which are empty.
+pub fn inventory_with(source: &str, look: bool) -> io::Result<Value> {
+    let ctx = from(source)?;
     let kiri = crate::flavor::CONTEXT.get();
     let mine = |args: &[&str], key: &str| -> Vec<String> {
         json_lines(kiri, args).unwrap_or_default().iter().filter_map(|v| v[key].as_str().map(str::to_owned)).collect()
@@ -128,6 +160,7 @@ pub fn inventory(source: &str) -> io::Result<Value> {
     let both: Vec<String> = names.iter().filter(|n| kiri_volumes.contains(n)).cloned().collect();
     let states = match both.is_empty() {
         true => Vec::new(),
+        false if !look => both.iter().map(|n| (n.clone(), Filled::Yes)).collect(),
         false => match helper_in_kiri() {
             Ok(Some(img)) => kiri_states(&both, &img).unwrap_or_default(),
             _ => Vec::new(),
@@ -148,6 +181,8 @@ pub fn inventory(source: &str) -> io::Result<Value> {
         })
         .collect();
     containers.reverse();
+    #[cfg(target_os = "linux")]
+    linux::enrich(ctx, &mut containers)?;
     Ok(json!({"source": ctx, "images": images, "volumes": volumes, "containers": containers}))
 }
 
@@ -248,7 +283,7 @@ fn pipe_with(mut from: Command, mut to: Command, from_ctx: &str, allow_file_chan
 /// has no name, so Piri would know it only by its id and the container
 /// that names it would not find it (#377): its manifest gets the name.
 pub fn image(source: &str, name: &str) -> io::Result<()> {
-    let ctx = known(source)?;
+    let ctx = from(source)?;
     let mut save = cli()?;
     save.args(["--context", ctx, "save", name]);
     let mut load = cli()?;
@@ -734,11 +769,15 @@ pub fn volume(source: &str, name: &str) -> io::Result<()> {
 /// source uses it. A volume Piri already has files in is left as it is;
 /// one a copy left unfinished is emptied and copied again.
 pub fn volume_with(source: &str, name: &str, force: bool) -> io::Result<()> {
-    let ctx = known(source)?;
+    let ctx = from(source)?;
     let kiri = crate::flavor::CONTEXT.get();
     // Reading it below would make it on the source.
     if !has(ctx, "volume", name) {
         return Err(io::Error::other(format!("{ctx}: no such volume: {name}")));
+    }
+    #[cfg(target_os = "linux")]
+    if linux::same_mount(ctx, name)? {
+        return Ok(());
     }
     let there = has(kiri, "volume", name);
     let already = || io::Error::new(io::ErrorKind::AlreadyExists, format!("Piri already has {name} with files in it, and it is left as it is"));
@@ -781,6 +820,8 @@ pub fn volume_with(source: &str, name: &str, force: bool) -> io::Result<()> {
             return Err(io::Error::other(why));
         }
     }
+    #[cfg(target_os = "linux")]
+    linux::keep_labels(ctx, name)?;
     let src_gnu = if gnu_tar(&img) { source_gnu_helper(ctx)? } else { None };
     let reader = format!("kiri-import-{name}");
     let leftover = json_lines(ctx, &["inspect", "--type", "container", "--format", "{{json .Config.Labels}}", &reader]).unwrap_or_default();
@@ -804,7 +845,8 @@ pub fn volume_with(source: &str, name: &str, force: bool) -> io::Result<()> {
         // Offline / no official GNU tar helper on both engines: fall back to
         // a stopped reader + `docker cp` so volume import still works (#376)
         // without running any unverified image on the source (#506).
-        eprintln!("kiri: importing volume {name} without extended attributes (no official Debian or Ubuntu image available on both engines)");
+        // Not eprintln!, which ends the program when no one is left to read it.
+        let _ = writeln!(io::stderr(), "kiri: importing volume {name} without extended attributes (no official Debian or Ubuntu image available on both engines)");
         let names = image_names(ctx)?;
         let reader_image = match names.first() {
             Some(n) => n.clone(),
@@ -993,7 +1035,7 @@ static BROUGHT: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(
 /// networks are brought first. `joining`: the containers waiting on this
 /// one for its network, so a loop stops.
 pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -> io::Result<()> {
-    let ctx = known(source)?;
+    let ctx = from(source)?;
     let kiri = crate::flavor::CONTEXT.get();
     if joining.contains(&name) {
         return Err(io::Error::other(format!("{name}: the containers {} join each other's network in a loop", joining.join(", "))));
@@ -1035,7 +1077,7 @@ pub fn container_with(source: &str, name: &str, force: bool, joining: &[&str]) -
         let aliases: Vec<&Value> = ep["Aliases"].as_array().into_iter().flatten().filter(|a| a.as_str() != Some(short.as_str())).collect();
         networks.insert(net.clone(), json!({"Aliases": aliases}));
     }
-    let r = client::request("POST", &format!("/containers/create?name={name}"), Some(&create_body(&info, &mode, networks.into())))?;
+    let r = client::request("POST", &format!("/containers/create?name={name}"), Some(&create_body_from(ctx, &info, &mode, networks.into())))?;
     if !r.ok() {
         return Err(io::Error::other(create_error(r.status, &r.error())));
     }
@@ -1661,6 +1703,28 @@ fn volumes_of(info: &Value) -> Vec<String> {
     names
 }
 
+/// [`create_body`] of a container of `ctx`. Docker Engine on this Linux host
+/// has no VM between: its paths are this host's own, `/mnt/mac` among them.
+fn create_body_from(ctx: &str, info: &Value, mode: &str, networks: Value) -> Value {
+    #[cfg(not(target_os = "linux"))]
+    let _ = ctx;
+    #[cfg(target_os = "linux")]
+    if ctx != "desktop-linux" {
+        let was = &info["HostConfig"];
+        let mut body = create_body(info, mode, networks);
+        let host = &mut body["HostConfig"];
+        if let (Some(now), Some(was)) = (host["Binds"].as_array_mut(), was["Binds"].as_array()) {
+            now.iter_mut().zip(was).for_each(|(now, was)| *now = was.clone());
+        }
+        if let (Some(now), Some(was)) = (host["Mounts"].as_array_mut(), was["Mounts"].as_array()) {
+            now.iter_mut().zip(was).filter(|(_, was)| was["Type"].as_str().unwrap_or("bind") == "bind").for_each(|(now, was)| now["Source"] = was["Source"].clone());
+        }
+        linux::keep_options(host, was);
+        return body;
+    }
+    create_body(info, mode, networks)
+}
+
 /// What Piri's create takes of the source's `inspect`: command, environment,
 /// labels, ports, mounts, restart policy, devices, DNS, healthcheck, limits
 /// and the rest Piri keeps, with `mode` its network mode in Piri and
@@ -1756,6 +1820,9 @@ fn create_body_for(info: &Value, mode: &str, networks: Value, windows: bool) -> 
 
 /// Whether `ctx`'s engine answers.
 fn answers(ctx: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return linux::look(ctx) == linux::Found::Running;
+    #[cfg(not(target_os = "linux"))]
     cli().is_ok_and(|mut c| c.args(["--context", ctx, "version", "--format", "{{.Server.Version}}"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()))
 }
 
@@ -1780,10 +1847,30 @@ fn pick(given: Option<&str>, answers: impl Fn(&str) -> bool) -> io::Result<&'sta
     }
 }
 
+/// [`pick`]; on Linux, when none answers, what to do about Docker Engine:
+/// start it, or read it as root.
+fn choose(given: Option<&str>) -> io::Result<&'static str> {
+    #[cfg(target_os = "linux")]
+    if let Some(id) = given {
+        return linux::usable(id);
+    }
+    let picked = pick(given, answers);
+    #[cfg(target_os = "linux")]
+    if picked.is_err() && matches!(linux::look("default"), linux::Found::Denied | linux::Found::Stopped) {
+        return linux::usable("default");
+    }
+    picked
+}
+
 const KINDS: [&str; 3] = ["image", "volume", "container"];
 #[cfg(windows)]
 const USAGE: &str = "usage: piri import [desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]";
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+const USAGE: &str = "usage: piri import [default|rootless|desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]
+       piri import [default|rootless|desktop-linux] --move [-y|--yes] [CONTAINER...]
+Copies what Docker Engine (default) has to Piri; containers arrive stopped.
+--move stops them in Docker and starts them in Piri, after asking. Nothing is deleted in Docker.";
+#[cfg(not(any(windows, target_os = "linux")))]
 const USAGE: &str = "usage: piri import [orbstack|desktop-linux] [--images] [--volumes] [--containers] [--list | [--force] [image|volume|container NAME]]";
 
 /// Which resource kinds a bulk `kiri import` or `kiri import --list` includes.
@@ -1883,10 +1970,14 @@ pub fn run(args: &[String]) -> io::Result<()> {
         return Ok(());
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    #[cfg(target_os = "linux")]
+    if args.contains(&"--move") {
+        return linux::run_move(&args);
+    }
     let (given, ask, force) = parse(&args)?;
     #[cfg(windows)]
     ensure_windows_kiri_context();
-    let source = pick(given, answers)?;
+    let source = choose(given)?;
     if !matches!(ask, Ask::List(_)) {
         client::check_alive()?;
     }
@@ -2164,6 +2255,12 @@ mod tests {
         let only_desktop = |c: &str| c == "desktop-linux";
         if cfg!(windows) {
             assert_eq!(pick(None, none).unwrap_err().to_string(), "nothing to import from: Docker Desktop isn't installed or running here");
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(pick(None, none).unwrap_err().to_string(), "nothing to import from: Docker Engine or rootless Docker or Docker Desktop isn't installed or running here");
+            assert_eq!(pick(None, |_: &str| true).unwrap(), "default");
+            assert_eq!(pick(Some("rootless"), |_: &str| true).unwrap(), "rootless");
+            assert!(pick(Some("default"), only_desktop).is_err());
+            assert_eq!(pick(Some("orbstack"), |_: &str| panic!("asked")).unwrap_err().to_string(), "unknown source orbstack");
         } else {
             assert_eq!(pick(None, none).unwrap_err().to_string(), "nothing to import from: OrbStack or Docker Desktop isn't installed or running here");
             assert!(pick(Some("orbstack"), only_desktop).is_err());
