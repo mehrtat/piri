@@ -19,6 +19,12 @@ A log of every merged bug fix in Piri, newest first, together with any later bug
 - Caused by: -
 - Check: `tests/move-from-docker.sh`, `tests/tui/move.py`, `tests/tui/smoke.py`, `tests/ui/import-linux.js`, `crates/kiri/src/tui/app_tests.rs::who_arrives_is_asked_once_about_what_docker_has`, `crates/kiri/src/import/moving.rs::what_belongs_together_moves_together`, `crates/kiri/src/import/moving.rs::who_would_be_left_behind_running_stops_the_move`, `crates/kiri/src/tui/screens/from_docker_tests.rs::a_move_that_was_cut_off_is_said_first_and_put_right`
 
+### Import: what root leaves no longer stops the account (unreleased)
+- Fixes: no issue (found by the live check of 0.8.0: the importer's own docker settings were under `XDG_CONFIG_HOME`, which a system may set for everyone, sudo included. After `sudo piri import` they belonged to root, every later reading of Docker by the person failed, and `piri tui` said nothing of Docker at all. They are in `~/.kiri` now, and a Docker that cannot be read is said)
+- Caused: none known
+- Caused by: -
+- Check: `.github/workflows/tests.yml` runs `tests/move-from-docker.sh` as root before `tests/tui/move.py`, `crates/kiri/src/tui/screens/from_docker_tests.rs::a_docker_that_piri_fails_to_read_is_not_passed_over_in_silence`
+
 ### Import: the source's log no longer holds a copy of the volume (unreleased)
 - Fixes: no issue (found by `tests/move-from-docker.sh`: the helper that streams a volume out of the source ran with Docker's default log driver, so the engine wrote everything it read, escaped as JSON, into the helper's log too. A big volume took several times its size on the source's disk until the copy ended, and a helper whose import was killed went on writing)
 - Caused: none known

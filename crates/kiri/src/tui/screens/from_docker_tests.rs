@@ -273,6 +273,18 @@ fn a_docker_that_cannot_be_read_says_what_to_do() {
 }
 
 #[test]
+fn a_docker_that_piri_fails_to_read_is_not_passed_over_in_silence() {
+    let mut s = FromDocker::default();
+    event(&mut s, json!({"type": "prefs", "prefs": {}}));
+    event(&mut s, sources(json!({})));
+    assert_eq!(s.banner(), None, "still reading");
+    event(&mut s, json!({"type": "inventory", "source": "default", "error": "no docker CLI found"}));
+    assert_eq!(s.banner().unwrap(), "Docker Engine runs here too, and Piri could not read what it has.");
+    key(&mut s, 'n');
+    assert_eq!(s.banner(), None);
+}
+
+#[test]
 fn the_menu_offers_only_what_can_be_done() {
     let mut s = opened();
     render(&mut s, 100, 30);

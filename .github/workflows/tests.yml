@@ -394,6 +394,11 @@ jobs:
           ls -l "$RUNNER_TEMP/bin"
       - name: Start the engine as a Linux host runs it
         run: sh scripts/ci/linux-host-engine.sh "$RUNNER_TEMP/bin"
+      # The fork's own: Piri takes over what Docker runs here. The runner has a
+      # Docker Engine. Before `piri tui`, as on a server where `sudo piri
+      # import` came first: what root leaves must not stop this account.
+      - name: tests/move-from-docker.sh
+        run: sudo --preserve-env=KIRI_TEST_REGISTRY,GITHUB_ACTIONS bash tests/move-from-docker.sh
       # The fork's own: `piri tui` in this static build, first against a fake
       # engine, then over a real SSH login on this one.
       - name: tests/tui
@@ -401,12 +406,9 @@ jobs:
           python3 tests/tui/smoke.py "$RUNNER_TEMP/bin/kiri"
           sh tests/tui/ssh-login.sh
           python3 tests/tui/live.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" kiri tui
-      # The fork's own: Piri takes over what Docker runs here, from the
-      # command and from `piri tui`. The runner has a Docker Engine.
-      - name: tests/move-from-docker.sh and tests/tui/move.py
-        run: |
-          sudo --preserve-env=KIRI_TEST_REGISTRY,GITHUB_ACTIONS bash tests/move-from-docker.sh
-          python3 tests/tui/move.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" kiri tui
+      # The fork's own: the same from `piri tui`.
+      - name: tests/tui/move.py
+        run: python3 tests/tui/move.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" kiri tui
       # As root, as on Kiri's Linux test machines, where every release is
       # checked this way.
       - name: tests/e2e.sh, strict
