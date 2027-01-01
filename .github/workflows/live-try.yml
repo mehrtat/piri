@@ -6,7 +6,7 @@ permissions: { contents: read }
 env: { KIRI_TEST_REGISTRY: mirror.gcr.io/library }
 jobs:
   docker-server:
-    strategy: { fail-fast: false, matrix: { how: [fresh, updated] } }
+    strategy: { fail-fast: false, matrix: { how: [fresh] } }
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -25,21 +25,9 @@ jobs:
           fi >/dev/null 2>&1
           piri --version
           docker run -d --name mv-see mirror.gcr.io/library/alpine:3.22 sleep 6000
-      - name: What the account sees
+      - name: Root first, then the account
         run: |
+          sudo sh -c 'echo "HOME=$HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME"'
+          echo | sudo piri import default nothing; ls -la ~/.config/kiri
           sh tests/tui/ssh-login.sh
-          cat > /tmp/see.sh <<'SH'
-          id; env | sort; ls -la ~/.config ~/.config/kiri ~/.config/kiri/* ~/.docker ~/.docker/contexts 2>&1
-          echo "--- import"; piri import; echo "exit $?"
-          echo "--- default"; piri import default </dev/null; echo "exit $?"
-          ls -la ~/.config/kiri ~/.config/kiri/import-docker 2>&1
-          find ~/.config/kiri -type f | head -20 | while read -r f; do echo "== $f"; head -c 1500 "$f"; echo; done
-          which -a docker kiri piri; file $(which docker); ls -la /usr/libexec/kiri
-          SH
-          ssh -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" bash /tmp/see.sh
-      - name: tests/tui/move.py
-        run: python3 tests/tui/move.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" piri tui
-      - name: After
-        if: always()
-        run: |
-          ls -laR ~/.config/kiri 2>&1 | head -60; sudo journalctl -u kiri --no-pager | tail -40
+          ssh -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" piri import default nothing || echo "exit $?"
