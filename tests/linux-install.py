@@ -79,7 +79,13 @@ class Machine:
         froms = ("ghcr.io/archlinux",) if self.system == ARCH else ("registry.opensuse.org", "mirror.gcr.io") if "/" in self.system else REGISTRIES
         user = USER if self.who == "tester" else "true"
         for place in froms * 2:
-            code, out = docker("build", "-t", self.image, "-", input=f"FROM {place}/{self.system}\nRUN {self.setup}\nRUN {user}\n", timeout=900)
+            try:
+                code, out = docker("build", "-t", self.image, "-", input=f"FROM {place}/{self.system}\nRUN {self.setup}\nRUN {user}\n", timeout=420)
+            except subprocess.TimeoutExpired:
+                # The system's own package mirror hangs now and then; the next
+                # try gets another one.
+                code, out = 1, f"{place}: not built after 420 s"
+                print(f"{self.system}: {out}", flush=True)
             if code == 0:
                 return
         fail(f"{self.system}: no image:\n{out[-3000:]}")

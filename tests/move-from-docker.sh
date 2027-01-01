@@ -230,7 +230,7 @@ t writer-is-seen "mv-writer was started in" cat "$WORK/mv-again.log"
 t writer-back "running absent absent" echo "$(in_docker mv-again) $(in_piri mv-again) $(volume_in_piri mv-again-data)"
 
 echo "== killed, while a volume is copied"
-JOURNAL=${XDG_CONFIG_HOME:-$HOME/.config}/kiri/import-docker/move.json
+JOURNAL=$HOME/.kiri/import-docker/move.json
 copying mv-kill
 kill -KILL "$MOVE"; wait "$MOVE" 2>/dev/null
 t kill-is-down "exited no:0" echo "$(in_docker mv-kill) $(policy mv-kill)"
