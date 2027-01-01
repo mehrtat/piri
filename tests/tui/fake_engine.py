@@ -51,8 +51,11 @@ def inspect(c):
 
 
 class Engine:
-    def __init__(self, path):
+    """`version`: what /version says; Docker's own has no KiriVersion."""
+
+    def __init__(self, path, version=None):
         self.path = path
+        self.version = version or {"Version": "29.0.0", "KiriVersion": "0.6.5-test", "ApiVersion": "1.52"}
         self.requests = []
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -132,7 +135,7 @@ class Engine:
         if path == "/info":
             return self._reply(conn, INFO)
         if path == "/version":
-            return self._reply(conn, {"Version": "29.0.0", "KiriVersion": "0.6.5-test", "ApiVersion": "1.52"})
+            return self._reply(conn, self.version)
         if path == "/containers/json":
             return self._reply(conn, CONTAINERS)
         if path == "/images/json":

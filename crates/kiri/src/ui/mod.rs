@@ -36,12 +36,14 @@ use crate::tui::host as window;
 pub(crate) mod bridge;
 #[cfg(any(target_os = "macos", feature = "window"))]
 pub use window::run;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::import;
 #[cfg(target_os = "macos")]
-use crate::{import, setup, update};
+use crate::{setup, update};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{import, setup, update};
+use linux::{setup, update};
 
 mod announce;
 #[cfg(any(feature = "window", not(target_os = "linux"), test))]
@@ -1338,7 +1340,7 @@ fn star_unsaved(e: &std::io::Error) {
 }
 
 fn set_pref(name: &str, value: serde_json::Value) {
-    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
+    if !matches!(name, "announceSeen" | "announceOffered" | "font" | "mono" | "fontSize" | "scale" | "termH" | "termFs" | "termFont" | "domainsAsked" | "theme" | "accent" | "importSeen" | "importAsked" | "updateAuto" | "updateAway" | "updateSkip" | "updateSnoozeUntil" | "forgeSkip" | "forgeSnoozeUntil" | "columnWidths" | "crashReports" | "ctxSnooze" | "ctxBack" | "logSize" | "starAsked" | "setupSkip" | "lang" | "langAsked" | "closeButton" | "startAtLogin" | "stopOnQuit" | "composeVars" | "composeCollapsed" | "pluginsEnabled" | "vmCardCollapsed") {
         return;
     }
     let Some(path) = prefs_path() else { return };
@@ -4239,13 +4241,21 @@ fn handle_with(
         }
         // Settings → Import, from OrbStack or Docker Desktop.
         "importsources" => {
-            std::thread::spawn(|| emit(serde_json::json!({"type": "importsources", "sources": import::sources()}).to_string()));
+            std::thread::spawn(|| {
+                #[allow(unused_mut)]
+                let mut event = serde_json::json!({"type": "importsources", "sources": import::sources()});
+                #[cfg(target_os = "linux")]
+                {
+                    event["unfinished"] = import::moving::unfinished();
+                }
+                emit(event.to_string());
+            });
             Ok(())
         }
         "inventory" => {
-            let source = msg.name;
+            let (source, look) = (msg.name, msg.value["quick"] != true);
             std::thread::spawn(move || {
-                let event = match import::inventory(&source) {
+                let event = match import::inventory_with(&source, look) {
                     Ok(mut v) => {
                         v["type"] = "inventory".into();
                         v
@@ -4259,6 +4269,14 @@ fn handle_with(
         "import" => {
             let (source, picked, tx) = (msg.name, msg.value, tx.clone());
             std::thread::spawn(move || {
+                // Stopped there and started here, by a process of its own.
+                #[cfg(target_os = "linux")]
+                if picked["move"] == true || picked["recover"] == true {
+                    let names: Vec<String> = picked["containers"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                    import::moving::detached(&source, (picked["recover"] != true).then_some(&names), emit);
+                    let _ = tx.send(Cmd::Refresh);
+                    return;
+                }
                 let (mut done, mut failed) = (0, 0);
                 for (kind, f) in [("images", import::image as fn(&str, &str) -> io::Result<()>), ("volumes", import::volume), ("containers", import::container)] {
                     for name in picked[kind].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {

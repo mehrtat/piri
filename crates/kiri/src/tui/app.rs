@@ -64,6 +64,8 @@ struct Header {
     running: Option<u64>,
     used_mib: u64,
     ceiling_mib: u64,
+    /// The context the docker command uses, when it is not Piri's.
+    docker: String,
 }
 
 impl std::fmt::Debug for App {
@@ -92,6 +94,8 @@ pub struct App {
     /// The click on a menu line that opened the dialog on screen.
     clicked: Option<(u16, u16)>,
     content: Rect,
+    /// Where the message of another screen was drawn, and whose it is.
+    banner: Option<(Rect, usize)>,
     now: Instant,
 }
 
@@ -113,6 +117,7 @@ impl App {
             modal_spots: Vec::new(),
             clicked: None,
             content: Rect::default(),
+            banner: None,
             now: Instant::now(),
         }
     }
@@ -242,6 +247,10 @@ impl App {
                 let version = event["engine"].as_str().or_else(|| event["app"].as_str()).unwrap_or("");
                 self.header.version = text::clean(version);
             }
+            "status" => {
+                let (context, ours) = (event["context"].as_str().unwrap_or(""), event["ours"].as_str().unwrap_or(""));
+                self.header.docker = if context == ours { String::new() } else { text::clean(context) };
+            }
             "tui-api" if event["ok"] != true => {
                 let why = event["error"].as_str().unwrap_or("the engine refused");
                 self.toast(ToastKind::Error, why);
@@ -251,6 +260,31 @@ impl App {
         for i in 0..self.entries.len() {
             self.with(i, |s, ctx| s.on_event(&kind, &event, ctx));
         }
+        if !self.touched && self.modal.is_none() {
+            self.make_offer();
+        }
+    }
+
+    /// The question of a screen that has one for who has just arrived.
+    fn make_offer(&mut self) {
+        let shown = self.current;
+        for i in (0..self.entries.len()).filter(|i| *i != shown) {
+            let mut offer = None;
+            self.with(i, |s, ctx| offer = s.offer(ctx));
+            if let Some((title, body)) = offer {
+                self.modal = Some(Modal::Confirm { from: i, tag: "offer".to_owned(), title, body });
+                return;
+            }
+        }
+    }
+
+    /// The message of the first screen that has one, unless it is the one
+    /// shown, or Setup has worse to say.
+    fn message(&self) -> Option<(String, usize)> {
+        if self.current_id() == "setup" {
+            return None;
+        }
+        self.entries.iter().enumerate().find_map(|(i, e)| Some((e.screen.banner()?, i))).filter(|(_, i)| *i != self.current)
     }
 
     fn show_setup(&mut self) {
@@ -328,6 +362,13 @@ impl App {
             KeyCode::Char(']') => self.show(next),
             KeyCode::Char('[') => self.show(previous),
             KeyCode::F(5) => self.refresh(),
+            KeyCode::Char('M') => {
+                let to = self.message().map(|(_, i)| i).or_else(|| self.index_of("import"));
+                if let Some(i) = to {
+                    self.show(i);
+                    self.focus = Focus::Content;
+                }
+            }
             KeyCode::Tab => self.focus = if in_sidebar { Focus::Content } else { Focus::Sidebar },
             KeyCode::Down | KeyCode::Char('j') if in_sidebar => self.show(next),
             KeyCode::Up | KeyCode::Char('k') if in_sidebar => self.show(previous),
@@ -407,6 +448,13 @@ impl App {
             self.touched = true;
         }
         let inside = |r: Rect| m.column >= r.x && m.column < r.right() && m.row >= r.y && m.row < r.bottom();
+        if let Some((_, i)) = self.banner.filter(|(r, _)| inside(*r)) {
+            if click {
+                self.show(i);
+                self.focus = Focus::Content;
+            }
+            return;
+        }
         if inside(self.content) {
             if click || menu {
                 self.focus = Focus::Content;
@@ -503,7 +551,9 @@ impl App {
         all.push(("Help".to_owned(), "?", Deed::Help));
         all.push(("Quit".to_owned(), "q", Deed::Quit));
         let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_owned).collect();
-        all.retain(|(label, ..)| words.iter().all(|w| label.to_lowercase().contains(w)));
+        // A screen also by its command: `import` is From Docker's.
+        let known_as = |deed: &Deed| if let Deed::Open(i) = deed { self.entries[*i].screen.id() } else { "" };
+        all.retain(|(label, _, deed)| words.iter().all(|w| label.to_lowercase().contains(w) || known_as(deed).contains(w.as_str())));
         all
     }
 
@@ -641,6 +691,7 @@ impl App {
         let body = Rect::new(area.x, area.y + 1, area.width, area.height - 2);
         let side = if area.width >= SIDEBAR_FROM { SIDEBAR } else { 0 };
         self.content = Rect::new(body.x + side, body.y, body.width - side, body.height);
+        self.banner_lines(buf);
         self.header_line(Rect::new(area.x, area.y, area.width, 1), buf);
         self.sidebar(Rect::new(body.x, body.y, side, body.height), buf);
         let focused = self.focus == Focus::Content && self.modal.is_none();
@@ -676,6 +727,11 @@ impl App {
             add(buf, sep, t.fg(Tone::Faint));
             add(buf, part, t.fg(Tone::Muted));
         }
+        // Piri's own context is the usual one and not worth a word.
+        if !h.docker.is_empty() && area.width >= 100 {
+            add(buf, sep, t.fg(Tone::Faint));
+            add(buf, &format!("docker uses the context {}", h.docker), t.fg(Tone::Warn));
+        }
         let mut right = String::new();
         if h.state == "running" || h.state == "asleep" {
             if let Some(n) = h.running {
@@ -694,6 +750,28 @@ impl App {
         }
     }
 
+    /// Another screen's message over the content, which gives it the room.
+    fn banner_lines(&mut self, buf: &mut Buffer) {
+        self.banner = None;
+        let Some((message, from)) = self.message() else { return };
+        let (t, area) = (self.theme, self.content);
+        if area.height < 10 || area.width < 20 {
+            return;
+        }
+        let style = t.selected(false).patch(t.bold(Tone::Warn));
+        let key = " M opens it";
+        let rows = widgets::wrap_words(&[(format!("{} {}", t.glyph("▲", "!"), text::clean(&message)), style), (key.to_owned(), t.selected(false).patch(t.bold(Tone::Light)))], area.width - 2);
+        let height = rows.len().min(3) as u16;
+        let place = Rect::new(area.x, area.y, area.width, height);
+        buf.set_style(place, t.selected(false));
+        for (i, row) in rows.iter().take(height as usize).enumerate() {
+            let spans: Vec<ratatui::text::Span<'_>> = row.iter().map(|(s, style)| ratatui::text::Span::styled(s.as_str(), *style)).collect();
+            widgets::put_line(buf, place.x + 1, place.y + i as u16, place.width - 2, &ratatui::text::Line::from(spans));
+        }
+        self.banner = Some((place, from));
+        self.content = Rect::new(area.x, area.y + height, area.width, area.height - height);
+    }
+
     fn sidebar(&mut self, area: Rect, buf: &mut Buffer) {
         self.sidebar_spots.clear();
         if area.width == 0 {
@@ -710,6 +788,12 @@ impl App {
             lines.push(Ok(i));
         }
         let height = area.height as usize;
+        // Every screen in sight is worth more than the last headings.
+        while lines.len() > height
+            && let Some(heading) = lines.iter().rposition(Result::is_err)
+        {
+            let _ = lines.remove(heading);
+        }
         let at = lines.iter().position(|l| *l == Ok(self.current)).unwrap_or(0);
         let top = at.saturating_sub(height.saturating_sub(2)).min(lines.len().saturating_sub(height));
         for (row, line) in lines.iter().skip(top).take(height).enumerate() {
@@ -792,7 +876,7 @@ impl App {
                 ToastKind::Info => (Tone::Light, t.glyph("•", "*")),
                 ToastKind::Error => (Tone::Err, t.glyph("✗", "!")),
             };
-            let rows = widgets::wrap(&[(format!("{mark} {message}"), t.fg(tone))], width.saturating_sub(2));
+            let rows = widgets::wrap_words(&[(format!("{mark} {message}"), t.fg(tone))], width.saturating_sub(2));
             let rows = &rows[..rows.len().min(3)];
             if y < area.y + rows.len() as u16 {
                 break;
@@ -819,7 +903,7 @@ impl App {
         match &mut modal {
             Modal::Confirm { title, body, .. } | Modal::Quit { title, body } => {
                 let width = 60.min(area.width.saturating_sub(2));
-                let lines: Vec<String> = body.iter().flat_map(|l| widgets::wrap(&[(text::clean(l), Style::new())], width.saturating_sub(4)).into_iter().map(|r| r.into_iter().map(|s| s.0).collect())).collect();
+                let lines: Vec<String> = body.iter().flat_map(|l| widgets::wrap_words(&[(text::clean(l), Style::new())], width.saturating_sub(4)).into_iter().map(|r| r.into_iter().map(|s| s.0).collect())).collect();
                 let rect = centred(width, lines.len() as u16 + 4);
                 widgets::clear(rect, buf);
                 let inside = panel(rect, buf, &t, &text::clean(title), true);
@@ -928,6 +1012,7 @@ impl App {
                     ("/", "filter"),
                     (":", "command palette"),
                     ("F5", "refresh"),
+                    ("M", "what Docker has here"),
                     ("?", "this help"),
                     ("q", "quit, after asking"),
                     ("Ctrl-C", "quit at once"),

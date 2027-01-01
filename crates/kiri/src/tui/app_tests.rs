@@ -177,6 +177,10 @@ fn the_palette_goes_to_a_screen_and_runs_an_action() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.current_id(), "volumes");
     press(&mut app, KeyCode::Char(':'));
+    chars(&mut app, "import");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.current_id(), "import", "From Docker, by its command");
+    press(&mut app, KeyCode::Char(':'));
     chars(&mut app, "quit");
     assert!(press(&mut app, KeyCode::Enter).is_empty(), "asks, as q does");
     assert_eq!(press(&mut app, KeyCode::Char('y')), [Output::Quit]);
@@ -698,4 +702,76 @@ fn a_menu_fits_a_small_screen_in_ascii() {
     chars(&mut app, "details");
     let palette = details(screen(&mut app, 80, 40));
     assert!(palette.contains("details") && screen(&mut app, 80, 40).contains("Right"), "{palette}");
+}
+
+/// A server whose Docker Engine has containers, as the backend tells it.
+fn beside_docker(app: &mut App) {
+    app.event(json!({"type": "prefs", "prefs": {}}));
+    app.event(json!({"type": "status", "context": "default", "ours": "kiri", "pinned": null}));
+    app.event(json!({"type": "importsources", "sources": [{"id": "default", "label": "Docker Engine", "running": true}]}));
+    app.event(json!({"type": "inventory", "source": "default", "images": [{"name": "nginx:alpine", "size": "50MB", "have": false}], "volumes": [], "containers": [
+        {"name": "shop-web", "image": "nginx:alpine", "state": "running", "running": true, "have": false},
+        {"name": "old", "image": "nginx:alpine", "state": "exited", "running": false, "have": false}]}));
+}
+
+#[test]
+fn who_arrives_is_asked_once_about_what_docker_has() {
+    let mut app = loaded();
+    beside_docker(&mut app);
+    let text = screen(&mut app, 100, 30);
+    for part in ["Docker Engine runs here too", "2 containers (1 running)", "shop-web,", "y yes"] {
+        assert!(text.contains(part), "{part}:\n{text}");
+    }
+    assert!(sent(&app.take_output()).contains(&json!({"cmd": "setpref", "name": "importAsked", "value": true})));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.current_id(), "import");
+    // No, and the next start does not ask again; the message stays.
+    let mut app = loaded();
+    beside_docker(&mut app);
+    press(&mut app, KeyCode::Esc);
+    beside_docker(&mut app);
+    assert!(app.modal.is_none() && app.current_id() == "containers");
+    let mut app = loaded();
+    app.event(json!({"type": "prefs", "prefs": {"importAsked": true}}));
+    app.event(json!({"type": "importsources", "sources": [{"id": "default", "label": "Docker Engine", "running": true}]}));
+    app.event(json!({"type": "inventory", "source": "default", "images": [], "volumes": [], "containers": [{"name": "a", "have": false}]}));
+    assert!(app.modal.is_none());
+    assert!(screen(&mut app, 100, 30).contains("Docker Engine has 1 container not in Piri yet"));
+}
+
+#[test]
+fn a_person_at_work_is_not_asked_but_told() {
+    let mut app = loaded();
+    press(&mut app, KeyCode::Char('j'));
+    beside_docker(&mut app);
+    assert!(app.modal.is_none());
+    for (w, h) in [(80, 24), (120, 35), (60, 20)] {
+        let text = screen(&mut app, w, h);
+        assert!(text.contains("2 containers") && text.contains("running) not in Piri yet") && text.contains("M opens it"), "{w}x{h}:\n{text}");
+        assert!(text.contains("● web") && text.contains("Containers"), "the list is there still, {w}x{h}:\n{text}");
+    }
+    // On every screen but its own and Setup, by key or by mouse.
+    press(&mut app, KeyCode::Char(']'));
+    assert!(screen(&mut app, 100, 30).contains("M opens it"));
+    press(&mut app, KeyCode::Char('M'));
+    assert_eq!(app.current_id(), "import");
+    assert!(!screen(&mut app, 100, 30).contains("M opens it"));
+    press(&mut app, KeyCode::Char('['));
+    let (x, y) = {
+        screen(&mut app, 100, 30);
+        place(&mut app, "M opens it")
+    };
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(app.current_id(), "import");
+}
+
+#[test]
+fn a_server_without_docker_hears_nothing_of_it() {
+    let mut app = loaded();
+    app.event(json!({"type": "prefs", "prefs": {}}));
+    app.event(json!({"type": "status", "context": "kiri", "ours": "kiri"}));
+    app.event(json!({"type": "importsources", "sources": [{"id": "default", "label": "Docker Engine", "running": false, "absent": true}]}));
+    let text = screen(&mut app, 120, 30);
+    assert!(!text.contains("M opens it") && !text.contains("docker uses"), "{text}");
+    assert!(app.modal.is_none());
 }

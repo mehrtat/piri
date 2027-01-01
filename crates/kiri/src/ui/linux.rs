@@ -1,6 +1,6 @@
-//! What the Mac's `setup`, `update` and `import` do for the window, as Linux
-//! does it: the package manager installs and updates Piri, the engine is a
-//! system service, and there is no OrbStack to import from.
+//! What the Mac's `setup` and `update` do for the window, as Linux does it:
+//! the package manager installs and updates Piri, and the engine is a system
+//! service.
 
 /// Why the window can't reach the engine, and what to do about it.
 pub fn engine_down() -> std::io::Error {
@@ -210,37 +210,6 @@ pub mod update {
 
     pub fn stop_engine() -> io::Result<()> {
         Ok(())
-    }
-}
-
-pub mod import {
-    use std::io;
-
-    use serde_json::Value;
-
-    /// OrbStack and Docker Desktop are the Mac's; on Linux there's none to list.
-    pub fn sources() -> Vec<Value> {
-        Vec::new()
-    }
-
-    fn none() -> io::Error {
-        io::Error::other("importing isn't on Linux")
-    }
-
-    pub fn inventory(_: &str) -> io::Result<Value> {
-        Err(none())
-    }
-
-    pub fn image(_: &str, _: &str) -> io::Result<()> {
-        Err(none())
-    }
-
-    pub fn volume(_: &str, _: &str) -> io::Result<()> {
-        Err(none())
-    }
-
-    pub fn container(_: &str, _: &str) -> io::Result<()> {
-        Err(none())
     }
 }
 

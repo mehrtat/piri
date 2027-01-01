@@ -156,6 +156,49 @@ pub fn wrap(segments: &[Segment], cells: u16) -> Vec<Vec<Segment>> {
     rows
 }
 
+/// [`wrap`] for sentences: a row ends between words, and only a word longer
+/// than a row is cut.
+pub fn wrap_words(segments: &[Segment], cells: u16) -> Vec<Vec<Segment>> {
+    let cells = cells.max(1);
+    let all: Vec<(char, u16, Style)> = segments.iter().flat_map(|(s, style)| s.chars().map(|c| (c, if c.is_ascii() { 1 } else { width(c.encode_utf8(&mut [0; 4])) }, *style))).collect();
+    let mut ends = Vec::new();
+    let (mut start, mut at, mut used, mut space) = (0, 0, 0u16, None);
+    while at < all.len() {
+        let (c, w, _) = all[at];
+        if used + w > cells && at > start {
+            let (end, next) = match space {
+                _ if c == ' ' => (at, at + 1),
+                Some(s) => (s, s + 1),
+                None => (at, at),
+            };
+            ends.push((start, end));
+            (start, at, used, space) = (next, next, 0, None);
+            continue;
+        }
+        // An indent is no place to break.
+        if c == ' ' && all[start..at].iter().any(|c| c.0 != ' ') {
+            space = Some(at);
+        }
+        used += w;
+        at += 1;
+    }
+    if start < all.len() || ends.is_empty() {
+        ends.push((start, all.len()));
+    }
+    ends.into_iter()
+        .map(|(from, to)| {
+            let mut row: Vec<Segment> = Vec::new();
+            for (c, _, style) in &all[from..to] {
+                match row.last_mut() {
+                    Some((text, last)) if last == style => text.push(*c),
+                    _ => row.push((c.to_string(), *style)),
+                }
+            }
+            row
+        })
+        .collect()
+}
+
 /// The segments from column `skip` on, for sideways scrolling.
 fn skip_columns(segments: &[Segment], skip: usize) -> Vec<Segment> {
     let mut left = skip;
@@ -960,6 +1003,14 @@ mod tests {
     fn wrapping_and_meters() {
         let rows = wrap(&[("abcdefg".into(), Style::new())], 3);
         assert_eq!(rows.iter().map(|r| r[0].0.clone()).collect::<Vec<_>>(), ["abc", "def", "g"]);
+        let words = |s: &str, cells| wrap_words(&[(s.into(), Style::new())], cells).iter().map(|r| r.iter().map(|s| s.0.as_str()).collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(words("shop-web, old and more", 10), ["shop-web,", "old and", "more"]);
+        assert_eq!(words("abcdefg hi", 3), ["abc", "def", "g", "hi"]);
+        assert_eq!(words("  indented line", 9), ["  indente", "d line"]);
+        assert_eq!(words("full row ", 8), ["full row"]);
+        assert_eq!(words("", 5), [""]);
+        let two = wrap_words(&[("one ".into(), Style::new()), ("two three".into(), THEME.bold(Tone::Warn))], 8);
+        assert_eq!((two[0].len(), two[1][0].0.as_str()), (2, "three"));
         let v: VecDeque<f64> = [0.0, 50.0, 100.0].into();
         assert_eq!(sparkline(&v, 4, 100.0, &THEME), "▁▁▅█");
         assert_eq!(gauge(0.5, 4, &Theme { ascii: true, ..THEME }), "##--");
