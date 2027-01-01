@@ -1,14 +1,28 @@
-# A trial, for its own branch only: does a moved volume ever lack a file, or
-# did the check look while the container wrote the file anew?
+# A trial, for its own branch only: the published 0.8.1 on a server that runs
+# Docker, root first and then the account.
 name: live-try
 on: { push: { branches: [feature/live-try-0.8.1] } }
 permissions: { contents: read }
+env: { KIRI_TEST_REGISTRY: mirror.gcr.io/library }
 jobs:
-  volumes:
+  docker-server:
     strategy: { fail-fast: false, matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm] } }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: curl -fsSL https://github.com/mehrtat/piri/releases/latest/download/install.sh | sh -s -- --yes 2>&1 | tail -4
-      - run: sudo bash tests/volumes-try.sh
+      - name: 0.7.1, then piri update
+        run: |
+          R=https://github.com/mehrtat/piri/releases
+          curl -fsSL $R/download/v0.7.1/install.sh | sh -s -- --version 0.7.1 --yes
+          sudo piri update --yes
+          piri --version | grep -F 0.8.1
+      - run: sudo piri import default --list
+      - name: tests/tui/move.py, four times
+        run: |
+          set -o pipefail
+          sh tests/tui/ssh-login.sh
+          for i in 1 2 3 4; do
+            python3 tests/tui/move.py ssh -tt -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" piri tui | grep -A30 "^ok:\\|^PASS\\|FAIL" | grep "^ok:\\|^PASS\\|FAIL"
+            mv ~/.kiri/ui.json "$RUNNER_TEMP/ui.$i.json"
+          done
