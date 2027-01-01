@@ -28,6 +28,6 @@ jobs:
       - name: Root first, then the account
         run: |
           sudo sh -c 'echo "HOME=$HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME"'
-          echo | sudo piri import default nothing; ls -la ~/.config/kiri
+          sudo piri import default --list; ls -la ~/.config/kiri
           sh tests/tui/ssh-login.sh
-          ssh -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" piri import default nothing || echo "exit $?"
+          ssh -i "$HOME/.ssh/piri-tui" -o StrictHostKeyChecking=accept-new "$USER@localhost" piri import default --list || echo "exit $?"
