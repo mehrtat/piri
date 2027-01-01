@@ -126,16 +126,48 @@ pub fn config() -> io::Result<&'static Path> {
     DIR.get_or_init(|| make_config().map_err(|e| format!("the importer's docker settings: {e}"))).as_deref().map_err(|e| io::Error::other(e.clone()))
 }
 
+/// In ~/.kiri, as all else an account keeps, and not where XDG_CONFIG_HOME
+/// says: with that in /etc/environment root's is the person's under sudo, and
+/// what root makes there, the person cannot write to.
 fn make_config() -> io::Result<PathBuf> {
+    let state = crate::daemon::state_dir()?;
+    let dir = state.join("import-docker");
+    write_ends(&dir).map_err(|e| not_ours(e, &state))?;
+    // 0.8.0 kept its journal there: a move that was cut off is still known.
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let dir = crate::ui::xdg_config_dir(env("XDG_CONFIG_HOME").as_deref(), env("HOME").as_deref()).ok_or_else(|| io::Error::other("HOME is not set"))?.join("kiri/import-docker");
+    if let Some(old) = crate::ui::xdg_config_dir(env("XDG_CONFIG_HOME").as_deref(), env("HOME").as_deref()) {
+        take_over(&old.join("kiri/import-docker/move.json"), &dir.join("move.json"));
+    }
+    Ok(dir)
+}
+
+/// Moves this account's own file `old` to `new`, when there is none yet.
+fn take_over(old: &Path, new: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !new.exists() && std::fs::symlink_metadata(old).is_ok_and(|m| m.is_file() && m.uid() == me) {
+        let _ = std::fs::rename(old, new);
+    }
+}
+
+/// What to do when `state` cannot be written to.
+fn not_ours(e: io::Error, state: &Path) -> io::Error {
+    if e.kind() != io::ErrorKind::PermissionDenied {
+        return e;
+    }
+    let at = state.display();
+    io::Error::new(e.kind(), format!("this account may not write to {at}, as after a sudo that kept HOME: sudo chown -R \"$USER\" {at}"))
+}
+
+fn write_ends(dir: &Path) -> io::Result<()> {
     let mut ends = vec![(crate::flavor::CONTEXT.get(), client::socket()?)];
     // "default" is docker's own word, for what DOCKER_HOST says (see `aim`).
     ends.extend(super::SOURCES.iter().filter(|(id, _)| *id != "default").filter_map(|(id, _)| Some((*id, socket_of(id)?))));
     for (name, socket) in ends {
-        crate::dockerctx::write_context(&crate::dockerctx::context_meta(&dir, name), name, "", &format!("unix://{}", socket.display()))?;
+        crate::dockerctx::write_context(&crate::dockerctx::context_meta(dir, name), name, "", &format!("unix://{}", socket.display()))?;
     }
-    Ok(dir)
+    Ok(())
 }
 
 /// Points a docker CLI at the importer's own settings. Piri's `docker`
@@ -294,6 +326,32 @@ mod tests {
         let mounts: Vec<Value> = volumes.iter().map(|v| json!({"Type": "volume", "Name": v, "Destination": "/d"})).collect();
         let labels = if project.is_empty() { json!({}) } else { json!({"com.docker.compose.project": project}) };
         json!({"Id": format!("id-{name}"), "Name": format!("/{name}"), "State": {"Running": true}, "Config": {"Image": "i", "Labels": labels}, "Mounts": mounts, "HostConfig": {"NetworkMode": mode}})
+    }
+
+    #[test]
+    fn a_folder_of_another_account_says_what_to_do() {
+        let state = Path::new("/home/u/.kiri");
+        let why = not_ours(io::ErrorKind::PermissionDenied.into(), state);
+        assert_eq!(why.kind(), io::ErrorKind::PermissionDenied);
+        assert!(why.to_string().contains("sudo chown -R \"$USER\" /home/u/.kiri"), "{why}");
+        assert!(!not_ours(io::ErrorKind::StorageFull.into(), state).to_string().contains("chown"));
+    }
+
+    #[test]
+    fn a_cut_off_move_of_0_8_0_is_still_known() {
+        let dir = std::env::temp_dir().join(format!("piri-take-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join("old.json"), dir.join("new.json"));
+        take_over(&old, &new);
+        assert!(!new.exists());
+        std::fs::write(&old, "1").unwrap();
+        take_over(&old, &new);
+        assert!(!old.exists() && std::fs::read_to_string(&new).unwrap() == "1");
+        // A newer one is not written over.
+        std::fs::write(&old, "2").unwrap();
+        take_over(&old, &new);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "1");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

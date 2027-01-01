@@ -666,6 +666,10 @@ impl FromDocker {
         if source.denied {
             return seen.is_none().then(|| format!("{who} runs here too, and this account may not read what it has."));
         }
+        // Not silence: nobody would look for the reason.
+        if self.items.is_none() && !self.error.is_empty() {
+            return seen.is_none().then(|| format!("{who} runs here too, and Piri could not read what it has."));
+        }
         let [containers, images, volumes] = [0, 1, 2].map(|t| self.missing(t).count());
         if containers + images + volumes > seen.unwrap_or(0) as usize {
             let running = self.missing(CONTAINERS).filter(|c| c.running).count();
