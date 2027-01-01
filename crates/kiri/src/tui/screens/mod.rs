@@ -27,6 +27,7 @@ mod builds;
 mod compose;
 mod containers;
 mod diagnostics;
+mod from_docker;
 mod gpu;
 mod images;
 mod kubernetes;
@@ -130,6 +131,16 @@ pub trait Screen {
     fn on_quit(&self) -> Option<String> {
         None
     }
+    /// A line for the top of every other screen, which `M` or a click follows
+    /// here.
+    fn banner(&self) -> Option<String> {
+        None
+    }
+    /// A question for a person who has just arrived and touched nothing yet:
+    /// its title and text. Asking is showing it; yes is `on_confirm("offer")`.
+    fn offer(&mut self, _ctx: &mut Ctx) -> Option<(String, Vec<String>)> {
+        None
+    }
     /// The number beside its name in the sidebar.
     fn count(&self) -> Option<usize> {
         None
@@ -153,6 +164,7 @@ pub fn registry() -> Vec<(&'static str, Box<dyn Screen>)> {
         (REACH, Box::new(share::Share::default())),
         (REACH, Box::new(machines::Machines::default())),
         (REACH, Box::new(registries::Registries::default())),
+        (SYSTEM, Box::new(from_docker::FromDocker::default())),
         (SYSTEM, Box::new(plugins::Plugins::default())),
         (SYSTEM, Box::new(gpu::Gpu::default())),
         (SYSTEM, Box::new(storage::Storage::default())),

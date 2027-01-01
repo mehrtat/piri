@@ -184,6 +184,24 @@ def check(ok, message):
         fail(message)
 
 
+# The docker CLI as the importer calls it, for a Docker with two containers.
+FAKE_DOCKER = r"""#!/bin/sh
+echo "$DOCKER_HOST $*" >> "$HOME/docker-calls"
+case "$*" in
+  *"--context kiri"*) ;;
+  *" ps -a "*)
+    echo '{"ID":"d1","Names":"legacy-db","Image":"postgres:16","State":"running","Labels":""}'
+    echo '{"ID":"d2","Names":"legacy-web","Image":"nginx:1.27","State":"running","Labels":""}' ;;
+  *'{"id":'*) echo '{"id":"d1ff","image":"postgres:16"}'; echo '{"id":"d2ff","image":"nginx:1.27"}' ;;
+  *" container inspect "*)
+    echo '{"Id":"d1ff","Name":"/legacy-db","State":{"Running":true},"Config":{"Image":"postgres:16","Labels":{"com.docker.compose.project":"legacy"}},"HostConfig":{"NetworkMode":"legacy_default"},"Mounts":[{"Type":"volume","Name":"legacy_pg","Destination":"/d"}]}'
+    echo '{"Id":"d2ff","Name":"/legacy-web","State":{"Running":true},"Config":{"Image":"nginx:1.27","Labels":{"com.docker.compose.project":"legacy"}},"HostConfig":{"NetworkMode":"legacy_default","PortBindings":{"80/tcp":[{"HostPort":"8081"}]}},"Mounts":[]}' ;;
+  *" image ls "*) echo '{"Repository":"postgres","Tag":"16","Digest":"<none>","Size":"430MB"}' ;;
+  *" volume ls "*) echo '{"Name":"legacy_pg"}' ;;
+esac
+"""
+
+
 def main():
     if len(sys.argv) != 2:
         fail("usage: smoke.py PATH-TO-kiri")
@@ -196,6 +214,8 @@ def main():
     env = {
         "HOME": work, "KIRI_SOCKET": sock, "DOCKER_HOST": "unix://" + sock, "PATH": bindir,
         "TERM": "xterm-256color", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": work,
+        # Not this machine's own Docker.
+        "PIRI_DOCKER_SOCKET": os.path.join(work, "no-docker.sock"),
     }
     # Signed in to Share, with a stand-in for its server that only counts who
     # calls: quitting must not touch the account's other tunnels.
@@ -289,7 +309,7 @@ def main():
         tui.until("nightly-job")
         tui.resize(24, 80)
         titles = ["Images", "Volumes", "Networks", "Compose", "Builds", "Kubernetes", "Share", "Machines", "Registries",
-                  "Plugins", "GPU", "Storage", "MCP", "Settings", "Diagnostics", "Updates", "Setup"]
+                  "From Docker", "Plugins", "GPU", "Storage", "MCP", "Settings", "Diagnostics", "Updates", "Setup"]
         for title in titles:
             tui.keys("]")
             tui.until("╭─ " + title)
@@ -302,6 +322,54 @@ def main():
         check(not writes, f"opening a screen changed something: {writes}")
         tui.leave()
         print(f"ok: {len(titles)} more screens open at 80x24 and change nothing")
+
+        # A server whose Docker Engine has containers: who arrives is asked
+        # once, and the message stays until told not to.
+        with open(os.path.join(bindir, "docker"), "w") as f:
+            f.write(FAKE_DOCKER)
+        os.chmod(os.path.join(bindir, "docker"), 0o755)
+        env["PIRI_DOCKER_SOCKET"] = os.path.join(work, "docker", "docker.sock")
+        other = Engine(env["PIRI_DOCKER_SOCKET"], {"Version": "28.5.0", "ApiVersion": "1.51"})
+        try:
+            engine.requests.clear()
+            tui = Tui(binary, env)
+            screen = tui.until("Docker Engine runs here too")
+            check("2 containers (2 running)" in screen and "legacy-db" in screen, screen)
+            tui.keys("n")
+            tui.pump(0.5)
+            screen = tui.until("M opens it")
+            check("2 containers (2 running)" in screen and "nightly-job" in screen, screen)
+            tui.leave()
+            print("ok: with a Docker Engine beside it, it asks about its containers and then keeps a message")
+            tui = Tui(binary, env)
+            tui.until("M opens it")
+            tui.pump(1)
+            check("y yes" not in tui.screen.text(), f"asked twice:\n{tui.screen.text()}")
+            tui.keys("M")
+            screen = tui.until("running in Docker")
+            check("Goes with" in screen and "8081" in screen, screen)
+            tui.keys("\r")
+            tui.until("Move to Piri")
+            tui.keys("\r")
+            screen = tui.until("y yes")
+            check("2 containers go from Docker" in screen, screen)
+            tui.keys("\x1b")
+            tui.pump(0.5)
+            tui.keys("n")
+            tui.pump(0.5)
+            tui.keys("[")
+            tui.until("╭─ Registries")
+            check("M opens it" not in tui.screen.text(), tui.screen.text())
+            tui.leave()
+            with open(os.path.join(work, "docker-calls")) as f:
+                calls = f.read()
+            check(not re.search(r" (stop|start|run|rm|create|cp|pull|load|update) ", calls), calls)
+            check(all(line.startswith("unix://" + env["PIRI_DOCKER_SOCKET"]) for line in calls.splitlines()), calls)
+            writes = {(m, t) for m, t in engine.requests + other.requests if m not in ("GET", "HEAD")} - probes
+            check(not writes, f"looking changed something: {writes}")
+            print("ok: M opens the list, a move asks first, n ends the message, and nothing was changed")
+        finally:
+            other.close()
 
         out = subprocess.run([binary, "tui"], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=10)
         check(out.returncode != 0 and b"ssh -t" in out.stderr, f"without a terminal: {out.returncode} {out.stderr!r}")

@@ -161,6 +161,10 @@ pub const COMMANDS: &[(&str, Home)] = &[
     ("onbopen", Screen("setup")),
     ("onblogout", Screen("setup")),
     ("onbrestart", Screen("setup")),
+    // what Docker has here
+    ("import", Screen("import")),
+    ("importsources", Screen("import")),
+    ("inventory", Screen("import")),
     // updates
     ("updatecheck", Screen("updates")),
     ("updatedownload", Screen("updates")),
@@ -192,9 +196,6 @@ pub const COMMANDS: &[(&str, Home)] = &[
     ("usbdetach", NotOnServer(VM)),
     ("usbinstall", NotOnServer(VM)),
     ("takesocket", NotOnServer(MAC)),
-    ("import", NotOnServer(MAC)),
-    ("importsources", NotOnServer(MAC)),
-    ("inventory", NotOnServer(MAC)),
 ];
 
 #[cfg(test)]
